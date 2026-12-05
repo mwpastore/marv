@@ -2,7 +2,7 @@
 
 Bifrost (Maxim AI) is a general-purpose, high-throughput AI gateway: 40-odd providers, a broad API surface, virtual keys with budgets and rate limits, semantic caching, an MCP gateway and a read-write web UI. The core is Apache-2.0; an Enterprise edition adds clustering, guardrails, RBAC/SSO, audit logs, vault integration and adaptive load balancing. For most general gateway needs Bifrost is the broader and more mature product; marv is a narrower, config-file-driven router whose differentiators are fail-closed local-only enforcement and capability-aware classifier routing.
 
-> As of 2026-12-05; Bifrost gateway 2.8.0 (`transports/v2.8.0`, tagged 2026-12-02); marv 9a1aecc.
+> As of 2026-12-05; Bifrost gateway 2.8.0 (`transports/v2.8.0`, tagged 2026-12-02); marv v0.3.1.
 
 Scope: gateway features only. Maxim's evals, prompt tooling and SDKs are out of scope. Bifrost's own docs describe an "Enterprise" product, so what Bifrost "has" depends on the tier; each item below is tagged.
 

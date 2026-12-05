@@ -2,7 +2,7 @@
 
 llm-d is a Kubernetes-native distributed inference serving stack: an LLM-aware router (an endpoint picker, EPP) plus KV-cache management, prefill/decode disaggregation, flow control and autoscaling, all for running open models such as vLLM and SGLang on a GPU cluster. marv is a privacy-aware router in front of heterogeneous providers (local servers and cloud APIs). They mostly operate at different layers: llm-d schedules requests across replicas of one model on hardware you run; marv chooses which provider or model should answer at all. For large self-hosted GPU fleets llm-d is in a different league and marv has no equivalent; the two compose rather than compete.
 
-> As of 2026-12-05; llm-d v1.1.0 (latest tag, commit 0682f61, 2026-12-04; `main` read at d394c72); marv e0e4d18.
+> As of 2026-12-05; llm-d v1.1.0 (latest tag, commit 0682f61, 2026-12-04; `main` read at d394c72); marv v0.3.1.
 
 Scope: the gateway, routing and scheduling layer only. llm-d's model-server images, KV offloading, wide expert parallelism, batch gateway and benchmarking tooling are mentioned only where they bear on routing. The Gateway API Inference Extension from the Envoy side is covered in [envoy.md](envoy.md); this page does not repeat it.
 
@@ -114,6 +114,6 @@ Accessed 2026-12-05. Read from a shallow clone of https://github.com/llm-d/llm-d
 
 - https://github.com/llm-d/llm-d: `README.md`, `LICENSE`, `COMPONENTS.md`, `PROJECT.md`, `MAINTAINERS.md`, `docs/architecture/router/*.md`, `docs/architecture/disaggregation/README.md`, `docs/architecture/autoscaling/README.md`, `docs/operations/components/router.md`, `docs/infrastructure/no-kubernetes-deployment.md`, `docs/getting-started/accelerators.md`, `guides/README.md`, `guides/flow-control/README.md`, `guides/multi-model-routing/README.md`.
 - Also read for this extension: `docs/api-reference/epp-http-headers.md`, `docs/api-reference/epp-grpc-apis.md`, `docs/operations/disaggregation/vllm.md` and `sglang.md` (request cancellation), `docs/operations/observability/router-metrics.md`, `docs/architecture/router/inferencepool.md`, `docs/architecture/router/configuration.md` (config read only at startup), `docs/operations/validation/smoke-test/README.md`, `docs/operations/integrations/litellm.md` (llm-d fronted by LiteLLM alongside external provider APIs).
-- marv: `docs/*.md`, `README.md`, `docs/research/market-survey.md`, `docs/comparisons/envoy.md` at commit e0e4d18.
+- marv: `docs/*.md`, `README.md`, `docs/research/market-survey.md`, `docs/comparisons/envoy.md` at v0.3.1.
 
 Unverified: how llm-d identifies a session for `session-affinity-scorer`; any circuit-breaker, router TTFT deadline or pre-first-byte fallback in the EPP or proxies; whether llm-d's token metrics are upstream-reported or estimated; llm-d's `/v1/models` aggregation, paging and health annotation; routing of Responses follow-ups in the stateful Responses guide; each plugin's stability tier; the semantic-classifier component's capabilities; router-level retries; guardrails or auth in the proxies llm-d recommends; what Red Hat AI and GKE packaging gate; CNCF acceptance date; benchmark numbers; marv's queue polling through an llm-d gateway; LICENSE of the `llm-d-router` repo.

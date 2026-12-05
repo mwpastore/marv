@@ -2,7 +2,7 @@
 
 TensorZero is an open-source, Rust-based LLMOps stack: a gateway with a unified inference API, plus an observability store, a UI, evaluations, optimization (fine-tuning, prompt and inference-time optimization) and experimentation (static and adaptive A/B tests). The repository is Apache 2.0 with no per-directory license carve-outs that I found; the project says the platform is 100% self-hosted and open source, and the only paid product I found is TensorZero Autopilot, an optional automated-engineer service in private beta. Honest verdict: TensorZero is the stronger gateway on provider breadth, embeddings and batch, caching, rate limits with cost accounting, API-key auth, shared state for multiple replicas and experimentation-driven routing, and it is far more than a gateway; marv is a narrower single-replica router whose only real edge is privacy-first, classifier-driven local/cloud routing with fail-closed local-only enforcement.
 
-> As of 2026-12-05; TensorZero 2026.6.0 (latest tag in the clone, workspace `version = "2026.6.0"`, `main` commit 62eb8f6 dated 2026-06-04); marv e0e4d18.
+> As of 2026-12-05; TensorZero 2026.6.0 (latest tag in the clone, workspace `version = "2026.6.0"`, `main` commit 62eb8f6 dated 2026-06-04); marv v0.3.1.
 
 Scope: gateway features only. TensorZero's observability store, evaluations, optimization (SFT, GEPA, DICL) and Autopilot are out of scope except where they change gateway behavior (experimentation-driven variant selection is covered below).
 
@@ -123,7 +123,7 @@ Accessed 2026-12-05. I read a shallow clone of `https://github.com/tensorzero/te
 - `docs/faq.mdx` — monetization statement.
 - `docs/gateway/call-the-openai-responses-api.mdx`, `docs/gateway/api-reference/inference.mdx` (variant parameters, `episode_id`), `docs/operations/export-prometheus-metrics.mdx` (three documented metrics), `docs/gateway/configuration-reference.mdx` (`env::` credential locations).
 - `crates/gateway/src/routes/external.rs`, `crates/tensorzero-core/src/endpoints/openai_compatible/mod.rs` — route list (no inbound `/v1/messages` or `/v1/responses`; `grep` for circuit-breaker/cooldown logic found nothing relevant).
-- marv: `docs/*.md`, `charts/marv/values.yaml` at commit e0e4d18; structure and tone follow [litellm.md](litellm.md) and the other sibling pages.
+- marv: `docs/*.md`, `charts/marv/values.yaml` at v0.3.1; structure and tone follow [litellm.md](litellm.md) and the other sibling pages.
 
 Newer tags: `git ls-remote --tags` on 2026-12-05 still shows 2026.6.0 as the newest tag, so the version note is current.
 

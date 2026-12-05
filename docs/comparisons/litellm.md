@@ -2,7 +2,7 @@
 
 LiteLLM (by BerriAI) is a Python SDK plus a self-hosted AI Gateway ("LiteLLM Proxy") that exposes 100+ providers behind an OpenAI-style API, with virtual keys, spend tracking, budgets, rate limits, caching, guardrails, load balancing and an admin UI. The core is MIT-licensed; some features sit under a separate commercial license (`litellm/enterprise/`) and need a paid subscription for production use. Honest verdict: LiteLLM is a far broader and more mature general-purpose gateway, and for most multi-tenant, multi-replica or budget-controlled deployments it is the better choice; marv is a much narrower, single-replica router that only makes sense if you specifically want its privacy-first, classifier-driven local/cloud routing.
 
-> As of 2026-12-05; LiteLLM v1.112.2 (latest stable GitHub release; `main` was at 1.114.0 in `pyproject.toml`); marv 9a1aecc.
+> As of 2026-12-05; LiteLLM v1.112.2 (latest stable GitHub release; `main` was at 1.114.0 in `pyproject.toml`); marv v0.3.1.
 
 Scope: gateway features only. LiteLLM also ships an SDK, MCP gateway, A2A agent gateway and other products; those are out of scope here.
 
@@ -129,4 +129,4 @@ Accessed 2026-12-05. `docs.litellm.ai` and `www.litellm.ai` could not be reached
 - https://docs.litellm.ai/docs/enterprise — SSO up to 5 users free; audit logs, SCIM, org/team admin Enterprise (seen only as a web-search summary, not fetched; unverified).
 - Shallow clone of `main`, added in this pass: `litellm/proxy/_types.py` (`cancel_on_disconnect`, `background_health_checks`, `model_list_healthy_only`, `return_wildcard_routes`, `proxy_config_reload_interval_seconds`); `litellm/proxy/health_check.py` (health checks via `litellm.ahealth_check`, `max_tokens` default 16); `litellm/router_utils/pre_call_checks/deployment_affinity_check.py` and `responses_api_deployment_check.py` (affinity); `litellm/router_strategy/lowest_latency.py` (`ttft_percentile`); `litellm/llms/anthropic/chat/transformation.py` (`_map_reasoning_effort`); `litellm/proxy/common_request_processing.py` (`x-litellm-*` headers); `litellm/proxy/anthropic_endpoints/` (`/v1/messages/count_tokens`); `litellm/integrations/prometheus.py` (token metrics); `litellm/router.py` (`model_group_alias`, `cooldown_time`, `allowed_fails`, `stream_timeout`); `model_prices_and_context_window.json`.
 - Unverified in this pass (code read only, no docs, nothing run): whether `cancel_on_disconnect` covers streaming, wildcard catch-all semantics versus `routing.catch_all`, per-request response-model behavior, `count_tokens` fallback, offline config validation, multi-dialect providers, capability provenance, and Redis-backed affinity behavior across replicas.
-- marv: `docs/*.md`, `internal/proxy/proxy.go`, `internal/config/types.go`, `charts/marv/values.yaml` at commit 9a1aecc.
+- marv: `docs/*.md`, `internal/proxy/proxy.go`, `internal/config/types.go`, `charts/marv/values.yaml` at v0.3.1.

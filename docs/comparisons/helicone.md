@@ -2,7 +2,7 @@
 
 Helicone is best known as an LLM observability platform. Its "AI Gateway" exists in two forms: a hosted gateway on Helicone cloud (credits, a model registry, 100+ providers, automatic cross-provider failover) and a separate open-source Rust gateway you can self-host. The Rust gateway is a lightweight OpenAI-compatible proxy with latency and weighted load balancing, retries, rate limiting and caching, but it is chat-completions only, still tagged beta, and its repository has had no commits since 2025-11-20. Helicone itself was acquired by Mintlify in March 2026 and is described as in maintenance mode. marv is narrower and config-file driven; its differentiators are fail-closed local-only enforcement and capability-aware classifier routing.
 
-> As of 2026-12-05; Helicone ai-gateway v0.2.0-beta.30 (latest tag, 2025-07-20; `main` at `9649b27`, 2025-11-20); Helicone platform `main` at `9254d10` (2026-11-17); marv e0e4d18.
+> As of 2026-12-05; Helicone ai-gateway v0.2.0-beta.30 (latest tag, 2025-07-20; `main` at `9649b27`, 2025-11-20); Helicone platform `main` at `9254d10` (2026-11-17); marv v0.3.1.
 
 Scope: gateway features only. Helicone's observability product (sessions, datasets, prompts, evals, alerts) is out of scope except where the gateway depends on it. Three things are called "Helicone" below and are tagged separately: the open-source Rust gateway *(OSS gateway)*, the self-hostable platform *(self-hosted platform)* and the hosted service *(Helicone cloud)*; plan limits are tagged *(paid)*.
 

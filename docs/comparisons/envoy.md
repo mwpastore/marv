@@ -2,7 +2,7 @@
 
 Envoy AI Gateway is an Apache-2.0 control plane that configures [Envoy Proxy](https://github.com/envoyproxy/envoy) (via Envoy Gateway and Gateway API) to carry LLM, embedding and MCP traffic. Envoy itself is a general-purpose proxy, so most of the heavy lifting (data plane, TLS, auth, rate limiting, HA) comes from Envoy and Envoy Gateway, and the AI layer adds LLM-specific schemas, translation, token accounting and provider auth. Verdict: if you run Kubernetes and need a shared, multi-tenant, horizontally scaled gateway with quotas and mature traffic management, Envoy is the stronger and broader choice; marv is a much smaller single-replica router whose only real edge is LLM-aware routing and fail-closed local-only handling.
 
-> As of 2026-12-05; Envoy AI Gateway v1.3.0 (project now renamed "Agent Router", see below); Envoy Gateway v1.10.0; marv 9a1aecc.
+> As of 2026-12-05; Envoy AI Gateway v1.3.0 (project now renamed "Agent Router", see below); Envoy Gateway v1.10.0; marv v0.3.1.
 
 Scope: gateway features only (routing, resilience, auth, limits, translation, observability, control plane, deployment, privacy). Release dates come from the GitHub releases page, which shows day and month but not the year; the year is inferred. The project's own docs site (`aigateway.envoyproxy.io`, `theagentrouter.ai`) and `gh api` were unreachable from this session, so feature claims below were read from the project's markdown sources on GitHub and are "documented as available", not hands-on verified.
 
@@ -137,7 +137,7 @@ All accessed 2026-12-05.
 - `.../site/docs/compatibility.md`: version matrix.
 - https://raw.githubusercontent.com/kubernetes-sigs/gateway-api-inference-extension/main/README.md: Inference Extension scope and maturity wording.
 - https://github.com/envoyproxy/gateway/tree/main/site/content/en/latest/tasks/ (`traffic`, `security`, `extensibility`): Envoy Gateway feature page listings (titles only; contents not read).
-- marv: `docs/spec.md`, `docs/admin.md`, `docs/routing.md`, `docs/research/implementation-options.md`, `charts/marv/values.yaml`, `internal/proxy/proxy.go`, at commit 9a1aecc.
+- marv: `docs/spec.md`, `docs/admin.md`, `docs/routing.md`, `docs/research/implementation-options.md`, `charts/marv/values.yaml`, `internal/proxy/proxy.go`, at v0.3.1.
 
 Added in the feature pass (read from the cloned `theagentrouter/agent-router` repo, `site/docs/`): `capabilities/traffic/model-virtualization.md`, `api/api.mdx` (`modelNameOverride`, `llmRequestCosts`), `capabilities/llm-integrations/vendor-specific-fields.md` (unified `thinking`), `connect-providers.md` (Responses bridge rejections), `supported-endpoints.md` (`GET /v1/models`, Anthropic `count_tokens`), `capabilities/observability/accesslogs.md` and `metrics.md` (`x-ai-eg-model`, token and TTFT metrics), `capabilities/traffic/provider-fallback.md`. marv side: `README.md`, `docs/{cloud-providers,capabilities,dialects,responses-api,model-list,routing,resilience,local-providers,observability,virtual-models,spec}.md`.
 

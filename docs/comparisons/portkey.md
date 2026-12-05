@@ -2,7 +2,7 @@
 
 Portkey is an AI gateway: an MIT-licensed open-source gateway (`Portkey-AI/gateway`) plus a commercial hosted control plane (logs, config management, virtual keys, guardrails UI, budgets, RBAC) and enterprise private deployments. marv is a small, config-file-driven router whose strengths are local-first routing and fail-closed privacy. Honest verdict: Portkey is broader and more mature on almost every gateway axis (provider and endpoint coverage, budgets, rate limits, caching, guardrails, multi-tenant admin, HA). marv wins only when the gateway must run with no outside dependency, or when "this request never leaves my network" must be a hard guarantee.
 
-> As of 2026-12-05; Portkey gateway v1.15.2 (latest release listed on GitHub when checked; the releases page showed "12 Jan" without a year, so the release date is unverified); marv 9a1aecc.
+> As of 2026-12-05; Portkey gateway v1.15.2 (latest release listed on GitHub when checked; the releases page showed "12 Jan" without a year, so the release date is unverified); marv v0.3.1.
 
 Scope: gateway features only. Prompt management, evals, SDKs and similar products are ignored. Portkey's own site (`portkey.ai`, `docs.portkey.ai`) was not reachable from the research environment, so Portkey docs were read from the public `Portkey-AI/docs-core` repository on GitHub and from search summaries. The live pricing page was not read; see [Licensing and limits](#licensing-and-limits).
 
