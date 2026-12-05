@@ -2,6 +2,35 @@
 
 marv's privacy model is **fail closed**. A provider is non-local unless it says `local: true`, and a request marked local-only can never be sent to a non-local provider. If no local target can serve it, the request fails; it does not leak.
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+providers:
+  <name>:
+    local: false                   # the only thing that makes a provider eligible for :local-only
+    endpoint:
+      dialect_base_urls_allow_remote: false   # lets a local provider's second dialect use another host
+
+virtual_keys:
+  <id>:
+    force_local_only: false        # every request from this key is :local-only
+
+virtual_providers:
+  <ns>:
+    models:
+      <name>:
+        route:                     # also valid on classifier and catch_all routes
+          target: <provider>/<model>
+          local_fallback: <provider>/<model>   # promoted under :local-only; must be local: true
+
+telemetry:
+  redact_local_only_bodies: true   # default true
+
+# per request: append ":local-only" to the model name
+```
+
 This is the counterpart of capability checks, which **fail open**: marv rejects a target for capability reasons only when it *knows* the capability is missing ([capabilities.md](capabilities.md)).
 
 ## Requesting local-only

@@ -2,6 +2,32 @@
 
 Everything operational lives on a separate, **isolated admin listener**, never on the data plane that clients use:
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+server:
+  admin_listen: "127.0.0.1:9090"   # default loopback; a non-loopback address requires admin_key
+  admin_key: <secret>              # required for the control plane, even on loopback
+
+control_plane:
+  rest_enabled: false              # default false
+  mcp_enabled: false               # default false
+  default_override_ttl: 30m
+
+dashboard:
+  enabled: false                   # default false
+  base_url: https://<host>         # required; origin only; http only for loopback
+  session_secret: <secret>         # required; base64, decodes to >= 32 bytes
+  session_ttl: 12h                 # 1s..7d
+  github:
+    client_id: <id>
+    client_secret: <secret>
+  allowed_users: [<github login>, ...]   # at least one of users/orgs is required
+  allowed_orgs: [<github org>, ...]
+```
+
 ```yaml
 server:
   listen: ":8080"                  # inference traffic

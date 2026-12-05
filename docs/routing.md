@@ -2,6 +2,35 @@
 
 How a request's `model` becomes a concrete upstream target.
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+routing:
+  rules:                           # evaluated in order; first match wins
+    - name: <string>
+      scope: all | [<virtual key>, ...]
+      when: <CEL expression>       # model, virtual_key, headers, local_only, dialect
+      target: <provider>/<model>
+  catch_all: <provider>/<model>    # only for unknown models that no rule matched
+
+virtual_keys:
+  <id>:
+    name: <string>
+    key: <secret>                  # ${env.VAR}
+    allowed_models: [<glob>, ...]  # matched against the model the client asked for
+    force_local_only: false
+    debug_logging: false
+
+server:
+  allow_anonymous: false           # needed if virtual_keys is empty
+  response_model_mode: requested   # requested | upstream
+  timeouts: {ttft: 30s, ttft_per_1k_tokens: 500ms}
+
+# fallbacks live on routes: see virtual-models.md
+```
+
 ## Resolution order
 
 1. **Authenticate** the virtual key and strip a trailing `:local-only` modifier ([privacy.md](privacy.md)).

@@ -10,6 +10,36 @@ marv speaks three client dialects on its data plane:
 
 Providers speak them too, in both directions. The rule that keeps requests lossless: **when the client and the upstream share a dialect, the payload passes through with only `model` and the auth headers rewritten**, so vendor and beta fields (`cache_control`, thinking signatures, `reasoning_effort`, custom sampling parameters) survive intact. Translation happens only when it has to, and native passthrough is always preferred.
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+providers:
+  <name>:
+    endpoint:
+      dialects: [openai, anthropic]        # native dialects, primary first
+      base_url: <url>                      # used for the primary dialect, discovery, health and classifiers
+      dialect_base_urls: {anthropic: <url>}   # non-primary dialects only
+      dialect_base_urls_allow_remote: false   # local providers: allow another host
+      dialect_auth: {anthropic: bearer}       # bearer | x-api-key | both
+    default_capabilities:                  # request forms for translated requests
+      thinking_form: adaptive | manual | none
+      sampling_params: true
+      output_limit_field: max_tokens | max_completion_tokens
+      thinking_levels: [low, medium, high]
+
+virtual_providers:
+  <ns>:
+    dialects: [openai, anthropic, typesafe]   # default for its models
+    models:
+      <name>:
+        dialects: [...]                       # narrows; cannot add one a target cannot serve
+
+server:
+  timeouts: {ttft: 30s, classifier: 2s}
+```
+
 ```yaml
 "vllm[yoshi]":
   local: true

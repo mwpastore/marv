@@ -2,6 +2,36 @@
 
 marv speaks TypeSafe's question-answering API as a third dialect, `typesafe`, alongside `openai` and `anthropic` ([dialects.md](dialects.md)). It is the natural fit for the classifier of a [complex virtual model](virtual-models.md#complex-virtual-models), and `POST /v1/systemone` can also be served by ordinary chat models.
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+providers:
+  typesafe:                        # the name defaults the two settings below
+    endpoint:
+      dialects: [typesafe]         # cannot be combined with other dialects
+      base_url: https://api.typesafe.ai
+    keys: [<secret>]
+    passthrough: [<glob>]          # models clients may send to /v1/systemone; discovery also lists them
+
+  "ollaya[<instance>]":            # self-hosted TypeSafe-wire server
+    local: true
+    endpoint:
+      engine: ollaya               # implies dialects: [typesafe]; default port 11435
+      base_url: http://<host>:11435
+
+virtual_providers:
+  <ns>:
+    models:
+      <name>:
+        classifier:                # a typesafe model may classify for any complex model
+          target: <typesafe provider>/<model>
+
+circuit_breakers:
+  default: {queue_depth_open: 8, queue_depth_close: 4}   # Ollaya queue depth feeds these
+```
+
 ```yaml
 providers:
   typesafe:                          # base_url and dialects default from the name

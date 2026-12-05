@@ -2,6 +2,43 @@
 
 marv knows what each model can do (vision, tools, structured outputs, reasoning, token limits) and uses it to **prune** targets that cannot serve a request before sending anything. Where it learns this, how you correct it, and how to find what is still unknown are all here.
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+# Declared at provider or model level; every field is optional (unset = unknown = fail open)
+providers:
+  <name>:
+    embedded_capabilities: true    # false disables the built-in table for this provider
+    default_capabilities: &caps
+      vision: <bool>
+      tools: <bool>
+      structured_outputs: <bool>
+      reasoning: <bool>
+      thinking_levels: [<none|minimal|low|medium|high|xhigh|max>, ...]
+      context_window: <tokens>
+      max_input_tokens: <tokens>
+      max_output_tokens: <tokens>
+      # request forms: shape translated requests only, never reject
+      thinking_form: adaptive | manual | none
+      sampling_params: <bool>
+      output_limit_field: max_tokens | max_completion_tokens
+      # Responses API
+      responses_api: <bool>
+      hosted_tools: [<tool type>, ...]
+    models:
+      <id or alias>:
+        capabilities: *caps        # wins over discovery
+
+virtual_providers:
+  <ns>:
+    models:
+      <name>:
+        capabilities_from: <class | catch_all | provider/model>
+        capabilities: *caps
+```
+
 ## Fail open
 
 **Capability checks fail open.** A target is rejected only when a capability or limit is *known* (discovered, declared or taken from the embedded table) to be insufficient. A new or opaque model with unknown metadata is never blocked; if the upstream rejects the request at runtime, marv falls back or relays the upstream error. A virtual model's `catch_all` is never capability-checked at all. This is the opposite of `:local-only`, which fails closed ([privacy.md](privacy.md)).

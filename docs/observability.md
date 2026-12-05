@@ -2,6 +2,31 @@
 
 Telemetry is marv's primary output: structured logs for Loki, Prometheus metrics for Alloy, and optional OTLP traces for Tempo. There is no database; everything is in memory and bounded.
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+telemetry:
+  log_level: info                  # default info
+  ring_buffer_max_bytes: 67108864  # default 64 MiB; hard cap on recent decisions kept in memory
+  debug_body_max_bytes: 65536      # default 64 KiB per captured body
+  redact_local_only_bodies: true   # default true
+  prometheus:
+    enabled: true                  # default true
+    path: /metrics                 # default /metrics, on the admin listener
+  otlp:
+    enabled: false
+    endpoint: <base url>           # /v1/traces is appended unless already present
+    service_name: marv
+    headers: {<name>: <value>}     # ${env.VAR} works; put collector credentials here
+    sample_ratio: 1                # 0..1, for requests without a caller traceparent
+
+virtual_keys:
+  <id>:
+    debug_logging: false           # capture request/response bodies for this key
+```
+
 ```yaml
 telemetry:
   log_level: info

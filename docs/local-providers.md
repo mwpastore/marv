@@ -2,6 +2,37 @@
 
 marv is local-first: a provider marked `local: true` is treated as a server whose data stays on your own hardware or VPC, and is the only kind of target a [`:local-only`](privacy.md) request may reach. For hosted APIs see [cloud-providers.md](cloud-providers.md).
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+providers:
+  "<engine>[<instance>]":          # the bracketed instance name is just part of the ID
+    local: true                    # default false
+    discover: true                 # poll the server for its models; default false
+    discover_interval: 30s         # default 30s
+    gpu_pool: <name>               # providers sharing a GPU share breaker state
+    endpoint:
+      engine: llamacpp | vllm | ollaya     # enables engine-specific probes; omit for generic servers
+      base_url: <url>                      # required
+      dialects: [openai, anthropic]        # what the server speaks natively, primary first
+      dialect_base_urls: {anthropic: <url>}
+      dialect_base_urls_allow_remote: false   # lets a local provider's second dialect use another host
+    keys: [<secret>, ...]          # optional
+    aliases:
+      - {match: <glob>, as: <name>}
+    default_capabilities: {...}    # see capabilities.md
+    models:
+      <id or alias>:
+        capabilities: {...}
+    embedded_capabilities: true
+
+circuit_breakers:
+  pools:
+    <gpu_pool name>: {...}         # see resilience.md
+```
+
 ```yaml
 providers:
   "llamacpp[box]":

@@ -2,9 +2,47 @@
 
 Three mechanisms keep conversations on a good model and keep traffic off a struggling one.
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+sessions:
+  enabled: false                   # default false: sticky sessions are opt-in
+  ttl: 45m
+  max_entries: 10000
+  escalation_policy: high_water_mark   # | reclassify_on_trigger
+
+circuit_breakers:
+  default: &policy
+    ttft_threshold: 5s
+    ttft_per_1k_tokens: 500ms
+    slot_utilization_open: 0.90    # llama.cpp slots busy / total
+    slot_utilization_close: 0.70
+    queue_depth_open: 8            # vLLM / Ollaya requests waiting; 0 disables
+    queue_depth_close: 4           # default open / 2
+    consecutive_errors: 3
+    cooldown: 30s
+  pools:
+    <gpu_pool name>: *policy       # overlays the default for providers with that gpu_pool
+
+server:
+  timeouts:
+    ttft: 30s                      # first upstream SSE event, streaming requests
+    ttft_per_1k_tokens: 500ms      # extra allowance per 1k estimated input tokens
+    stream_idle: 60s
+    non_stream: 10m
+    dial: 5s
+
+providers:
+  <name>:
+    gpu_pool: <name>
+    discover_interval: 30s         # queue/slot readings stay valid for 2x this plus the probe timeout
+```
+
 ## Sticky sessions and escalation
 
-A session sticks to the target it was first routed to. That preserves KV-cache locality on local servers and avoids classifying every turn. A session moves only when it has to, and only upward.
+Sticky sessions are **opt-in** (`sessions.enabled`, default `false`). Once on, a session sticks to the target it was first routed to. That preserves KV-cache locality on local servers and avoids classifying every turn. A session moves only when it has to, and only upward.
 
 ```yaml
 sessions:

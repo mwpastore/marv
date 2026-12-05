@@ -2,6 +2,41 @@
 
 A **virtual model** is a name you invent (`virtual/coder`) that carries its own routing rules, fallbacks and, optionally, an LLM classifier. Clients call it like any other model; marv decides what actually serves the request. Virtual models can target real models *and* other virtual models, and `:local-only` rewrites the whole tree fail-closed ([privacy.md](privacy.md)).
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+virtual_providers:
+  <namespace>:                     # clients address models as <namespace>/<name>
+    dialects: [openai, anthropic, typesafe]   # optional default for its models
+    models:
+      <name>:
+        type: simple | complex
+        dialects: [...]            # optional; narrows what the model serves
+        response_model_mode: requested | upstream
+        capabilities_from: <class | catch_all | provider/model>   # advisory; see below
+        capabilities: {...}        # advisory overrides; see capabilities.md
+
+        route: &route              # simple models. A "route" is:
+          target: <provider>/<model>
+          fallbacks:               # optional; weights sum to 100
+            - {target: <provider>/<model>, weight: <1-100>}
+          local_fallback: <provider>/<model>    # optional; must be a local: true provider
+
+        classifier: <route>        # complex models
+        catch_all: <route>         # required
+        classes:                   # at least two, declared smallest to largest
+          - name: <string>         # no "/"; "catch_all" and "bail_out" are reserved
+            signals: [<string>, ...]
+            examples: [<string>, ...]
+            route: <route>
+
+server:
+  max_nesting_depth: 3             # complex -> complex nesting
+  timeouts: {classifier: 2s}
+```
+
 Virtual models live under `virtual_providers.<namespace>.models` and are addressed `<namespace>/<model>`. You can define as many namespaces as you like.
 
 ## Simple virtual models

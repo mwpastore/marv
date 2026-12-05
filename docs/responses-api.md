@@ -2,6 +2,25 @@
 
 `POST /v1/responses` is served alongside Chat Completions. Because it is the one endpoint where the *upstream* can hold state (stored responses, conversations, built-in tools), it has more rules than the others.
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+providers:
+  <name>:
+    default_capabilities:          # or models.<id>.capabilities
+      responses_api: true | false  # unset: marv asks the upstream and remembers
+      hosted_tools: [web_search, ...]   # built-in tool types; [] means none; unset means unknown
+    keys: [<secret>, ...]          # follow-ups to stored state are pinned to the key that created it
+
+server:
+  response_model_mode: requested   # also rewrites "model" inside response.* events
+  allow_anonymous: false           # anonymous callers share one state memory
+
+# no other settings: state memory holds up to 50,000 entries for 30 days, in process
+```
+
 ## Overview
 
 Passed through unchanged, with the model rewritten, to servers that implement the route. A request that uses none of the API's server-held state or built-in tools is translated for any other upstream: to Chat Completions for an OpenAI-compatible server without the route, and to `/v1/messages` for an Anthropic provider. Request inspection reads `input` (a string or items, including images, tool calls and tool outputs), `instructions`, `max_output_tokens`, a `text.format` of type `json_schema` and `strict: true` tools, so virtual-model routing, capability pruning, `:local-only` and sticky sessions work as for Chat Completions. Limits:

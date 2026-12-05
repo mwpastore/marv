@@ -2,6 +2,31 @@
 
 How marv talks to hosted APIs (Anthropic, OpenAI, OpenRouter, anything OpenAI-compatible) and how their models appear to clients. For self-hosted servers see [local-providers.md](local-providers.md).
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+providers:
+  <name>:                          # anthropic | openai | openrouter | typesafe | any other ID
+    endpoint:
+      base_url: <url>              # default from the name for the four above; required otherwise
+      dialects: [<dialect>]        # openai | anthropic | typesafe, primary first
+                                   # default: [openai]; anthropic -> [anthropic]; typesafe -> [typesafe]
+      dialect_base_urls: {anthropic: <url>}   # relocate a non-primary dialect
+      dialect_auth: {anthropic: bearer}       # bearer | x-api-key | both
+    local: false                   # default false
+    keys: [<secret>, ...]          # zero or more; ${env.VAR} expands; omit for keyless
+    passthrough: [<glob>, ...]     # upstream IDs exposed to clients as <name>/<id>
+    aliases:                       # ordered, first match wins
+      - {match: <glob>, as: <name>}
+    default_capabilities: {...}    # for every model of the provider; see capabilities.md
+    models:
+      <upstream-id or alias>:
+        capabilities: {...}        # per-model overrides; see capabilities.md
+    embedded_capabilities: true    # false disables the built-in capability table
+```
+
 ## Providers
 
 A provider is a named upstream under `providers:`. Wire settings live under `endpoint`; defaults follow the **provider name**:

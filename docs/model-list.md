@@ -2,6 +2,31 @@
 
 `GET /v1/models` returns one superset that the OpenAI, Anthropic and TypeSafe SDKs all read, so no client has to say which it is, and marv does not switch on request headers.
 
+## Configuration schema
+
+The keys this page covers, with defaults. `<angle brackets>` are placeholders; this is a map of the schema, not a loadable config.
+
+```yaml
+# no dedicated configuration; the list is shaped by:
+virtual_keys:
+  <id>:
+    allowed_models: [<glob>, ...]  # filters both lists and GET /v1/models/{id}
+
+providers:
+  <name>:
+    passthrough: [<glob>, ...]     # what a cloud provider exposes
+    discover: true                 # what a local provider exposes
+    aliases: [...]
+
+virtual_providers:
+  <ns>:
+    dialects: [...]                # decides whether a model appears in data, models or both
+
+# query parameters on GET /v1/models:
+#   healthy_only=true   drop non-healthy models
+#   limit=1..1000, after_id=<id>, before_id=<id>   Anthropic-style paging
+```
+
 ## One list for every SDK
 
 `GET /v1/models` returns a single superset that the OpenAI, Anthropic and TypeSafe SDKs all read, so no client has to say which it is.
