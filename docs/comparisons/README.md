@@ -15,6 +15,8 @@ They were researched from public sources on 2026-12-05. Each page lists its sour
 | [vLLM Semantic Router](vllm-semantic-router.md) | Apache-2.0; pre-1.0 | Closest in spirit to marv's classifier routing, but with trained classifiers, PII/jailbreak guards, semantic cache and budgets. Needs a model runtime. Rate limiting, mTLS and JWT need its Envoy mode. |
 | [llm-d](llm-d.md) | Apache-2.0; CNCF Sandbox | A Kubernetes serving stack, not a multi-provider gateway: KV-cache-aware routing, prefill/decode disaggregation and autoscaling for GPU fleets. Operates at a different layer and composes with marv. |
 | [Helicone AI Gateway](helicone.md) | Gateway `LICENSE` is GPL v3 (README says Apache-2.0); platform is Apache-2.0 | Rust gateway is beta, chat-only and has not been updated since November 2025. Auth and logging need a Helicone control plane; the self-hosted platform is heavy. |
+| [Higress](higress.md) | Apache-2.0 (repo and console); Alibaba Cloud sells a separate commercial gateway | Far broader shared gateway built on Envoy: about 40 providers, token limits and quotas, exact and semantic cache, guard plugins, key/JWT/OIDC auth, TLS, MCP hosting, HA, console. Needs Redis for limits, quota and cache, and a vector DB for semantic cache. Docs are Chinese-first. |
+| [Apache APISIX](apisix.md) | Apache-2.0 (ASF); no tier-restricted AI plugin found | Far broader plugin-based gateway: etcd dynamic config, many auth plugins, mTLS, Redis-backed token rate limits, exact and semantic cache, guardrails, embedded admin UI. Depends on etcd, Redis and external moderation accounts. |
 
 ## What the pages agree on
 
@@ -22,4 +24,4 @@ They were researched from public sources on 2026-12-05. Each page lists its sour
 - **marv is built for** fail-closed `:local-only` routing, LLM-classifier routing with capability pruning, awareness of local servers' slots and queues, sticky sessions with escalation, and running as one static binary with no database.
 - For general-purpose, multi-tenant or HA gateway needs, the pages recommend the other product. llm-d and vLLM Semantic Router are different cases: llm-d works at a different layer and composes with marv, and vLLM Semantic Router overlaps on classifier routing but needs a model runtime. marv fits when a hard local-only guarantee and local/cloud routing matter more than the missing features, and it can sit beside or behind any of them.
 
-OpenRouter is hosted only and so out of scope. Candidates not yet covered: Higress, Apache APISIX, and the gateway features of Cloudflare AI Gateway (hosted).
+OpenRouter is hosted only and so out of scope. Cloudflare AI Gateway is hosted and also out of scope.
