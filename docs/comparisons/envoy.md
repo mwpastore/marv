@@ -50,6 +50,20 @@ Neither marv nor, as far as the docs I read show, AI Gateway has content guardra
 | State / storage | None required; lost on restart | Kubernetes API; Redis for quotas and rate limits | AI Gateway |
 | MCP support | Control plane only | Yes: MCP gateway (`MCPRoute`, `v1beta1`) | AI Gateway |
 | Config format | One YAML file, `${env.VAR}` secrets | Kubernetes CRDs and Gateway API; `aigw run` standalone mode | AI Gateway |
+| Model aliasing and exposure | Yes: ordered first-match glob `aliases`, glob `passthrough`, serving-tier variants (`model:free`) | Partial: `modelNameOverride` per backend ref; model-name virtualization across providers; no glob aliases or tier variants found (unverified) | AI Gateway |
+| Capability knowledge | Yes: discovery, embedded table, per-model overrides, per-value provenance in errors, logs and dashboard | No (documented): no capability table or provenance | marv |
+| Thinking and request-form translation | Yes: `thinking_levels` nearest-level mapping, `thinking_form`, `sampling_params`, `output_limit_field`, logged as `thinking_mapping` | Partial: unified `thinking` extension field translated for Vertex Gemini, GCP Anthropic and Bedrock | AI Gateway |
+| Responses API | Yes: passthrough or translation to Chat Completions/Messages; follow-ups pinned to the target and key holding server state | Partial: passthrough, plus a Chat Completions bridge that rejects `previous_response_id`, `conversation` and `store: true` | AI Gateway |
+| `GET /v1/models` | Yes: one superset for OpenAI, Anthropic and TypeSafe SDKs; health annotations, `<id>:local-only` entries, paging, key-filtered | Partial: OpenAI-format list of models declared in `AIGatewayRoute`s (ID, owner, created) | AI Gateway |
+| Unknown-model catch-all and response headers | Yes: `routing.catch_all` (never for known models), `response_model_mode`, `X-Marv-Model/Route/Request-ID` | No equivalent found for catch-all (unverified); routing uses the `x-ai-eg-model` header, and access logs can carry it | AI Gateway |
+| Client-disconnect cancellation, first-token deadline | Yes: upstream cancel frees GPU slots; fallback only before first byte; TTFT deadline | Not read; Envoy timeouts and retries apply (unverified for cancel behavior) | Envoy Gateway |
+| Config safety | Partial: fail-on-unset `${env.VAR}`, YAML anchors, load-time validation (cycles, weights, `-validate`), no hot reload | Yes: CRD schema validation and status conditions, live reconcile | AI Gateway + Kubernetes |
+| Health checks | Yes: zero-token probes (reachability, `/v1/models`, engine endpoints) plus passive signals | Partial: Envoy health checking and outlier detection (not read in detail, unverified); no LLM-engine probes found | Envoy Gateway |
+| Token usage metrics | Yes: `marv_tokens_total` from upstream-reported usage, never estimated | Yes: `gen_ai.client.token.usage` and `llmRequestCosts` from response usage | AI Gateway |
+| Circuit-breaker detail | Yes: `gpu_pool` shared scope, hysteresis, single half-open canary, queue depth as preference, token-normalized TTFT | Partial: Envoy circuit breaking and outlier detection; no GPU-pool, slot or TTFT signals (unverified) | Envoy Gateway |
+| Multi-dialect providers | Yes: `endpoint.dialects`, per-dialect base URLs and auth, virtual-model dialect narrowing, `dialect` in CEL rules | Partial: a backend declares one API schema; Anthropic-format endpoints are served on a separate path prefix | AI Gateway |
+| Sticky sessions and escalation | Yes: session-ID hierarchy (header, `prompt_cache_key`, metadata, Claude Code `user_id`); `high_water_mark` or `reclassify_on_trigger` | Session persistence only (Envoy Gateway); no LLM-aware escalation | Envoy Gateway |
+| `count_tokens` | Yes: upstream passthrough, local estimate fallback | Yes: Anthropic `count_tokens` passed to GCP Anthropic and Bedrock count APIs; no local estimate found | AI Gateway |
 
 ## Inference Extension and plain Envoy
 
@@ -63,6 +77,9 @@ Neither marv nor, as far as the docs I read show, AI Gateway has content guardra
 - **Capability pruning.** marv drops targets known not to support images, structured output or the estimated context size, and never prunes on unknown metadata ([capabilities.md](../capabilities.md)).
 - **Fail-closed local-only.** `:local-only` and `force_local_only` prune non-local targets and abort with an error rather than leak ([privacy.md](../privacy.md)). Envoy can approximate this with route and egress policy, but it is not a built-in concept.
 - **Fallback decisions use live local-server state**, such as llama.cpp slot occupancy and first-token deadlines, with fallback allowed only before the first byte reaches the client ([resilience.md](../resilience.md)).
+- **Model knowledge and the model list.** marv resolves each model's capabilities from discovery, an offline table and overrides, with provenance, and maps thinking levels and request forms across dialects ([capabilities.md](../capabilities.md)); `GET /v1/models` is one annotated superset ([model-list.md](../model-list.md)). AI Gateway has `modelNameOverride` and a unified `thinking` field but no capability layer I found.
+- **Responses state is pinned.** Follow-ups using `previous_response_id` or `conversation` return to the target and provider key that created the state ([responses-api.md](../responses-api.md)); AI Gateway's Responses bridge rejects those fields. The pin map is in memory and lost on restart.
+- **Cancellation and token-free health.** Client disconnects cancel upstream calls so GPU slots free at once, and health probes never spend tokens ([resilience.md](../resilience.md), [local-providers.md](../local-providers.md)). I did not find the equivalent in the AI Gateway docs.
 - **Operations are small.** One static binary and one YAML file, with no cluster, controller, Redis or CRDs. That is a deliberate trade for the limits listed above, not a superset.
 
 ## Licensing and limits
@@ -121,5 +138,9 @@ All accessed 2026-12-05.
 - https://raw.githubusercontent.com/kubernetes-sigs/gateway-api-inference-extension/main/README.md: Inference Extension scope and maturity wording.
 - https://github.com/envoyproxy/gateway/tree/main/site/content/en/latest/tasks/ (`traffic`, `security`, `extensibility`): Envoy Gateway feature page listings (titles only; contents not read).
 - marv: `docs/spec.md`, `docs/admin.md`, `docs/routing.md`, `docs/research/implementation-options.md`, `charts/marv/values.yaml`, `internal/proxy/proxy.go`, at commit 9a1aecc.
+
+Added in the feature pass (read from the cloned `theagentrouter/agent-router` repo, `site/docs/`): `capabilities/traffic/model-virtualization.md`, `api/api.mdx` (`modelNameOverride`, `llmRequestCosts`), `capabilities/llm-integrations/vendor-specific-fields.md` (unified `thinking`), `connect-providers.md` (Responses bridge rejections), `supported-endpoints.md` (`GET /v1/models`, Anthropic `count_tokens`), `capabilities/observability/accesslogs.md` and `metrics.md` (`x-ai-eg-model`, token and TTFT metrics), `capabilities/traffic/provider-fallback.md`. marv side: `README.md`, `docs/{cloud-providers,capabilities,dialects,responses-api,model-list,routing,resilience,local-providers,observability,virtual-models,spec}.md`.
+
+Unverified (feature pass): glob aliases or tier variants in AI Gateway; a catch-all for unknown models; upstream-cancel behavior on client disconnect; Envoy active health checking and outlier detection detail; Envoy circuit-breaker signals for LLM servers; whether `aigw`/CRDs offer anything like per-dialect backend URLs; local-estimate token counting; LLM-aware session escalation. Row entries marked "unverified" were not searched exhaustively.
 
 Unverified: exact release years; Envoy AI Gateway guardrails (none found, not exhaustively searched); admin UI; whether extproc is a sidecar; vendor product features; Istio integration; marv's GenAI-convention compliance; Inference Extension GA status of each component.
