@@ -88,7 +88,7 @@ A small **classifier** model reads the prompt and picks one of several **classes
 
 ## Pre-classification candidate pruning
 
-Filters classes by primary-target capabilities (fail-open when metadata is unknown; structured-output needs are detected in both dialects from a JSON-schema output format or a `strict: true` tool, see [spec](docs/spec.md)) and primary-or-capable-fallback health; skips classification on `0` surviving classes, runs 2-way classification (`sole_class` vs. `bail_out`) on `1`, and never capability-blocks `catch_all`.
+Filters classes by primary-target capabilities (fail-open when metadata is unknown; structured-output needs are detected in both dialects from a JSON-schema output format or a `strict: true` tool, see [spec](spec.md)) and primary-or-capable-fallback health; skips classification on `0` surviving classes, runs 2-way classification (`sole_class` vs. `bail_out`) on `1`, and never capability-blocks `catch_all`.
 
 Pruning in detail: a class is judged on its **primary target's** capabilities only, but if that primary is unhealthy the class survives only when a fallback that is both healthy *and* capable remains, so a class never dead-ends after classification. With `0` survivors the classifier is skipped and `catch_all` serves the request. With `1` survivor the classifier still runs, as a 2-way choice between that class and `bail_out`, so a specialised class (say the only vision model) stays reachable while the classifier can still say "this prompt doesn't fit".
 
