@@ -206,4 +206,4 @@ Design and project material: [docs/spec.md](docs/spec.md) (architecture and func
 
 ## AI disclosure
 
-Much of marv's code, tests and documentation was written with AI coding assistants, chiefly Anthropic's Claude through Claude Code. A human maintainer directs the work, reviews changes and decides what is merged. Commits with AI involvement carry a `Co-Authored-By` trailer naming the model, so `git log` shows which ones they are.
+Much of marv's code, tests and documentation was written with AI coding assistants. A human maintainer directs the work, reviews changes and decides what is merged. Commits with AI involvement typically carry a `Co-Authored-By` trailer naming the model, so `git log` shows which ones they are.
