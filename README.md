@@ -203,3 +203,7 @@ virtual_providers:
 | [Dashboard and control plane (MCP)](docs/admin.md) | Admin listener, GitHub SSO dashboard, REST and MCP |
 
 Design and project material: [docs/spec.md](docs/spec.md) (architecture and functional specification), [docs/roadmap.md](docs/roadmap.md) (draft roadmap), [docs/CI.md](docs/CI.md) (workflow suite), [docs/research/](docs/research/) (adversarial review, market survey, implementation options), and [configs/testdata/](configs/testdata/) (valid and invalid DSL fixtures driving the test suite). [docs/comparisons/](docs/comparisons/README.md) compares marv with LiteLLM, Bifrost, Portkey, Envoy AI Gateway, TensorZero, Kong, Higress, Apache APISIX, vLLM Semantic Router, llm-d and Helicone, leading with what marv does not do.
+
+## AI disclosure
+
+Much of marv's code, tests and documentation was written with AI coding assistants. A human maintainer directs the work, reviews changes and decides what is merged. Commits with AI involvement typically carry a `Co-Authored-By` trailer naming the model.
