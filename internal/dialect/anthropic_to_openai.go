@@ -570,10 +570,10 @@ func openAIEffortForAnthropic(effort string) string {
 	return e
 }
 
-// usesMaxCompletionTokens reports whether an OpenAI model needs max_completion_tokens
+// UsesMaxCompletionTokens reports whether an OpenAI model needs max_completion_tokens
 // instead of max_tokens: the o-series and GPT-5 family reasoning models. An optional
 // routing prefix such as "openai/" is ignored.
-func usesMaxCompletionTokens(model string) bool {
+func UsesMaxCompletionTokens(model string) bool {
 	m := strings.ToLower(model)
 	if i := strings.LastIndexByte(m, '/'); i >= 0 {
 		m = m[i+1:]

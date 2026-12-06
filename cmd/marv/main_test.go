@@ -93,3 +93,29 @@ providers:
 		t.Fatalf("expected non-nil data plane bind error (non-zero exit), got: %v", err)
 	}
 }
+
+func TestProbeSubcommand(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "marv.yaml")
+	cfgYAML := `
+version: 2
+server: { allow_anonymous: true }
+providers:
+  openrouter:
+    keys: ["k"]
+    endpoint: { base_url: "http://127.0.0.1:1" }
+virtual_keys:
+  k: { name: test, key: k }
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	err := run(context.Background(), []string{"probe", "-config", cfgPath, "-timeout", "1s"}, &out, &errBuf)
+	if err == nil || !strings.Contains(err.Error(), "no models to probe") {
+		t.Fatalf("no llama.cpp or vLLM provider: err = %v", err)
+	}
+	err = run(context.Background(), []string{"probe", "-config", cfgPath, "openrouter/nope"}, &out, &errBuf)
+	if err == nil || !strings.Contains(err.Error(), "not in the catalog") {
+		t.Fatalf("unknown model: err = %v", err)
+	}
+}

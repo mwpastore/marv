@@ -34,6 +34,9 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "probe" {
+		return runProbe(ctx, args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet("marv", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
