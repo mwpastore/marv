@@ -58,6 +58,9 @@ var (
 	okMessages = []any{map[string]any{"role": "user", "content": "Say ok."}}
 )
 
+// ErrNotInCatalog is returned by Targets for a model the catalog does not list.
+var ErrNotInCatalog = errors.New("not in the catalog")
+
 // Check is one probed attribute: what the server did, and the value it supports.
 type Check struct {
 	Field string `json:"field"`
@@ -164,7 +167,7 @@ func (p *Prober) Targets(ids []string) ([]*catalog.ModelEntry, error) {
 	for _, id := range ids {
 		e, ok := p.cat.Get(id)
 		if !ok {
-			return nil, fmt.Errorf("%s: not in the catalog (name it as <provider>/<model>, as /v1/models lists it)", id)
+			return nil, fmt.Errorf("%s: %w (name it as <provider>/<model>, as /v1/models lists it)", id, ErrNotInCatalog)
 		}
 		if e.Virtual {
 			return nil, fmt.Errorf("%s: a virtual model has no server to probe; probe its target", id)

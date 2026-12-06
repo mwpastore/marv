@@ -278,6 +278,30 @@ func (m *Manager) NewMCPHandler() http.Handler {
 		return nil, st, nil
 	})
 
+	// Not a read-only tool: it spends tokens and takes server slots for minutes.
+	type probeIn struct {
+		Model   string `json:"model" jsonschema:"Canonical model ID to probe (e.g. vllm[yoshi]/qwen3.8-27b); its provider's primary dialect must be openai"`
+		Timeout string `json:"timeout,omitempty" jsonschema:"Optional limit on each probe request (default 3m)"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "marv_probe_capabilities",
+		Description: "Send a few small real requests to one model's server to find the capabilities discovery cannot read (tools, structured outputs, vision, reasoning, thinking levels, request forms, Responses API, output cap). Returns what each check saw, the per-model capability overrides the evidence supports with what each newly prunes, and a config fragment. Changes nothing; takes minutes; one probe at a time.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in probeIn) (*mcp.CallToolResult, ProbeResult, error) {
+		var timeout time.Duration
+		if in.Timeout != "" {
+			d, err := time.ParseDuration(in.Timeout)
+			if err != nil || d <= 0 {
+				return nil, ProbeResult{}, fmt.Errorf("invalid timeout %q", in.Timeout)
+			}
+			timeout = d
+		}
+		res, err := m.ProbeCapabilities(ctx, in.Model, timeout, "mcp", claimedActorFromContext(ctx))
+		if err != nil {
+			return nil, ProbeResult{}, err
+		}
+		return nil, *res, nil
+	})
+
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return srv
 	}, nil)

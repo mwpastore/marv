@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mwpastore/marv/internal/probe"
 )
 
 const maxAdminBodyBytes = 1 * 1024 * 1024 // 1 MiB cap for control-plane JSON payloads
@@ -158,6 +160,39 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 				return
 			}
 			writeJSON(w, http.StatusOK, st)
+		}))
+
+		mux.HandleFunc("POST /admin/v1/probe/{model...}", guard(true, func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Timeout string `json:"timeout"`
+			}
+			// The body is optional: every field has a default.
+			if err := decodeStrictJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+				writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+				return
+			}
+			var timeout time.Duration
+			if body.Timeout != "" {
+				d, err := time.ParseDuration(body.Timeout)
+				if err != nil || d <= 0 {
+					writeErr(w, http.StatusBadRequest, "invalid timeout: "+body.Timeout)
+					return
+				}
+				timeout = d
+			}
+			res, err := m.ProbeCapabilities(r.Context(), r.PathValue("model"), timeout, "rest", extractClaimedActor(r))
+			if err != nil {
+				status := http.StatusBadRequest
+				switch {
+				case errors.Is(err, ErrProbeBusy):
+					status = http.StatusConflict
+				case errors.Is(err, probe.ErrNotInCatalog):
+					status = http.StatusNotFound
+				}
+				writeErr(w, status, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
 		}))
 
 		mux.HandleFunc("POST /admin/v1/rollback", guard(true, func(w http.ResponseWriter, r *http.Request) {
