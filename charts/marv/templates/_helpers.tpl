@@ -51,7 +51,8 @@ the value is the hash of empty data and does not reflect the cluster.
 {{/*
 One config file's text from a values entry: a string is used verbatim, a map is rendered
 with toYaml, and null renders an empty file. An empty extraConfigs file adds nothing, but
-marv.yaml must not be empty (it must set version), so marv.configData refuses that.
+marv.yaml must not be empty (it must set version), so marv.configData refuses that, an
+empty map included.
 */}}
 {{- define "marv.configText" -}}
 {{- if kindIs "string" . -}}
@@ -70,7 +71,7 @@ or repeated name.
 */}}
 {{- define "marv.configData" -}}
 {{- $main := include "marv.configText" .Values.config -}}
-{{- if not (trim $main) -}}
+{{- if or (not (trim $main)) (and (kindIs "map" .Values.config) (empty .Values.config)) -}}
 {{- fail "config is empty: it is mounted as marv.yaml, the first config file, which must at least set version" -}}
 {{- end -}}
 {{- $data := dict "marv.yaml" $main -}}

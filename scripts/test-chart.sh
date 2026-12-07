@@ -113,6 +113,7 @@ refuse list-config "must be a YAML string or a map" 'config: [a]'
 refuse null-config "config is empty" 'config: null'
 refuse empty-config "config is empty" 'config: ""'
 refuse blank-config "config is empty" 'config: "  \n"'
+refuse empty-map-config "config is empty" 'config: {}'
 
 if [ "${failures}" -gt 0 ]; then
     echo "${failures} chart check(s) failed"
