@@ -47,3 +47,40 @@ the value is the hash of empty data and does not reflect the cluster.
 {{- end -}}
 {{- toJson $data | sha256sum -}}
 {{- end }}
+
+{{/*
+One config file's text from a values entry: a string is used verbatim, a map is rendered
+with toYaml, and null/empty renders an empty file (which marv reads as adding nothing).
+*/}}
+{{- define "marv.configText" -}}
+{{- if kindIs "string" . -}}
+{{- . -}}
+{{- else if kindIs "map" . -}}
+{{- toYaml . -}}
+{{- else if not (kindIs "invalid" .) -}}
+{{- fail (printf "marv config must be a YAML string or a map, got %s" (kindOf .)) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The ConfigMap's data as a dict: marv.yaml from .Values.config, then one "<name>.yaml"
+key per .Values.extraConfigs entry. Fails on a missing, malformed or repeated name.
+*/}}
+{{- define "marv.configData" -}}
+{{- $data := dict "marv.yaml" (include "marv.configText" .Values.config) -}}
+{{- range $i, $e := .Values.extraConfigs -}}
+{{- if not (kindIs "map" $e) -}}
+{{- fail (printf "extraConfigs[%d] must be a map with name and config" $i) -}}
+{{- end -}}
+{{- $name := toString (default "" $e.name) -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $name) -}}
+{{- fail (printf "extraConfigs[%d].name %q must be lower-case letters, digits and dashes" $i $name) -}}
+{{- end -}}
+{{- $key := printf "%s.yaml" $name -}}
+{{- if hasKey $data $key -}}
+{{- fail (printf "extraConfigs[%d].name %q is already used" $i $name) -}}
+{{- end -}}
+{{- $_ := set $data $key (include "marv.configText" $e.config) -}}
+{{- end -}}
+{{- toYaml $data -}}
+{{- end }}

@@ -81,7 +81,16 @@ rolloutOnSecretChange: true
 #       value: homelab
 extraEnv: []
 
-# Inline YAML configuration mounted at /etc/marv/marv.yaml.
+# The marv configuration, mounted at /etc/marv/marv.yaml and passed as the first -config.
+# Either form:
+#   - a string: mounted verbatim (comments, anchors and quoting kept);
+#   - a map: rendered with toYaml, so Helm's own values merging (several -f files,
+#     Flux valuesFrom) can combine it. That loses comments and expands anchors; a null
+#     deletes the key in Helm's merge rather than reaching marv; numbers pass through
+#     float64, so integers beyond 2^53 lose precision (ordinary ones such as
+#     context_window: 1048576 render as written). ${env.NAME} and $${env.NAME} pass
+#     through untouched in both forms. A map here replaces this default string, with a
+#     harmless "skipped value for marv.config: Not a table" warning from Helm.
 # Ships with a minimal local stub and a Secret-sourced virtual key so the chart
 # never defaults to an open anonymous proxy; create a Secret providing
 # MARV_DEFAULT_KEY (listed in envFromSecrets) and replace the stub provider
@@ -104,6 +113,20 @@ config: |
     default:
       name: Default Key
       key: "${env.MARV_DEFAULT_KEY}"
+
+# Further config files, merged by marv over `config` in list order, later entries winning
+# (see "Several files" in docs/spec.md §3: maps merge deeply, scalars and lists replace
+# whole). Each is mounted at /etc/marv/<name>.yaml and passed as another -config. name is
+# lower-case letters, digits and dashes, unique, and not "marv"; config takes either form
+# described above. checksum/config covers every file, so a change to any of them rolls
+# the pod.
+#   extraConfigs:
+#     - name: probed-providers
+#       config: |
+#         providers:
+#           vllm:
+#             models: ...
+extraConfigs: []
 
 # Set Prometheus scrape annotations only when admin_listen is non-loopback (with admin_key)
 # or when scraping via a sidecar on loopback.

@@ -133,6 +133,8 @@ marv probe -config marv.yaml -json                   # the full reports
 kubectl -n marv exec deploy/marv -- marv probe -config /etc/marv/marv.yaml   # in the pod, with its keys
 ```
 
+Given several `-config` files, it probes the config they merge to, so the fragment leaves out whatever any of them already says. To keep a fragment as a file of its own that is replaced whole on each probe (`-config base.yaml -config probed.yaml`), probe the base file alone, so the fragment is complete.
+
 It spends tokens and takes server slots while it runs, so it runs only when you ask for it, one model at a time, and never on its own. Hosted providers publish their own model lists, so they are probed only when named.
 
 A value is suggested only from evidence that cannot mislead: a capability shown working, or a request refused for the capability under test after a baseline request to the same model succeeded. A 200 without a completion, as some gateways send for an error, is not an answer. Anything else stays unknown, since a wrong `false` prunes a target and unknown fails open:

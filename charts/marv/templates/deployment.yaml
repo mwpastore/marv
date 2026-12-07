@@ -40,6 +40,10 @@ spec:
           args:
             - "-config"
             - "/etc/marv/marv.yaml"
+            {{- range .Values.extraConfigs }}
+            - "-config"
+            - {{ printf "/etc/marv/%s.yaml" .name | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080
