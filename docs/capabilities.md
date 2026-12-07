@@ -121,3 +121,37 @@ Cross-dialect translation maps a requested thinking level the target does not ac
 A **gap** is a capability attribute that is still unknown for a model. The dashboard's capability-gaps view classifies them as **auto-discoverable** (llama.cpp `/props`: vision, `n_ctx`; vLLM `max_model_len`) or **manual-config-only** (`tools`, `structured_outputs`, `reasoning`, `max_output_tokens`, ...). Values filled by the embedded table count as known (they can reject requests), so they are listed separately as **from table**, with the matched rule and a link to its source. The request forms and the Responses API fields are never listed as gaps: the first fall back to a name rule, the second matter only to providers that serve `/v1/responses`.
 
 Because unknown means "fail open", gaps cost you pruning accuracy, not correctness. Fill the ones that matter for models you route to through classifiers.
+
+## Probing for overrides
+
+`marv probe` fills the manual-config-only gaps by asking the servers. It loads the config, runs one discovery sweep, then sends a few small real requests to each model, straight to its server on the provider's OpenAI wire (no routing), and prints what each check saw, the changes it would make with what each newly prunes, and a `providers:` fragment to paste into the config.
+
+```bash
+marv probe -config marv.yaml                         # every model on a llamacpp or vllm provider
+marv probe -config marv.yaml 'vllm[yoshi]/qwen3.8-27b'   # named models, on any provider whose primary dialect is openai
+marv probe -config marv.yaml -json                   # the full reports
+kubectl -n marv exec deploy/marv -- marv probe -config /etc/marv/marv.yaml   # in the pod, with its keys
+```
+
+It spends tokens and takes server slots while it runs, so it runs only when you ask for it, one model at a time, and never on its own. Hosted providers publish their own model lists, so they are probed only when named.
+
+A value is suggested only from evidence that cannot mislead: a capability shown working, or a request refused for the capability under test after a baseline request to the same model succeeded. A 200 without a completion, as some gateways send for an error, is not an answer. Anything else stays unknown, since a wrong `false` prunes a target and unknown fails open:
+
+| Field | Set when | Left unknown when |
+|---|---|---|
+| `tools` | a tool is called (`true`); a request with tools is refused (`false`) | it answers without calling the tool |
+| `structured_outputs` | the answer conforms to a strict schema (`true`); it does not, or is refused (`false`) | the answer is cut off |
+| `vision` | it answers with the word for a test image's colour (`true`); an image is refused (`false`). Not probed where discovery reads it | any other answer |
+| `reasoning` | a reasoning field or a reasoning-token count comes back (`true`); neither does, by default or at effort `high` (`false`, as served) | a `<think>` or `</think>` tag comes back in the content |
+| `thinking_levels` | the levels accepted, where a made-up level is refused | a made-up level is accepted (nothing is validated), or any level fails other than by refusal |
+| `output_limit_field` | only one field caps a one-token answer, and it is not the one the name rule picks or the one declared | neither does |
+| `sampling_params` | `temperature` and `top_p` are refused (`false`), or accepted where `false` is declared (`true`) | |
+| `responses_api` | `/v1/responses` answers (`true`) or is 404/405 (`false`) | |
+| `hosted_tools` | never: the list is closed, so one tool tested says nothing about the others it would admit or prune | always; what `web_search` did is reported |
+| `max_output_tokens` | the largest output budget accepted, when it is below the context window less the prompt | the server accepts or clamps any value, or accepts the context window less the prompt (no cap); or the context window is unknown |
+
+The baseline also settles the output-limit field every request carries (`max_completion_tokens` where `max_tokens` is refused), and the output cap is found next, so that no check asks for more than the server takes. The cap search streams and hangs up once a request is accepted, so it costs no generation.
+
+A suggestion never covers a discovered value, which discovery re-reads on every poll: where the probe disagrees, it says so in a note. A value the probe agrees with is left out. A `max_output_tokens` on a model whose other limits come from the embedded table restates them, because the table's limits are dropped as a set. The fragment is keyed by the name marv exposes (the alias, where one applies), and each block is headed by a comment naming what was left unknown.
+
+The exit status is non-zero when any model could not be probed (unhealthy, not on the OpenAI wire, its baseline request failed, or the probe was interrupted); the others are still reported.

@@ -161,7 +161,7 @@ func (o *RequestOptions) takesMaxCompletionTokens(model string) bool {
 	case outputLimitMaxTokens:
 		return false
 	}
-	return usesMaxCompletionTokens(model)
+	return UsesMaxCompletionTokens(model)
 }
 
 func (o *RequestOptions) orEmpty() *RequestOptions {

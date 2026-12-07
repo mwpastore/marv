@@ -62,14 +62,22 @@ Authenticate with the admin key (separate from inference virtual keys). Mutation
 | `POST /drains`, `DELETE /drains` | `marv_drain_target`, `marv_undrain_target` | Drain a provider or model (for example for `15m`) so traffic spills to fallbacks |
 | `POST /routes` | `marv_update_route` | Patch a virtual model route's `target`, `fallbacks` or `local_fallback`, or clear the override |
 | `POST /rollback` | `marv_rollback` | Return to an earlier version, or reset to the startup config |
+| `POST /probe/<provider>/<model>` | `marv_probe_capabilities` | Probe one model's server for the capability overrides discovery cannot read, as [`marv probe`](capabilities.md#probing-for-overrides) does; changes nothing |
 
 MCP is served at `/mcp` (all tools) and `/mcp/readonly` (inspection only, for monitoring agents that should hold no mutation privileges).
+
+A probe sends real requests to the model's server, spending tokens and holding its slots for the minutes it takes, so it is not an inspection tool: it is served only at `/mcp`, and only one runs at a time (a second gets `409`). The body is optional; `{"timeout": "3m"}` limits each request, up to `10m`. The answer is the report and the `providers:` fragment it suggests; nothing is applied, since capability overrides live in the config. A probe that cannot finish (an unhealthy model, a failed baseline request, an interrupted run) answers `502` with the report so far, and the MCP tool answers an error result carrying it:
+
+```bash
+curl -gf -X POST -H "Authorization: Bearer $MARV_ADMIN_KEY" -H 'Content-Type: application/json' \
+  'http://127.0.0.1:9090/admin/v1/probe/vllm[yoshi]/qwen3.8-27b' | jq -r .yaml
+```
 
 Safety rails:
 
 - **Immutable boundaries.** Provider URLs, upstream keys, `local` flags and `:local-only` enforcement cannot be changed through the control plane.
 - **Validated changes.** Every mutation runs the full cycle, weight and catalog validation, honours optimistic concurrency (`expected_version`), supports `dry_run`, and can carry a `ttl` after which the override expires.
-- **Audit.** Every mutation lands in a structured audit stream.
+- **Audit.** Every mutation, and every probe, lands in a structured audit stream.
 - **State is in memory.** Overrides, drains and sticky sessions reset on restart.
 
 ## Dashboard
