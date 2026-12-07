@@ -126,12 +126,19 @@ func New(cfg *config.Config, cat *catalog.Catalog, timeout time.Duration) *Probe
 		cat: cat,
 		cfg: cfg,
 		client: &http.Client{
-			Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: dial}).DialContext},
+			// Finite, so a Prober that outlives its probes in a long-running server
+			// does not hold keep-alive sockets open; Close releases them at once.
+			Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: dial}).DialContext, IdleConnTimeout: 90 * time.Second},
 			// A redirect could carry a local model's prompt off the LAN.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		timeout: timeout,
 	}
+}
+
+// Close releases the Prober's idle upstream connections.
+func (p *Prober) Close() {
+	p.client.CloseIdleConnections()
 }
 
 // Probeable reports why a provider cannot be probed, or "" when it can. Probes

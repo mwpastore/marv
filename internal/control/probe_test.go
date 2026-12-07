@@ -3,9 +3,12 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,11 +19,22 @@ import (
 	"github.com/mwpastore/marv/internal/telemetry"
 )
 
+// probeUpstream is the fake model server behind setupProbeControl.
+type probeUpstream struct {
+	fail atomic.Bool  // answer chat requests with 500
+	open atomic.Int32 // connections not yet closed
+}
+
 // setupProbeControl serves a control plane over one vLLM-like model, p/m, whose
 // server answers every chat request with "ok" once release is closed.
-func setupProbeControl(t *testing.T, release <-chan struct{}) (*httptest.Server, *Manager) {
+func setupProbeControl(t *testing.T, release <-chan struct{}) (*httptest.Server, *Manager, *probeUpstream) {
 	t.Helper()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	pu := &probeUpstream{}
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/chat/completions" && pu.fail.Load() {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
 		switch r.URL.Path {
 		case "/v1/models":
 			_, _ = w.Write([]byte(`{"data":[{"id":"m","max_model_len":4096}]}`))
@@ -35,6 +49,15 @@ func setupProbeControl(t *testing.T, release <-chan struct{}) (*httptest.Server,
 			http.NotFound(w, r)
 		}
 	}))
+	upstream.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		switch st {
+		case http.StateNew:
+			pu.open.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			pu.open.Add(-1)
+		}
+	}
+	upstream.Start()
 	t.Cleanup(upstream.Close)
 
 	cfg, err := config.Load([]byte(`
@@ -72,7 +95,7 @@ virtual_providers:
 	mgr.RegisterRoutes(mux, func(h http.HandlerFunc) http.HandlerFunc { return h })
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return srv, mgr
+	return srv, mgr, pu
 }
 
 func postProbe(t *testing.T, base, model, contentType, body string) (int, map[string]any) {
@@ -94,7 +117,7 @@ func postProbe(t *testing.T, base, model, contentType, body string) (int, map[st
 func TestProbeEndpoint(t *testing.T) {
 	release := make(chan struct{})
 	close(release)
-	srv, mgr := setupProbeControl(t, release)
+	srv, mgr, _ := setupProbeControl(t, release)
 
 	// The model ID carries a slash: the rest of the path is the model.
 	status, out := postProbe(t, srv.URL, "p/m", "application/json", "")
@@ -116,6 +139,7 @@ func TestProbeEndpoint(t *testing.T) {
 		{"p/nope", "application/json", "{}", http.StatusNotFound},
 		{"virtual/v", "application/json", "{}", http.StatusBadRequest},
 		{"p/m", "application/json", `{"timeout":"soon"}`, http.StatusBadRequest},
+		{"p/m", "application/json", `{"timeout":"3h"}`, http.StatusBadRequest},
 		{"p/m", "", "{}", http.StatusUnsupportedMediaType},
 	} {
 		if status, out := postProbe(t, srv.URL, tc.model, tc.contentType, tc.body); status != tc.want {
@@ -126,7 +150,7 @@ func TestProbeEndpoint(t *testing.T) {
 
 func TestProbeEndpointRunsOneAtATime(t *testing.T) {
 	release := make(chan struct{})
-	srv, mgr := setupProbeControl(t, release)
+	srv, mgr, _ := setupProbeControl(t, release)
 
 	done := make(chan int)
 	go func() {
@@ -153,7 +177,7 @@ func TestProbeEndpointRunsOneAtATime(t *testing.T) {
 func TestProbeMCPToolIsNotReadOnly(t *testing.T) {
 	release := make(chan struct{})
 	close(release)
-	srv, _ := setupProbeControl(t, release)
+	srv, _, _ := setupProbeControl(t, release)
 	ctx := context.Background()
 
 	has := func(endpoint string) (*mcp.ClientSession, bool) {
@@ -190,5 +214,59 @@ func TestProbeMCPToolIsNotReadOnly(t *testing.T) {
 	raw, _ := json.Marshal(res.StructuredContent)
 	if !strings.Contains(string(raw), `"model":"p/m"`) {
 		t.Errorf("structured content = %s", raw)
+	}
+}
+
+// A probe that cannot finish is a failure to the caller, with the report saying
+// how far it got.
+func TestFailedProbeIsAnError(t *testing.T) {
+	release := make(chan struct{})
+	close(release)
+	srv, _, pu := setupProbeControl(t, release)
+	pu.fail.Store(true)
+
+	status, out := postProbe(t, srv.URL, "p/m", "application/json", "{}")
+	report, _ := out["report"].(map[string]any)
+	if status != http.StatusBadGateway || !strings.Contains(fmt.Sprint(report["error"]), "baseline") {
+		t.Fatalf("REST: %d %v, want 502 with the report's error", status, out)
+	}
+
+	ctx := context.Background()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil)
+	s, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp"}, nil)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer s.Close()
+	res, err := s.CallTool(ctx, &mcp.CallToolParams{Name: "marv_probe_capabilities", Arguments: map[string]any{"model": "p/m"}})
+	if err != nil || !res.IsError {
+		t.Fatalf("MCP: %+v %v, want an error result", res, err)
+	}
+	raw, _ := json.Marshal(res.Content)
+	if !strings.Contains(string(raw), "baseline chat request failed") {
+		t.Errorf("MCP error content = %s, want the report", raw)
+	}
+	res, err = s.CallTool(ctx, &mcp.CallToolParams{Name: "marv_probe_capabilities", Arguments: map[string]any{"model": "p/m", "timeout": "1h"}})
+	if err != nil || !res.IsError {
+		t.Errorf("MCP timeout over the cap: %+v %v, want an error result", res, err)
+	}
+}
+
+// The server outlives its probes, so a probe must not leave connections open.
+func TestProbeClosesItsConnections(t *testing.T) {
+	release := make(chan struct{})
+	close(release)
+	srv, _, pu := setupProbeControl(t, release)
+	before := pu.open.Load() // discovery's own keep-alive connections
+
+	if status, out := postProbe(t, srv.URL, "p/m", "application/json", "{}"); status != http.StatusOK {
+		t.Fatalf("probe: %d %v", status, out)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for pu.open.Load() > before {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d upstream connections open after the probe, %d before", pu.open.Load(), before)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

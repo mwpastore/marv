@@ -77,7 +77,7 @@ type Manager struct {
 	audit       []AuditEntry
 	expiryTimer *time.Timer
 
-	probing sync.Mutex // held for the length of a capability probe; never with mu
+	probing sync.Mutex // held for the length of a capability probe; never acquired while holding mu
 }
 
 func NewManager(baseCfg *config.Config, rt *router.Router, cat *catalog.Catalog, tel *telemetry.Collector) (*Manager, error) {

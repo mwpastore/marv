@@ -66,10 +66,10 @@ Authenticate with the admin key (separate from inference virtual keys). Mutation
 
 MCP is served at `/mcp` (all tools) and `/mcp/readonly` (inspection only, for monitoring agents that should hold no mutation privileges).
 
-A probe sends real requests to the model's server, spending tokens and holding its slots for the minutes it takes, so it is not an inspection tool: it is served only at `/mcp`, and only one runs at a time (a second gets `409`). The body is optional; `{"timeout": "3m"}` limits each request. The answer is the report and the `providers:` fragment it suggests; nothing is applied, since capability overrides live in the config:
+A probe sends real requests to the model's server, spending tokens and holding its slots for the minutes it takes, so it is not an inspection tool: it is served only at `/mcp`, and only one runs at a time (a second gets `409`). The body is optional; `{"timeout": "3m"}` limits each request, up to `10m`. The answer is the report and the `providers:` fragment it suggests; nothing is applied, since capability overrides live in the config. A probe that cannot finish (an unhealthy model, a failed baseline request, an interrupted run) answers `502` with the report so far, and the MCP tool answers an error result carrying it:
 
 ```bash
-curl -g -X POST -H "Authorization: Bearer $MARV_ADMIN_KEY" -H 'Content-Type: application/json' \
+curl -gf -X POST -H "Authorization: Bearer $MARV_ADMIN_KEY" -H 'Content-Type: application/json' \
   'http://127.0.0.1:9090/admin/v1/probe/vllm[yoshi]/qwen3.8-27b' | jq -r .yaml
 ```
 

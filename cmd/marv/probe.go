@@ -53,6 +53,7 @@ func runProbe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	cancel()
 
 	p := probe.New(cfg, cat, *timeout)
+	defer p.Close()
 	targets, err := p.Targets(fs.Args())
 	if err != nil {
 		return err

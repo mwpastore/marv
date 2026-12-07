@@ -171,16 +171,17 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 				writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 				return
 			}
-			var timeout time.Duration
-			if body.Timeout != "" {
-				d, err := time.ParseDuration(body.Timeout)
-				if err != nil || d <= 0 {
-					writeErr(w, http.StatusBadRequest, "invalid timeout: "+body.Timeout)
-					return
-				}
-				timeout = d
+			timeout, err := ParseProbeTimeout(body.Timeout)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
 			}
 			res, err := m.ProbeCapabilities(r.Context(), r.PathValue("model"), timeout, "rest", extractClaimedActor(r))
+			if errors.Is(err, ErrProbeFailed) {
+				// The upstream could not be probed; the report says how far it got.
+				writeJSON(w, http.StatusBadGateway, res)
+				return
+			}
 			if err != nil {
 				status := http.StatusBadRequest
 				switch {
