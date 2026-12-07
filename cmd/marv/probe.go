@@ -13,13 +13,14 @@ import (
 	"github.com/mwpastore/marv/internal/probe"
 )
 
-const probeUsage = `usage: marv probe [-config path] [-timeout d] [-json] [<provider>/<model>...]
+const probeUsage = `usage: marv probe [-config path]... [-timeout d] [-json] [<provider>/<model>...]
 
 Sends a few small real requests to each model's server to find the capabilities
 discovery cannot read, and prints the per-model overrides they support as a
 providers: fragment of the config. With no model named, probes every model on a
 llama.cpp or vLLM provider; a named model may be on any provider whose primary
-dialect is openai. Discovery runs first, as at startup.
+dialect is openai. Discovery runs first, as at startup. With several -config
+files, probes the merged config, so the fragment leaves out what they already say.
 `
 
 func runProbe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -30,15 +31,15 @@ func runProbe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		fs.PrintDefaults()
 	}
 	var (
-		configPath = fs.String("config", "marv.yaml", "path to marv YAML configuration file")
-		timeout    = fs.Duration("timeout", probe.DefaultTimeout, "limit on each probe request")
-		asJSON     = fs.Bool("json", false, "print the full reports as JSON instead")
+		configPaths = addConfigFlag(fs)
+		timeout     = fs.Duration("timeout", probe.DefaultTimeout, "limit on each probe request")
+		asJSON      = fs.Bool("json", false, "print the full reports as JSON instead")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	cfg, err := config.LoadFile(*configPath, config.LoadOptions{})
+	cfg, err := config.LoadFiles(configPaths.Paths(), config.LoadOptions{})
 	if err != nil {
 		return fmt.Errorf("config error: %w", err)
 	}

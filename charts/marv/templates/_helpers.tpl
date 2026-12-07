@@ -47,3 +47,47 @@ the value is the hash of empty data and does not reflect the cluster.
 {{- end -}}
 {{- toJson $data | sha256sum -}}
 {{- end }}
+
+{{/*
+One config file's text from a values entry: a string is used verbatim, a map is rendered
+with toYaml, and null renders an empty file. An empty extraConfigs file adds nothing, but
+marv.yaml must not be empty (it must set version), so marv.configData refuses that, an
+empty map included.
+*/}}
+{{- define "marv.configText" -}}
+{{- if kindIs "string" . -}}
+{{- . -}}
+{{- else if kindIs "map" . -}}
+{{- toYaml . -}}
+{{- else if not (kindIs "invalid" .) -}}
+{{- fail (printf "marv config must be a YAML string or a map, got %s" (kindOf .)) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The ConfigMap's data as a dict: marv.yaml from .Values.config, then one "<name>.yaml"
+key per .Values.extraConfigs entry. Fails on an empty config, or on a missing, malformed
+or repeated name.
+*/}}
+{{- define "marv.configData" -}}
+{{- $main := include "marv.configText" .Values.config -}}
+{{- if or (not (trim $main)) (and (kindIs "map" .Values.config) (empty .Values.config)) -}}
+{{- fail "config is empty: it is mounted as marv.yaml, the first config file, which must at least set version" -}}
+{{- end -}}
+{{- $data := dict "marv.yaml" $main -}}
+{{- range $i, $e := .Values.extraConfigs -}}
+{{- if not (kindIs "map" $e) -}}
+{{- fail (printf "extraConfigs[%d] must be a map with name and config" $i) -}}
+{{- end -}}
+{{- $name := toString (default "" $e.name) -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $name) -}}
+{{- fail (printf "extraConfigs[%d].name %q must be lower-case letters, digits and dashes" $i $name) -}}
+{{- end -}}
+{{- $key := printf "%s.yaml" $name -}}
+{{- if hasKey $data $key -}}
+{{- fail (printf "extraConfigs[%d].name %q is already used" $i $name) -}}
+{{- end -}}
+{{- $_ := set $data $key (include "marv.configText" $e.config) -}}
+{{- end -}}
+{{- toYaml $data -}}
+{{- end }}

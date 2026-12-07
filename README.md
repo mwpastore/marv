@@ -37,6 +37,8 @@ curl localhost:8080/v1/chat/completions \
 
 Data plane on `:8080`; the admin listener (`/metrics`, `/healthz`, `/readyz`, control plane, dashboard) defaults to `127.0.0.1:9090`. Every `${env.VAR}` in a config must be set, and not empty, at startup.
 
+A config can be split over several files: `marv -config base.yaml -config probed.yaml` merges them left to right. Mappings merge deeply; a scalar or list in a later file replaces the earlier value whole, including an explicit `false`, `0` or `""`. Each file expands its own `${env.VAR}` references and keeps its own anchors, and errors name the file. `version` goes in the first file. See [spec.md §3](docs/spec.md#3-configuration-dsl).
+
 ## Examples
 
 Complete configurations, each validated in CI (`scripts/check.sh config`). The full-size reference, with every provider and class from a real homelab, is [`configs/real-world.yaml`](configs/real-world.yaml).

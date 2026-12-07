@@ -40,7 +40,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("marv", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
-		configPath      = fs.String("config", "marv.yaml", "path to marv YAML configuration file")
+		configPaths     = addConfigFlag(fs)
 		validateOnly    = fs.Bool("validate", false, "validate configuration and exit")
 		allowMissingEnv = fs.Bool("allow-missing-env", false, "substitute placeholders for missing ${env.VAR} (only permitted with -validate)")
 	)
@@ -52,13 +52,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return errors.New("-allow-missing-env is only permitted together with -validate")
 	}
 
-	cfg, err := config.LoadFile(*configPath, config.LoadOptions{AllowMissingEnv: *allowMissingEnv})
+	cfg, err := config.LoadFiles(configPaths.Paths(), config.LoadOptions{AllowMissingEnv: *allowMissingEnv})
 	if err != nil {
 		return fmt.Errorf("config error: %w", err)
 	}
 	if *validateOnly {
 		fmt.Fprintf(stdout, "config %s is valid (%d providers, %d virtual keys, %d routing rules)\n",
-			*configPath, len(cfg.Providers), len(cfg.VirtualKeys), len(cfg.Routing.Rules))
+			strings.Join(configPaths.Paths(), " + "), len(cfg.Providers), len(cfg.VirtualKeys), len(cfg.Routing.Rules))
 		return nil
 	}
 	if cfg.HasPlaceholderEnv {

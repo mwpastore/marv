@@ -26,44 +26,73 @@ type LoadOptions struct {
 
 // LoadFile reads, expands `${env.VAR}` (`$${env.VAR}` escapes it), decodes, applies defaults, and validates a YAML config file.
 func LoadFile(path string, opts LoadOptions) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read config %q: %w", path, err)
+	return LoadFiles([]string{path}, opts)
+}
+
+// LoadFiles loads one config made of several YAML files merged in order; see
+// mergeSources for the rules. One path behaves exactly like LoadFile.
+func LoadFiles(paths []string, opts LoadOptions) (*Config, error) {
+	if len(paths) == 0 {
+		return nil, errors.New("no config file given")
 	}
-	return Load(data, opts)
+	srcs := make([]source, 0, len(paths))
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read config %q: %w", path, err)
+		}
+		srcs = append(srcs, source{name: path, data: data})
+	}
+	return load(srcs, opts)
 }
 
 // Load parses YAML bytes, expands `${env.VAR}` in scalar nodes, applies defaults, and validates.
 func Load(data []byte, opts LoadOptions) (*Config, error) {
+	return load([]source{{data: data}}, opts)
+}
+
+// source is one config file: its name (empty for bytes given directly) and contents.
+type source struct {
+	name string
+	data []byte
+}
+
+// errorf prefixes an error with the file it came from, when there is a name to give.
+func (s source) errorf(err error) error {
+	if s.name == "" {
+		return err
+	}
+	return fmt.Errorf("config %q: %w", s.name, err)
+}
+
+func load(srcs []source, opts LoadOptions) (*Config, error) {
 	lookup := opts.LookupEnv
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
 
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("parse yaml: %w", err)
-	}
-
 	usedPlaceholder := false
-	if err := expandEnvNodes(&doc, lookup, opts.AllowMissingEnv, &usedPlaceholder); err != nil {
-		return nil, err
+	docs := make([]*yaml.Node, len(srcs))
+	for i, src := range srcs {
+		doc, err := parseSource(src.data, lookup, opts.AllowMissingEnv, &usedPlaceholder)
+		if err != nil {
+			return nil, src.errorf(err)
+		}
+		docs[i] = doc
 	}
 
 	var cfg Config
-	if doc.Kind != 0 {
-		var buf bytes.Buffer
-		enc := yaml.NewEncoder(&buf)
-		if err := enc.Encode(&doc); err != nil {
-			return nil, fmt.Errorf("re-encode expanded yaml: %w", err)
+	if len(srcs) == 1 {
+		if err := decodeStrict(docs[0], &cfg); err != nil {
+			return nil, srcs[0].errorf(err)
 		}
-		if err := enc.Close(); err != nil {
-			return nil, fmt.Errorf("close yaml encoder: %w", err)
+	} else {
+		merged, err := mergeSources(srcs, docs)
+		if err != nil {
+			return nil, err
 		}
-		dec := yaml.NewDecoder(&buf)
-		dec.KnownFields(true)
-		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("decode config: %w", err)
+		if err := decodeStrict(merged, &cfg); err != nil {
+			return nil, fmt.Errorf("merged config: %w", err)
 		}
 	}
 	cfg.HasPlaceholderEnv = usedPlaceholder
@@ -75,6 +104,40 @@ func Load(data []byte, opts LoadOptions) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// parseSource parses one file and expands its `${env.NAME}` references.
+func parseSource(data []byte, lookup func(string) (string, bool), allowMissing bool, usedPlaceholder *bool) (*yaml.Node, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse yaml: %w", err)
+	}
+	if err := expandEnvNodes(&doc, lookup, allowMissing, usedPlaceholder); err != nil {
+		return nil, err
+	}
+	return &doc, nil
+}
+
+// decodeStrict decodes a node tree into cfg, rejecting unknown fields. An empty
+// document leaves cfg unchanged.
+func decodeStrict(doc *yaml.Node, cfg *Config) error {
+	if doc == nil || doc.Kind == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	if err := enc.Encode(doc); err != nil {
+		return fmt.Errorf("re-encode expanded yaml: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("close yaml encoder: %w", err)
+	}
+	dec := yaml.NewDecoder(&buf)
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("decode config: %w", err)
+	}
+	return nil
 }
 
 func expandEnvNodes(node *yaml.Node, lookup func(string) (string, bool), allowMissing bool, usedPlaceholder *bool) error {

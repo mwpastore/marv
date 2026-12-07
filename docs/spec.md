@@ -202,6 +202,7 @@
 See the living reference config at [configs/real-world.yaml](../configs/real-world.yaml). Key DSL conventions:
 - **YAML 1.2** parsed via `go.yaml.in/yaml/v3` (actively maintained successor to archived `gopkg.in/yaml.v3`).
 - **`${env.VAR}`** interpolation for upstream keys and virtual keys. Any scalar value is expanded, and an unset or empty variable fails startup; write `$${env.VAR}` for the literal text `${env.VAR}` (for example in a classifier example that mentions the syntax).
+- **Several files**: repeat `-config` (also for `-validate` and `marv probe`) to merge files left to right. Mappings merge key by key; any other value in a later file (a scalar, a list, or null) replaces the earlier one whole, so lists are never appended and an explicit `false`, `0` or `""` overrides. Each file is parsed, env-expanded and strictly decoded on its own, so errors name the file, and its anchors and `<<` merge keys resolve within it (no alias reaches into another file). `version` must be set in the first file; a later file may repeat it only with the same value. Validation runs on the merged result.
 - **Standard YAML anchors/aliases** (`route: &route_small` -> `route: *route_small`, `catch_all: *route_medium`) for zero-duplication reuse across simple and complex virtual models.
 - **CEL expressions** (`github.com/google/cel-go`) for top-level `routing.rules`.
 - **Mandatory `<provider>/<upstream_id>`** model IDs + strict right-hand `:local-only` modifier.

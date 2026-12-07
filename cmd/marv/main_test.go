@@ -119,3 +119,43 @@ virtual_keys:
 		t.Fatalf("unknown model: err = %v", err)
 	}
 }
+
+func TestValidateMergesRepeatedConfig(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, "base.yaml")
+	probed := filepath.Join(dir, "probed.yaml")
+	if err := os.WriteFile(base, []byte(`
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  local:
+    endpoint:
+      engine: llamacpp
+      dialects: [openai]
+      base_url: http://127.0.0.1:1
+    local: true
+    discover: false
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(probed, []byte("providers:\n  local:\n    passthrough: [m]\n    bogus: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	err := run(context.Background(), []string{"-validate", "-config", base, "-config", probed}, &out, &errBuf)
+	if err == nil || !strings.Contains(err.Error(), probed) {
+		t.Fatalf("want an error naming %s, got %v", probed, err)
+	}
+
+	if err := os.WriteFile(probed, []byte("providers:\n  local:\n    passthrough: [m]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run(context.Background(), []string{"-validate", "-config", base, "-config", probed}, &out, &errBuf); err != nil {
+		t.Fatalf("merged config should validate: %v", err)
+	}
+	if got := out.String(); !strings.Contains(got, base+" + "+probed+" is valid") {
+		t.Fatalf("validate output should name both files in order: %q", got)
+	}
+}
