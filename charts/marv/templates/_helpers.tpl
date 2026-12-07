@@ -50,7 +50,8 @@ the value is the hash of empty data and does not reflect the cluster.
 
 {{/*
 One config file's text from a values entry: a string is used verbatim, a map is rendered
-with toYaml, and null/empty renders an empty file (which marv reads as adding nothing).
+with toYaml, and null renders an empty file. An empty extraConfigs file adds nothing, but
+marv.yaml must not be empty (it must set version), so marv.configData refuses that.
 */}}
 {{- define "marv.configText" -}}
 {{- if kindIs "string" . -}}
@@ -64,10 +65,15 @@ with toYaml, and null/empty renders an empty file (which marv reads as adding no
 
 {{/*
 The ConfigMap's data as a dict: marv.yaml from .Values.config, then one "<name>.yaml"
-key per .Values.extraConfigs entry. Fails on a missing, malformed or repeated name.
+key per .Values.extraConfigs entry. Fails on an empty config, or on a missing, malformed
+or repeated name.
 */}}
 {{- define "marv.configData" -}}
-{{- $data := dict "marv.yaml" (include "marv.configText" .Values.config) -}}
+{{- $main := include "marv.configText" .Values.config -}}
+{{- if not (trim $main) -}}
+{{- fail "config is empty: it is mounted as marv.yaml, the first config file, which must at least set version" -}}
+{{- end -}}
+{{- $data := dict "marv.yaml" $main -}}
 {{- range $i, $e := .Values.extraConfigs -}}
 {{- if not (kindIs "map" $e) -}}
 {{- fail (printf "extraConfigs[%d] must be a map with name and config" $i) -}}

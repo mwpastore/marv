@@ -82,6 +82,7 @@ rolloutOnSecretChange: true
 extraEnv: []
 
 # The marv configuration, mounted at /etc/marv/marv.yaml and passed as the first -config.
+# It must not be empty (it sets version); the chart refuses to render an empty one.
 # Either form:
 #   - a string: mounted verbatim (comments, anchors and quoting kept);
 #   - a map: rendered with toYaml, so Helm's own values merging (several -f files,
@@ -118,8 +119,8 @@ config: |
 # (see "Several files" in docs/spec.md §3: maps merge deeply, scalars and lists replace
 # whole). Each is mounted at /etc/marv/<name>.yaml and passed as another -config. name is
 # lower-case letters, digits and dashes, unique, and not "marv"; config takes either form
-# described above. checksum/config covers every file, so a change to any of them rolls
-# the pod.
+# described above, and may be empty or null (it then adds nothing). checksum/config
+# covers every file, so a change to any of them rolls the pod.
 #   extraConfigs:
 #     - name: probed-providers
 #       config: |

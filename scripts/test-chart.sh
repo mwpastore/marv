@@ -66,6 +66,9 @@ extraConfigs:
       server: {listen: ":8081"}
 VALUES
 helm template t charts/marv -f "${tmp}/forms.values.yaml" >"${tmp}/forms.yaml" 2>/dev/null
+# An empty extra file is allowed: it adds nothing.
+helm template t charts/marv --set-string 'extraConfigs[0].name=empty' --set-string 'extraConfigs[0].config=' >/dev/null ||
+    fail "an empty extraConfigs entry was refused"
 f="${tmp}/forms.yaml"
 # Map form: integers stay integers (Helm reads numbers as float64), env references
 # and their escape pass through untouched, false stays false.
@@ -107,6 +110,9 @@ refuse reserved-name "already used" 'extraConfigs: [{name: marv, config: ""}]'
 refuse repeated-name "already used" 'extraConfigs: [{name: a, config: ""}, {name: a, config: ""}]'
 refuse not-a-map "must be a map" 'extraConfigs: [probed]'
 refuse list-config "must be a YAML string or a map" 'config: [a]'
+refuse null-config "config is empty" 'config: null'
+refuse empty-config "config is empty" 'config: ""'
+refuse blank-config "config is empty" 'config: "  \n"'
 
 if [ "${failures}" -gt 0 ]; then
     echo "${failures} chart check(s) failed"

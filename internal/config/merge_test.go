@@ -199,7 +199,8 @@ func TestLoadFilesErrorsNameTheFile(t *testing.T) {
 		{"bad yaml", "providers:\n  p: [\n", "parse yaml"},
 		{"alias across files", "providers:\n  q:\n    default_capabilities: *caps\n", "caps"},
 		{"different version", "version: 3\n", "differs from the first config file"},
-		{"not a mapping", "- a\n- b\n", "decode config"},
+		{"not a mapping", "- a\n- b\n", "line 1: a config file must be a mapping"},
+		{"scalar root", "hello\n", "line 1: a config file must be a mapping"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -226,17 +227,55 @@ func TestLoadFilesErrorsNameTheFile(t *testing.T) {
 
 func TestLoadFilesVersion(t *testing.T) {
 	env := LoadOptions{LookupEnv: envLookup(map[string]string{"BASE_KEY": "s"})}
-	if _, err := LoadFiles(writeConfigs(t, mergeBase, "version: 2\n"), env); err != nil {
-		t.Errorf("the same version in a later file is allowed: %v", err)
+	// The same version, however it is spelled, may be repeated.
+	for _, later := range []string{"version: 2\n", "version: 0x2\n", "version: +2\n", ""} {
+		if _, err := LoadFiles(writeConfigs(t, mergeBase, later), env); err != nil {
+			t.Errorf("later file %q: %v", later, err)
+		}
 	}
-	if _, err := LoadFiles(writeConfigs(t, mergeBase, ""), env); err != nil {
-		t.Errorf("an empty later file is allowed: %v", err)
-	}
-	noVersion := strings.Replace(mergeBase, "version: 2\n", "", 1)
-	paths := writeConfigs(t, noVersion, "version: 2\n")
+
+	paths := writeConfigs(t, mergeBase, "version: 3\n")
 	_, err := LoadFiles(paths, env)
-	if err == nil || !strings.Contains(err.Error(), "version must be set in the first config file") || !strings.Contains(err.Error(), paths[0]) {
-		t.Fatalf("want a missing-version error naming the first file, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "line 1: version 3 differs from the first config file's 2") || !strings.Contains(err.Error(), paths[1]) {
+		t.Errorf("want a version mismatch naming the second file, got %v", err)
+	}
+
+	paths = writeConfigs(t, mergeBase, "server:\n  listen: \":1\"\nversion:\n")
+	_, err = LoadFiles(paths, env)
+	if err == nil || !strings.Contains(err.Error(), "line 3: version is empty") || !strings.Contains(err.Error(), paths[1]) {
+		t.Errorf("want an empty-version error naming the second file, got %v", err)
+	}
+
+	noVersion := strings.Replace(mergeBase, "version: 2\n", "", 1)
+	nullVersion := strings.Replace(mergeBase, "version: 2\n", "version:\n", 1)
+	for name, first := range map[string]string{"missing": noVersion, "null": nullVersion} {
+		paths := writeConfigs(t, first, "version: 2\n")
+		_, err := LoadFiles(paths, env)
+		if err == nil || !strings.Contains(err.Error(), "version must be set in the first config file") || !strings.Contains(err.Error(), paths[0]) {
+			t.Errorf("%s: want a missing-version error naming the first file, got %v", name, err)
+		}
+	}
+}
+
+// Aliases that expand far beyond the file's own size are refused before they are copied,
+// including through Scope, which takes its node whole and so escapes go-yaml's own guard.
+func TestLoadFilesAliasExpansionBudget(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(mergeBase + "routing:\n  rules:\n    - target: p/m\n      scope: &keys [")
+	for i := 0; i < 1000; i++ {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString("k")
+	}
+	b.WriteString("]\n")
+	for i := 0; i < 1000; i++ {
+		b.WriteString("    - {target: p/m, scope: *keys}\n")
+	}
+	paths := writeConfigs(t, b.String(), "")
+	_, err := LoadFiles(paths, LoadOptions{LookupEnv: envLookup(map[string]string{"BASE_KEY": "s"})})
+	if err == nil || !strings.Contains(err.Error(), "aliases expand to too many nodes") || !strings.Contains(err.Error(), paths[0]) {
+		t.Fatalf("want the alias budget refusal naming the first file, got %v", err)
 	}
 }
 
