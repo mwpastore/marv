@@ -283,6 +283,16 @@ func TestContextBoundIsNotAnOutputCap(t *testing.T) {
 	}
 }
 
+// A context so small that its bound is within the baseline's budget skips the
+// shortcut; the search result is still the context bound, not a cap.
+func TestTinyContextBoundIsNotAnOutputCap(t *testing.T) {
+	p, _ := setup(t, &fakeServer{ctx: 80, promptTokens: 10}, "")
+	r := probeOne(t, p)
+	if c := checkOf(r, "max_output_tokens"); c.Value != nil || c.Unknown || suggested(r).MaxOutputTokens != nil {
+		t.Fatalf("max_output_tokens check = %+v; the limit is the context window less the prompt", c)
+	}
+}
+
 // Checks never ask for more output than the server takes, or a refused budget
 // would read as a refused capability.
 func TestSmallOutputCapIsNotARefusal(t *testing.T) {
