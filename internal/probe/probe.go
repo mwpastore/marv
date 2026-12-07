@@ -555,6 +555,11 @@ func (s *session) probeOutputCap(ctx context.Context, e *catalog.ModelEntry, pro
 		o.unknown("max_output_tokens", "refuses above %d; without a known context window and prompt size, this cannot be told from the context bound", lo)
 		return lo
 	}
+	// Reached without the shortcut when the bound is within the baseline's budget.
+	if lo+promptTokens >= ctxWin-contextSlack {
+		o.check("max_output_tokens", nil, "refuses above %d, the context window less the prompt: no separate cap", lo)
+		return lo
+	}
 	o.caps.MaxOutputTokens = ptr(lo)
 	o.check("max_output_tokens", lo, "refuses above %d", lo)
 	return lo
