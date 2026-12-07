@@ -3,6 +3,7 @@ package probe
 import (
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -120,14 +121,23 @@ func flowLists(v any) ([]byte, error) {
 	return yaml.Marshal(&n)
 }
 
-// key renders a map key, quoted when it carries more than a plain name: provider
-// names with brackets are valid unquoted but read as flow syntax.
+// key renders a map key, quoted unless it is a plain name that every YAML reader
+// takes as a string: provider names carry brackets, and a bare true, no, ~ or 8
+// is not a string to a YAML 1.1 reader.
 func key(s string) string {
-	if strings.ContainsAny(s, "[]{}:,#&*!|>'\"%@`") || strings.TrimSpace(s) != s {
+	if !plainKey.MatchString(s) || yaml11Keyword[strings.ToLower(s)] {
 		return strconv.Quote(s)
 	}
 	return s
 }
+
+var (
+	plainKey      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_./-]*$`)
+	yaml11Keyword = map[string]bool{
+		"true": true, "false": true, "yes": true, "no": true, "on": true, "off": true,
+		"y": true, "n": true, "null": true,
+	}
+)
 
 func show(v any) string {
 	switch t := v.(type) {

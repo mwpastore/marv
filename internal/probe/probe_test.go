@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,12 +19,21 @@ import (
 
 // fakeServer is a vLLM-like server whose answers each test shapes.
 type fakeServer struct {
-	ctx          int  // max_model_len
-	outputCap    int  // largest max_tokens accepted; 0 means ctx less the prompt
-	anyEffort    bool // accepts a made-up reasoning_effort
-	vision       bool
-	responses    bool
-	promptTokens int
+	ctx            int  // max_model_len
+	outputCap      int  // largest output budget accepted; 0 means ctx less the prompt
+	anyEffort      bool // accepts a made-up reasoning_effort
+	vision         bool
+	visionReply    string // answer to an image when not refusing it
+	responses      bool
+	webSearch      bool // runs web_search rather than refusing it
+	promptTokens   int
+	completionOnly bool   // refuses max_tokens; takes max_completion_tokens
+	reasoning      string // "" field, "tokens" usage count only, "close" a bare </think> in content
+	schemaNoChoice bool   // answers a schema request with a 200 error envelope
+	failLevel      string // reasoning_effort answered with 503
+	onChat         func() // called on every chat request
+
+	streams atomic.Int32 // streamed requests, accepted or not
 }
 
 func (f *fakeServer) handler(t *testing.T) http.Handler {
@@ -38,13 +48,20 @@ func (f *fakeServer) handler(t *testing.T) http.Handler {
 		}
 		var req map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		out := []any{map[string]any{"type": "message"}}
 		if req["tools"] != nil {
-			http.Error(w, `{"error":{"message":"hosted tools are not supported"}}`, http.StatusBadRequest)
-			return
+			if !f.webSearch {
+				http.Error(w, `{"error":{"message":"hosted tools are not supported"}}`, http.StatusBadRequest)
+				return
+			}
+			out = append([]any{map[string]any{"type": "web_search_call"}}, out...)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"output": []any{map[string]any{"type": "message"}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"output": out})
 	})
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		if f.onChat != nil {
+			f.onChat()
+		}
 		if r.Header.Get("Authorization") != "Bearer vk" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -52,6 +69,9 @@ func (f *fakeServer) handler(t *testing.T) http.Handler {
 		var req map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("decode: %v", err)
+		}
+		if req["stream"] == true {
+			f.streams.Add(1)
 		}
 		if req["model"] != "qwen-local" {
 			http.Error(w, `{"error":{"message":"model not found"}}`, http.StatusNotFound)
@@ -61,17 +81,31 @@ func (f *fakeServer) handler(t *testing.T) http.Handler {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": msg}})
 		}
-		if e, ok := req["reasoning_effort"].(string); ok && !f.anyEffort && !slices.Contains([]string{"low", "medium", "high"}, e) {
-			bad("invalid reasoning_effort")
-			return
+		if e, ok := req["reasoning_effort"].(string); ok {
+			if e == f.failLevel {
+				http.Error(w, "busy", http.StatusServiceUnavailable)
+				return
+			}
+			if !f.anyEffort && !slices.Contains([]string{"low", "medium", "high"}, e) {
+				bad("invalid reasoning_effort")
+				return
+			}
 		}
-		if n, ok := req["max_tokens"].(float64); ok {
+		field := "max_tokens"
+		if f.completionOnly {
+			field = "max_completion_tokens"
+			if req["max_tokens"] != nil {
+				bad("max_tokens is not supported with this model; use max_completion_tokens")
+				return
+			}
+		}
+		if n, ok := req[field].(float64); ok {
 			limit := f.outputCap
 			if limit == 0 {
 				limit = f.ctx - f.promptTokens
 			}
 			if int(n) > limit {
-				bad("max_tokens is too large")
+				bad(field + " is too large")
 				return
 			}
 		}
@@ -83,29 +117,42 @@ func (f *fakeServer) handler(t *testing.T) http.Handler {
 		msgs := req["messages"].([]any)
 		content := msgs[0].(map[string]any)["content"]
 		msg := map[string]any{"role": "assistant", "content": "ok"}
-		completion := 2
+		usage := map[string]any{"prompt_tokens": f.promptTokens, "completion_tokens": 2}
 		switch {
 		case req["tools"] != nil:
 			msg["tool_calls"] = []any{map[string]any{"function": map[string]any{"name": "get_weather", "arguments": `{"city":"Paris"}`}}}
 		case req["response_format"] != nil:
+			if f.schemaNoChoice {
+				_, _ = w.Write([]byte(`{"error":{"message":"upstream provider error"}}`))
+				return
+			}
 			msg["content"] = `{"color":"green"}`
 		case !isString(content):
-			if !f.vision {
+			switch {
+			case f.vision:
+				msg["content"] = "Red."
+			case f.visionReply != "":
+				msg["content"] = f.visionReply
+			default:
 				bad("this model does not support image input")
 				return
 			}
-			msg["content"] = "Red."
 		case strings.Contains(content.(string), "bat and ball"):
-			msg["reasoning_content"] = "the ball is x"
 			msg["content"] = "0.05"
-		case req["max_tokens"] == float64(1):
-			completion = 1
-		case req["max_completion_tokens"] != nil:
-			completion = 7 // ignored
+			switch f.reasoning {
+			case "tokens":
+				usage["completion_tokens_details"] = map[string]any{"reasoning_tokens": 120}
+			case "close":
+				msg["content"] = "the ball is x\n</think>\n0.05"
+			default:
+				msg["reasoning_content"] = "the ball is x"
+			}
+		case req[field] == float64(1):
+			usage["completion_tokens"] = 1
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []any{map[string]any{"finish_reason": "stop", "message": msg}},
-			"usage":   map[string]any{"prompt_tokens": f.promptTokens, "completion_tokens": completion},
+			"usage":   usage,
 		})
 	})
 	return mux
@@ -150,27 +197,45 @@ virtual_providers:
 	return New(cfg, cat, 5*time.Second), cat
 }
 
-func probeOne(t *testing.T, p *Prober) *Report {
+func target(t *testing.T, p *Prober) *catalog.ModelEntry {
 	t.Helper()
 	targets, err := p.Targets(nil)
 	if err != nil || len(targets) != 1 || targets[0].ID != "vllm[box]/qwen-local" {
 		t.Fatalf("targets = %v, %v; want only vllm[box]/qwen-local", targets, err)
 	}
-	r := p.Probe(context.Background(), targets[0])
+	return targets[0]
+}
+
+func probeOne(t *testing.T, p *Prober) *Report {
+	t.Helper()
+	r := p.Probe(context.Background(), target(t, p))
 	if r.Error != "" {
 		t.Fatalf("probe error: %s", r.Error)
 	}
 	return r
 }
 
+func checkOf(r *Report, field string) Check {
+	for _, c := range r.Checks {
+		if c.Field == field {
+			return c
+		}
+	}
+	return Check{}
+}
+
+func suggested(r *Report) *config.Capabilities {
+	if r.Suggested == nil {
+		return &config.Capabilities{}
+	}
+	return r.Suggested
+}
+
 func TestProbeFindsWhatDiscoveryCannot(t *testing.T) {
 	p, _ := setup(t, &fakeServer{ctx: 32768, outputCap: 8192, promptTokens: 10}, "")
 	r := probeOne(t, p)
 
-	s := r.Suggested
-	if s == nil {
-		t.Fatalf("no suggestion; checks: %+v", r.Checks)
-	}
+	s := suggested(r)
 	if s.Tools == nil || !*s.Tools || s.StructuredOutputs == nil || !*s.StructuredOutputs {
 		t.Errorf("tools/structured_outputs = %v/%v, want true/true", s.Tools, s.StructuredOutputs)
 	}
@@ -203,43 +268,147 @@ func TestProbeFindsWhatDiscoveryCannot(t *testing.T) {
 	}
 }
 
+// A server that bounds output by the context answers in two streamed requests,
+// with no search.
 func TestContextBoundIsNotAnOutputCap(t *testing.T) {
-	p, _ := setup(t, &fakeServer{ctx: 32768, promptTokens: 10}, "")
+	f := &fakeServer{ctx: 32768, promptTokens: 10, anyEffort: true}
+	p, _ := setup(t, f, "")
 	r := probeOne(t, p)
-	if r.Suggested != nil && r.Suggested.MaxOutputTokens != nil {
-		t.Fatalf("max_output_tokens = %d; the limit is the context window less the prompt", *r.Suggested.MaxOutputTokens)
+	if s := suggested(r); s.MaxOutputTokens != nil {
+		t.Fatalf("max_output_tokens = %d; the limit is the context window less the prompt", *s.MaxOutputTokens)
+	}
+	// anyEffort: one made-up level, then the oversized budget and the context bound.
+	if n := f.streams.Load(); n != 3 {
+		t.Errorf("%d streamed requests, want 3", n)
+	}
+}
+
+// Checks never ask for more output than the server takes, or a refused budget
+// would read as a refused capability.
+func TestSmallOutputCapIsNotARefusal(t *testing.T) {
+	p, _ := setup(t, &fakeServer{ctx: 32768, outputCap: 512, promptTokens: 10}, "")
+	r := probeOne(t, p)
+	s := suggested(r)
+	if s.Tools == nil || !*s.Tools || s.StructuredOutputs == nil || !*s.StructuredOutputs || s.Reasoning == nil || !*s.Reasoning {
+		t.Errorf("tools/structured_outputs/reasoning = %v/%v/%v; checks %+v", s.Tools, s.StructuredOutputs, s.Reasoning, r.Checks)
+	}
+	if s.MaxOutputTokens == nil || *s.MaxOutputTokens != 512 {
+		t.Errorf("max_output_tokens = %v, want 512", s.MaxOutputTokens)
+	}
+}
+
+func TestMaxCompletionTokensOnlyServer(t *testing.T) {
+	p, _ := setup(t, &fakeServer{ctx: 32768, outputCap: 8192, promptTokens: 10, completionOnly: true}, "")
+	r := probeOne(t, p)
+	s := suggested(r)
+	if s.Tools == nil || !*s.Tools || s.MaxOutputTokens == nil || *s.MaxOutputTokens != 8192 {
+		t.Errorf("tools/max_output_tokens = %v/%v; checks %+v", s.Tools, s.MaxOutputTokens, r.Checks)
+	}
+	if s.OutputLimitField != config.OutputLimitMaxCompletionTokens {
+		t.Errorf("output_limit_field = %q, want max_completion_tokens against the name rule for qwen-local", s.OutputLimitField)
 	}
 }
 
 func TestUnvalidatedLevelsStayUnknown(t *testing.T) {
-	p, _ := setup(t, &fakeServer{ctx: 32768, promptTokens: 10, anyEffort: true}, "")
+	f := &fakeServer{ctx: 32768, promptTokens: 10, anyEffort: true}
+	p, _ := setup(t, f, "")
 	r := probeOne(t, p)
-	if r.Suggested != nil && len(r.Suggested.ThinkingLevels) > 0 {
-		t.Fatalf("thinking_levels = %v from a server that accepts a made-up level", r.Suggested.ThinkingLevels)
+	if c := checkOf(r, "thinking_levels"); !c.Unknown || len(suggested(r).ThinkingLevels) > 0 {
+		t.Fatalf("thinking_levels = %+v from a server that accepts a made-up level", c)
 	}
 }
 
-func TestHostedToolRefusalAndConfigConflict(t *testing.T) {
-	p, _ := setup(t, &fakeServer{ctx: 32768, promptTokens: 10, vision: true, responses: true}, `
-    models:
-      qwen-local:
-        capabilities: { tools: false, vision: true }`)
+func TestTransientLevelFailureLeavesLevelsUnknown(t *testing.T) {
+	p, _ := setup(t, &fakeServer{ctx: 32768, promptTokens: 10, failLevel: "high"}, "")
 	r := probeOne(t, p)
+	if c := checkOf(r, "thinking_levels"); !c.Unknown || len(suggested(r).ThinkingLevels) > 0 {
+		t.Fatalf("thinking_levels = %+v; a 503 on high must not shrink the set", c)
+	}
+}
 
-	var tools *Change
-	for i := range r.Changes {
-		switch r.Changes[i].Field {
-		case "tools":
-			tools = &r.Changes[i]
-		case "vision":
-			t.Errorf("vision: the probe agrees with the config, so nothing changes")
+func TestReasoningSeenInTokensOrBareClosingTag(t *testing.T) {
+	p, _ := setup(t, &fakeServer{ctx: 32768, promptTokens: 10, reasoning: "tokens"}, "")
+	if s := suggested(probeOne(t, p)); s.Reasoning == nil || !*s.Reasoning {
+		t.Errorf("reasoning_tokens > 0: reasoning = %v, want true", s.Reasoning)
+	}
+	p, _ = setup(t, &fakeServer{ctx: 32768, promptTokens: 10, reasoning: "close"}, "")
+	r := probeOne(t, p)
+	if c := checkOf(r, "reasoning"); !c.Unknown || suggested(r).Reasoning != nil {
+		t.Errorf("bare </think>: reasoning check = %+v, want unknown", c)
+	}
+}
+
+func TestVisionNeedsTheWordRed(t *testing.T) {
+	p, _ := setup(t, &fakeServer{ctx: 32768, promptTokens: 10, visionReply: "Sorry, no image was shared."}, "")
+	r := probeOne(t, p)
+	if c := checkOf(r, "vision"); !c.Unknown || suggested(r).Vision != nil {
+		t.Errorf("vision check = %+v, want unknown", c)
+	}
+}
+
+func TestOKWithoutCompletionIsNotAnAnswer(t *testing.T) {
+	p, _ := setup(t, &fakeServer{ctx: 32768, promptTokens: 10, schemaNoChoice: true}, "")
+	r := probeOne(t, p)
+	if c := checkOf(r, "structured_outputs"); !c.Unknown || suggested(r).StructuredOutputs != nil {
+		t.Errorf("structured_outputs check = %+v, want unknown", c)
+	}
+}
+
+func TestHostedToolsNeverSet(t *testing.T) {
+	for _, run := range []bool{false, true} {
+		p, _ := setup(t, &fakeServer{ctx: 32768, promptTokens: 10, responses: true, webSearch: run}, "")
+		r := probeOne(t, p)
+		s := suggested(r)
+		if s.ResponsesAPI == nil || !*s.ResponsesAPI {
+			t.Errorf("web_search %v: responses_api = %v, want true", run, s.ResponsesAPI)
+		}
+		if c := checkOf(r, "hosted_tools"); !c.Unknown || s.HostedTools != nil {
+			t.Errorf("web_search %v: hosted_tools = %v, check %+v; one tool cannot set a closed list", run, s.HostedTools, c)
 		}
 	}
-	if tools == nil || tools.Source != string(config.SourceModelConfig) || tools.Current != false || tools.Value != true {
-		t.Errorf("tools change = %+v, want model_config false -> true", tools)
+}
+
+func TestDeclaredValuesTheServerContradicts(t *testing.T) {
+	p, _ := setup(t, &fakeServer{ctx: 32768, promptTokens: 10, vision: true}, `
+    models:
+      qwen-local:
+        capabilities: { tools: false, vision: true, sampling_params: false, output_limit_field: max_completion_tokens }`)
+	r := probeOne(t, p)
+
+	changes := map[string]Change{}
+	for _, c := range r.Changes {
+		changes[c.Field] = c
 	}
-	if s := r.Suggested; s.ResponsesAPI == nil || !*s.ResponsesAPI || s.HostedTools == nil || len(*s.HostedTools) != 0 {
-		t.Errorf("responses_api/hosted_tools = %v/%v, want true/[]", s.ResponsesAPI, s.HostedTools)
+	if _, ok := changes["vision"]; ok {
+		t.Errorf("vision: the probe agrees with the config, so nothing changes")
+	}
+	want := map[string][2]any{
+		"tools":              {false, true},
+		"sampling_params":    {false, true},
+		"output_limit_field": {"max_completion_tokens", "max_tokens"},
+	}
+	for f, w := range want {
+		c, ok := changes[f]
+		if !ok || c.Source != string(config.SourceModelConfig) || c.Current != w[0] || c.Value != w[1] {
+			t.Errorf("%s change = %+v, want model_config %v -> %v", f, c, w[0], w[1])
+		}
+	}
+}
+
+func TestInterruptedProbeReportsNoChanges(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var n atomic.Int32
+	f := &fakeServer{ctx: 32768, promptTokens: 10}
+	f.onChat = func() {
+		if n.Add(1) == 4 {
+			cancel()
+		}
+	}
+	p, _ := setup(t, f, "")
+	r := p.Probe(ctx, target(t, p))
+	if !strings.HasPrefix(r.Error, "interrupted") || r.Changes != nil || r.Suggested != nil {
+		t.Fatalf("report = error %q, changes %v", r.Error, r.Changes)
 	}
 }
 
@@ -251,9 +420,30 @@ func TestTargets(t *testing.T) {
 	if _, err := p.Targets([]string{"vllm[box]/nope"}); err == nil {
 		t.Errorf("unknown model: no error")
 	}
-	got, err := p.Targets([]string{"vllm[box]/qwen-local"})
+	got, err := p.Targets([]string{"vllm[box]/qwen-local", "vllm[box]/qwen-local"})
 	if err != nil || len(got) != 1 {
-		t.Errorf("named model: %v, %v", got, err)
+		t.Errorf("named twice: %v, %v; want one target", got, err)
+	}
+}
+
+func TestKeyQuoting(t *testing.T) {
+	for in, want := range map[string]string{
+		"qwen3.8-27b":   "qwen3.8-27b",
+		"Qwen/Qwen3-8B": "Qwen/Qwen3-8B",
+		"vllm[box]":     `"vllm[box]"`,
+		"":              `""`,
+		"-x":            `"-x"`,
+		"?x":            `"?x"`,
+		"true":          `"true"`,
+		"No":            `"No"`,
+		"null":          `"null"`,
+		"~":             `"~"`,
+		"8":             `"8"`,
+		"qwen:7b":       `"qwen:7b"`,
+	} {
+		if got := key(in); got != want {
+			t.Errorf("key(%q) = %s, want %s", in, got, want)
+		}
 	}
 }
 
