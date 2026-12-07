@@ -72,25 +72,8 @@ func prunes(field string, cur, want any) string {
 		if want == false && cur != false {
 			return "/v1/responses requests that cannot be translated to Chat Completions (server-held state, built-in tools)"
 		}
-	case "hosted_tools":
-		w := want.([]string)
-		if c, ok := cur.([]string); !ok || !isSubset(c, w) {
-			if len(w) == 0 {
-				return "/v1/responses requests carrying any built-in tool"
-			}
-			return fmt.Sprintf("/v1/responses requests carrying a built-in tool other than %v", w)
-		}
 	}
 	return ""
-}
-
-func isSubset(of, s []string) bool {
-	for _, v := range of {
-		if !slices.Contains(s, v) {
-			return false
-		}
-	}
-	return true
 }
 
 // value is a field's value with pointers dereferenced, or nil when unset.
