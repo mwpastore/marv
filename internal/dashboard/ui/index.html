@@ -589,8 +589,14 @@ function reRenderPaused() {
   return "";
 }
 
+function formatMarvVersion(v) {
+  if (!v) return "marv (devel)";
+  const trimmed = /^sha-[0-9a-f]{13,}$/i.test(v) ? v.slice(0, 16) : v;
+  return "marv " + (/^\d/.test(trimmed) ? "v" + trimmed : trimmed);
+}
+
 function statusText() {
-  const base = "v" + STATE.overview.version + " · updated " + new Date().toLocaleTimeString();
+  const base = formatMarvVersion(STATE.overview.marv_version) + " · config v" + STATE.overview.version + " · updated " + new Date().toLocaleTimeString();
   const paused = reRenderPaused();
   return paused ? base + " · re-render paused (" + paused + ")" : base;
 }
