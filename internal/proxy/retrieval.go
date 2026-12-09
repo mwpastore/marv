@@ -129,6 +129,11 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 	// virtual model) are resolved lazily like in the inference pipeline; a complex
 	// model reached there is refused by the router and simply skipped, like any other
 	// resolution failure.
+	// baseModel is the caller-named model with any routing modifier removed; a
+	// candidate whose canonical ID equals it is one the caller named directly, and
+	// only then may a client-facing message name it (the router's named/anonymous
+	// rule for dialect and classifier refusals).
+	baseModel, _, _ := config.ParseRequestedModel(model)
 	queue := append([]router.PlanStep(nil), dec.Plan...)
 
 	var lastErr error
@@ -185,10 +190,16 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 		}
 
 		// No translation exists: a candidate that does not natively speak the OpenAI
-		// wire cannot serve this endpoint. Routing prunes these; a catch-all target,
-		// which is never dialect-checked, can still get here.
+		// wire cannot serve this endpoint. Routing dialect-checks every concrete
+		// target, so this is defense in depth — but when it fires, do not name a
+		// target the caller did not name (a rule-mapped or VM-resolved candidate):
+		// the same named/anonymous rule the router applies to its own mismatches.
 		if !cand.ProviderCfg.Speaks(retrievalDialect) {
-			lastErr = fmt.Errorf("%w: model %q does not serve the %s wire, which %s requires natively", router.ErrDialectMismatch, cand.CanonicalID, retrievalDialect, endpointPath)
+			if cand.CanonicalID == baseModel {
+				lastErr = fmt.Errorf("%w: model %q does not serve the %s wire, which %s requires natively", router.ErrDialectMismatch, cand.CanonicalID, retrievalDialect, endpointPath)
+			} else {
+				lastErr = fmt.Errorf("%w: the model this request is routed to does not serve the %s wire that %s requires natively", router.ErrDialectMismatch, retrievalDialect, endpointPath)
+			}
 			continue
 		}
 		rec.UpstreamDialect = retrievalDialect
@@ -367,7 +378,7 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 				rec.StatusCode = http.StatusBadGateway
 				rec.DurationMs = time.Since(start).Milliseconds()
 				s.telemetry.RecordDecision(rec)
-				writeJSONError(w, http.StatusBadGateway, "upstream response truncated or exceeded size limit")
+				writeJSONError(w, http.StatusBadGateway, "upstream response truncated")
 				return
 			}
 			if len(respBody) > maxResponseBodyBytes {
