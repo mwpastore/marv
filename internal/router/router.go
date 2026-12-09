@@ -21,14 +21,15 @@ import (
 )
 
 var (
-	ErrUnauthorized       = errors.New("invalid or missing virtual key")
-	ErrModelNotAllowed    = errors.New("model not allowed for virtual key")
-	ErrModelNotFound      = errors.New("model not found")
-	ErrLocalOnlyViolation = errors.New("local-only privacy constraint prohibits routing to non-local provider")
-	ErrNoEligibleTarget   = errors.New("no healthy/eligible upstream target available")
-	ErrRoutingLoop        = errors.New("runtime routing loop or max nesting depth exceeded")
-	ErrCapabilityMismatch = errors.New("model does not satisfy request capabilities")
-	ErrDialectMismatch    = errors.New("upstream provider dialect does not match endpoint dialect")
+	ErrUnauthorized          = errors.New("invalid or missing virtual key")
+	ErrModelNotAllowed       = errors.New("model not allowed for virtual key")
+	ErrModelNotFound         = errors.New("model not found")
+	ErrLocalOnlyViolation    = errors.New("local-only privacy constraint prohibits routing to non-local provider")
+	ErrNoEligibleTarget      = errors.New("no healthy/eligible upstream target available")
+	ErrRoutingLoop           = errors.New("runtime routing loop or max nesting depth exceeded")
+	ErrCapabilityMismatch    = errors.New("model does not satisfy request capabilities")
+	ErrDialectMismatch       = errors.New("upstream provider dialect does not match endpoint dialect")
+	ErrClassifierUnsupported = errors.New("endpoint cannot run a virtual-model classifier")
 )
 
 // AuthResult binds an authenticated virtual key to the exact immutable Snapshot
@@ -82,6 +83,27 @@ type Request struct {
 	// spend a classifier call). It does not affect sticky sessions: a caller that must
 	// not read or write pins leaves SessionID empty.
 	SkipClassifier bool
+	// RejectClassifierVMs refuses a complex virtual model with ErrClassifierUnsupported
+	// instead of resolving it (to its catch_all or a classified class). Endpoints with
+	// no prompt to classify — /v1/embeddings and /v1/rerank — set it: a complex model
+	// there is a caller mistake, not something to paper over with a catch_all route.
+	// It covers nested complex models too (a class or fallback VM reached through a
+	// simple one), because the check lives where a complex model is resolved. The
+	// refusal names the model only when the caller named it (top-level or through a
+	// `:modifier` of it); a model reached through a routing rule or nesting gets the
+	// generic "the model this request is routed to" phrasing, as elsewhere, and the
+	// name goes to the log for the operator.
+	RejectClassifierVMs bool
+	// NoTopCatchAll makes an unknown model a 404 instead of routing it to the
+	// top-level routing.catch_all. Endpoints whose wire shape a dialect cannot
+	// express (POST /v1/embeddings, POST /v1/rerank) set it: the dialect check
+	// cannot tell "speaks OpenAI" from "serves /v1/embeddings", so a catch_all
+	// chat target would silently answer embeddings requests — and a llama.cpp or
+	// vLLM server started with --embeddings answers 200 with vectors from a chat
+	// model, turning the misroute into silent garbage. Routing rules still apply:
+	// an operator rule is an explicit choice, unlike a catch-all for whatever the
+	// caller did not name.
+	NoTopCatchAll bool
 	// StateTarget is the concrete `<provider>/<model>` known to hold upstream state the
 	// request continues (an OpenAI Responses API stored response or conversation), or
 	// empty. That state can be served from nowhere else, so when the request would be
@@ -588,7 +610,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 			targetID = baseModel
 		} else if isKnownExposed {
 			targetID = baseModel
-		} else if s.Cfg.Routing.CatchAll != "" {
+		} else if s.Cfg.Routing.CatchAll != "" && !req.NoTopCatchAll {
 			targetID = s.Cfg.Routing.CatchAll
 			dec.UsedTopCatchAll = true
 		} else {
@@ -897,6 +919,24 @@ func (r *Router) resolveComplex(
 	preferredPin *SessionPin,
 	escalatedPin *SessionPin,
 ) ([]PlanStep, error) {
+	// Endpoints without a prompt (embeddings, rerank) refuse complex virtual models
+	// here, before any classification, sticky fast-path or catch_all fallback: the
+	// classifier has no request content to work with, so a complex model is a
+	// configuration/caller mistake the operator should see, not silently reroute.
+	// The client is told the model's name only when it named the model itself;
+	// reached through a routing rule or nesting, it gets the same generic phrasing
+	// the dialect check uses, and the name goes to the log for the operator.
+	if req.RejectClassifierVMs {
+		baseModel, _, _ := config.ParseRequestedModel(req.RequestedModel)
+		if vmID == baseModel {
+			return nil, fmt.Errorf("%w: complex virtual model %q classifies a prompt, and this endpoint carries none; use a simple virtual model, an alias or a direct <provider>/<model> target", ErrClassifierUnsupported, vmID)
+		}
+		r.logger.Info("retrieval endpoint refused a complex virtual model",
+			"virtual_model", vmID,
+			"requested_model", req.RequestedModel)
+		return nil, fmt.Errorf("%w: the model this request is routed to needs an LLM classifier to read a prompt, and this endpoint carries none; it cannot be served here", ErrClassifierUnsupported)
+	}
+
 	hop := RouteHop{
 		VirtualModel:      vmID,
 		ResponseModelMode: vm.ResponseModelMode,

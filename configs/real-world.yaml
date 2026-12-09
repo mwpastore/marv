@@ -144,6 +144,55 @@ providers:
           structured_outputs: true
           reasoning: false
 
+  # The retrieval stack next to the engines (arc-pro-smol): llama.cpp's own server
+  # (pinned, Renovate-bumped) serving Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B,
+  # one service each, sharing one key (embeddings.env and reranker.env hold the same
+  # value in that repo). These replace its nginx retrieval-front: marv serves
+  # POST /v1/embeddings (OpenAI-shaped) and POST /v1/rerank (Cohere-shaped) and
+  # routes by model name, with the same virtual keys, :local-only guarantee and
+  # decision logging as the chat endpoints. No `engine`: an embeddings-only server
+  # gets no engine probes, and the model IDs are passed through as named.
+  "llamacpp-embeddings[iapetus]":
+    local: true
+    endpoint:
+      dialects: [openai]
+      base_url: "http://iapetus.lab.home.arpa:11436"
+    keys:
+      - "${env.RETRIEVAL_API_KEY}"
+    passthrough:
+      - "qwen3-embedding-0.6b"
+
+  "llamacpp-reranker[iapetus]":
+    local: true
+    endpoint:
+      dialects: [openai]
+      base_url: "http://iapetus.lab.home.arpa:11437"
+    keys:
+      - "${env.RETRIEVAL_API_KEY}"
+    passthrough:
+      - "qwen3-reranker-0.6b"
+
+  # Vision/extraction (arc-pro-smol's `vision` service): Qwen3-VL-4B reads images
+  # (receipts, documents) through the OpenAI image input, for OCR and structured
+  # extraction. The Anthropic wire is native, not a shim: upstream llama.cpp's
+  # server documents POST /v1/messages (and /v1/messages/count_tokens) as of the
+  # pinned v1.1.1 (tools/server README, "Anthropic-compatible Messages API"),
+  # the same claim the llamacpp[iapetus] entry above makes for /v1/messages.
+  # Vision is discovered from /props (modalities.vision), so an image request
+  # prunes every target *known* not to accept images and lands here whenever it
+  # is in the plan — e.g. as a weighted fallback of a class. Reachable directly as
+  # vision[iapetus]/Qwen3VL-4B-Instruct-Q8_0 (the served model ID; update if the
+  # repo swaps the GGUF).
+  "vision[iapetus]":
+    local: true
+    discover: true
+    endpoint:
+      engine: llamacpp
+      dialects: [openai, anthropic]
+      base_url: "http://iapetus.lab.home.arpa:11439"
+    keys:
+      - "${env.VISION_API_KEY}"
+
 virtual_keys:
   github-aw:
     name: GitHub Agentic Workflows
@@ -226,6 +275,20 @@ virtual_providers:
           fallbacks:
             - target: openrouter/qwen/qwen4-35b-a3b
               weight: 100
+
+      # Retrieval endpoints (POST /v1/embeddings, POST /v1/rerank): one name each
+      # over the local llama.cpp servers. A complex virtual model cannot serve
+      # these endpoints (no prompt to classify) and is refused with a clear error;
+      # simple models, aliases and direct <provider>/<model> targets can.
+      embeddings:
+        type: simple
+        route:
+          target: "llamacpp-embeddings[iapetus]/qwen3-embedding-0.6b"
+
+      reranker:
+        type: simple
+        route:
+          target: "llamacpp-reranker[iapetus]/qwen3-reranker-0.6b"
 
       coder:
         type: complex
