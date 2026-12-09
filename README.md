@@ -199,6 +199,7 @@ virtual_providers:
 | [Dialects and translation](docs/dialects.md) | Native multi-dialect providers, cross-dialect translation, token counting |
 | [OpenAI Responses API](docs/responses-api.md) | Passthrough, translation, server-held state |
 | [TypeSafe and Ollaya](docs/typesafe.md) | The `typesafe` dialect, `/v1/systemone` |
+| [Embeddings and rerank](docs/retrieval.md) | `/v1/embeddings` and `/v1/rerank`: passthrough, routing, local-only |
 | [Capabilities: discovery, gaps, overrides](docs/capabilities.md) | What marv knows about models and how to correct it |
 | [The model list](docs/model-list.md) | `GET /v1/models` for every SDK |
 | [Logs and metrics](docs/observability.md) | Decision logs, Prometheus, OTLP traces |

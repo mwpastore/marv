@@ -196,6 +196,12 @@ func (s *Server) DataHandler() http.Handler {
 		s.handleInference(w, r, config.DialectTypeSafe, systemOnePath)
 	})
 	mux.HandleFunc("POST "+countTokensPath, s.handleCountTokens)
+	mux.HandleFunc("POST "+embeddingsPath, func(w http.ResponseWriter, r *http.Request) {
+		s.handleRetrieval(w, r, embeddingsPath)
+	})
+	mux.HandleFunc("POST "+rerankPath, func(w http.ResponseWriter, r *http.Request) {
+		s.handleRetrieval(w, r, rerankPath)
+	})
 	return mux
 }
 
@@ -2362,7 +2368,8 @@ func mapRoutingErrorStatus(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, config.ErrUnknownModifier),
 		errors.Is(err, router.ErrCapabilityMismatch),
-		errors.Is(err, router.ErrDialectMismatch):
+		errors.Is(err, router.ErrDialectMismatch),
+		errors.Is(err, router.ErrClassifierUnsupported):
 		return http.StatusBadRequest
 	default:
 		return http.StatusServiceUnavailable

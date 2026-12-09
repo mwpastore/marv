@@ -21,14 +21,15 @@ import (
 )
 
 var (
-	ErrUnauthorized       = errors.New("invalid or missing virtual key")
-	ErrModelNotAllowed    = errors.New("model not allowed for virtual key")
-	ErrModelNotFound      = errors.New("model not found")
-	ErrLocalOnlyViolation = errors.New("local-only privacy constraint prohibits routing to non-local provider")
-	ErrNoEligibleTarget   = errors.New("no healthy/eligible upstream target available")
-	ErrRoutingLoop        = errors.New("runtime routing loop or max nesting depth exceeded")
-	ErrCapabilityMismatch = errors.New("model does not satisfy request capabilities")
-	ErrDialectMismatch    = errors.New("upstream provider dialect does not match endpoint dialect")
+	ErrUnauthorized          = errors.New("invalid or missing virtual key")
+	ErrModelNotAllowed       = errors.New("model not allowed for virtual key")
+	ErrModelNotFound         = errors.New("model not found")
+	ErrLocalOnlyViolation    = errors.New("local-only privacy constraint prohibits routing to non-local provider")
+	ErrNoEligibleTarget      = errors.New("no healthy/eligible upstream target available")
+	ErrRoutingLoop           = errors.New("runtime routing loop or max nesting depth exceeded")
+	ErrCapabilityMismatch    = errors.New("model does not satisfy request capabilities")
+	ErrDialectMismatch       = errors.New("upstream provider dialect does not match endpoint dialect")
+	ErrClassifierUnsupported = errors.New("endpoint cannot run a virtual-model classifier")
 )
 
 // AuthResult binds an authenticated virtual key to the exact immutable Snapshot
@@ -82,6 +83,13 @@ type Request struct {
 	// spend a classifier call). It does not affect sticky sessions: a caller that must
 	// not read or write pins leaves SessionID empty.
 	SkipClassifier bool
+	// RejectClassifierVMs refuses a complex virtual model with ErrClassifierUnsupported
+	// instead of resolving it (to its catch_all or a classified class). Endpoints with
+	// no prompt to classify — /v1/embeddings and /v1/rerank — set it: a complex model
+	// there is a caller mistake, not something to paper over with a catch_all route.
+	// It covers nested complex models too (a class or fallback VM reached through a
+	// simple one), because the check lives where a complex model is resolved.
+	RejectClassifierVMs bool
 	// StateTarget is the concrete `<provider>/<model>` known to hold upstream state the
 	// request continues (an OpenAI Responses API stored response or conversation), or
 	// empty. That state can be served from nowhere else, so when the request would be
@@ -897,6 +905,14 @@ func (r *Router) resolveComplex(
 	preferredPin *SessionPin,
 	escalatedPin *SessionPin,
 ) ([]PlanStep, error) {
+	// Endpoints without a prompt (embeddings, rerank) refuse complex virtual models
+	// here, before any classification, sticky fast-path or catch_all fallback: the
+	// classifier has no request content to work with, so a complex model is a
+	// configuration/caller mistake the operator should see, not silently reroute.
+	if req.RejectClassifierVMs {
+		return nil, fmt.Errorf("%w: complex virtual model %q classifies a prompt, and this endpoint carries none; use a simple virtual model, an alias or a direct <provider>/<model> target", ErrClassifierUnsupported, vmID)
+	}
+
 	hop := RouteHop{
 		VirtualModel:      vmID,
 		ResponseModelMode: vm.ResponseModelMode,

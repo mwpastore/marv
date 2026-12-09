@@ -19,6 +19,7 @@ import (
 // ClassifierErrorType map them by message prefix).
 var errorTextSources = []string{
 	"proxy.go",
+	"retrieval.go",
 	"responses.go",
 	"../router/router.go",
 	"../router/classifier.go",
@@ -85,6 +86,7 @@ var errorTextPins = map[string]errorTextPin{
 	"no healthy/eligible upstream target available":                         {"proxy", "no_eligible_target"},
 	"runtime routing loop or max nesting depth exceeded":                    {"proxy", "routing_loop"},
 	"model does not satisfy request capabilities":                           {"proxy", "capability_mismatch"},
+	"endpoint cannot run a virtual-model classifier":                        {"proxy", "classifier_unsupported"},
 	"upstream provider dialect does not match endpoint dialect":             {"proxy", "dialect_mismatch"},
 	"local-only privacy constraint prohibits routing to non-local provider": {"proxy", "local_only_violation"},
 	// classifier.go
