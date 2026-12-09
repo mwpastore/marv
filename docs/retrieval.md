@@ -53,11 +53,14 @@ curl localhost:8080/v1/rerank \
 - **Retryable upstream failures** (401/402/408/429/5xx/529) fall back to the next candidate with key rotation, exactly as for inference. When every candidate fails retryably, the last upstream answer is relayed (including `Retry-After`); an upstream 401/402 is marv's own credential problem and maps to a generic 502.
 - **A 400 is the caller's problem**: relayed verbatim, no fallback.
 - **A 404/405/501 means the server does not serve the endpoint's route** (llama.cpp without `--embeddings` answers 501). That is diagnostic, not a failure: the candidate is skipped like any pre-commit failure, its breaker slot is released neutral (the server is healthy, it just does not serve this endpoint), and the answer is relayed only when no candidate serves the path.
+- **A 3xx is relayed verbatim**, with one caveat: marv does not follow upstream redirects and the response-header allow-list strips `Location`, so a client cannot follow one. Treating 3xx as route-not-served here (and the allow-list question for inference) is tracked in [#101](https://github.com/mwpastore/marv/issues/101).
 - **An open circuit breaker** is a 503 with `Retry-After`, as for inference.
 
 ## Size limits
 
-Requests and responses share marv's 32 MiB body caps. An OpenAI-shaped embeddings answer is float JSON and a large batch is normal-sized — 1024 vectors of 3072 dimensions run 40–60 MB — so a response over the cap answers 502 naming marv's limit; the candidate is **not** penalised (no breaker or key-health impact), because the upstream fully succeeded and the limit is marv's buffering policy. Split the batch. Streaming the response copy — so the cap would bound buffering instead of operability, at the cost of the response-model rewrite and usage accounting — is a possible follow-up.
+Requests and responses share marv's 32 MiB body caps. An OpenAI-shaped embeddings answer is float JSON and a large batch is normal-sized — 1024 vectors of 3072 dimensions run 40–60 MB — so a response over the cap answers 502 naming marv's limit; the candidate is **not** penalised (no breaker or key-health impact), because the upstream fully succeeded and the limit is marv's buffering policy. Split the batch.
+
+The 502 is deliberate for now, with a known cost: OpenAI-style SDKs auto-retry 5xx, and this failure is deterministic, so each retry re-spends the same upstream compute. A non-retryable class (413/422-flavoured) would make "split the batch" self-enforcing, and streaming the response copy — so the cap bounds buffering instead of operability, which would make the class largely disappear — costs the response-model rewrite and usage accounting this handler keeps. Both decisions are deliberately bundled with roadmap item 26 (audio endpoints: base64 transcription payloads are the same large-response class) rather than taken here (owner-accepted 2026-12-10).
 
 ## Observability
 
