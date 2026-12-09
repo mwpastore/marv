@@ -173,11 +173,14 @@ providers:
       - "qwen3-reranker-0.6b"
 
   # Vision/extraction (arc-pro-smol's `vision` service): Qwen3-VL-4B reads images
-  # (receipts, documents) through the OpenAI image input and native Anthropic
-  # Messages, for OCR and structured extraction. Vision is discovered from /props
-  # (modalities.vision), so an image request prunes every target *known* not to
-  # accept images and lands here whenever it is in the plan — e.g. as a weighted
-  # fallback of a class. Reachable directly as
+  # (receipts, documents) through the OpenAI image input, for OCR and structured
+  # extraction. The Anthropic wire is native, not a shim: upstream llama.cpp's
+  # server documents POST /v1/messages (and /v1/messages/count_tokens) as of the
+  # pinned v1.1.1 (tools/server README, "Anthropic-compatible Messages API"),
+  # the same claim the llamacpp[iapetus] entry above makes for /v1/messages.
+  # Vision is discovered from /props (modalities.vision), so an image request
+  # prunes every target *known* not to accept images and lands here whenever it
+  # is in the plan — e.g. as a weighted fallback of a class. Reachable directly as
   # vision[iapetus]/Qwen3VL-4B-Instruct-Q8_0 (the served model ID; update if the
   # repo swaps the GGUF).
   "vision[iapetus]":

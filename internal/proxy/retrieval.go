@@ -81,6 +81,11 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 		// endpoint does not carry: refuse it instead of silently taking catch_all.
 		SkipClassifier:      true,
 		RejectClassifierVMs: true,
+		// An unknown model is a 404, never the top-level catch_all: the dialect
+		// check cannot tell "speaks OpenAI" from "serves /v1/embeddings", so a
+		// catch_all chat target would silently answer these requests (and a server
+		// started with --embeddings answers 200 with vectors from a chat model).
+		NoTopCatchAll: true,
 		// SessionID deliberately empty: retrieval calls are stateless and never
 		// read or write a sticky pin.
 	}
@@ -265,6 +270,7 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 			rec.NoteUpstreamAttemptKey(keyIdx)
 			setUpstreamKey(upReq.Header, cand.ProviderCfg, retrievalDialect, upKey)
 
+			attemptStart := time.Now()
 			upResp, err := s.nonStreamClient.Do(upReq)
 			if err != nil {
 				attemptCancel()
@@ -285,6 +291,26 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 			}
 
 			rec.NoteUpstreamAttemptResponse(upResp.StatusCode)
+
+			// A server without the endpoint's route (llama.cpp without --embeddings
+			// answers 501; a server without the path 404/405) is diagnostically unable
+			// to serve this endpoint, not failing: it is skipped like any pre-commit
+			// failure, and its answer is relayed only if no candidate serves the path.
+			// The breaker is released neutral — the server is healthy, it just does not
+			// serve this endpoint — and no passive failure or catalog record is fed.
+			if retrievalEndpointMissing(upResp.StatusCode) {
+				errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 256*1024))
+				lastRespStatus = upResp.StatusCode
+				lastRespBody = errBody
+				lastRespHeaders = upResp.Header.Clone()
+				candStatus = upResp.StatusCode
+				upResp.Body.Close()
+				attemptCancel()
+				lastErr = fmt.Errorf("upstream HTTP %d: %s not served", upResp.StatusCode, endpointPath)
+				candOutcome = router.OutcomeNeutral
+				candFailReason = "path_not_served"
+				break
+			}
 
 			// Pre-first-byte retryable status (401/402/408/429/5xx/529): fall back to
 			// the next candidate, rotating keys on the same candidate first.
@@ -326,7 +352,7 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 			upResp.Body.Close()
 			attemptCancel()
 
-			if readErr != nil || len(respBody) > maxResponseBodyBytes {
+			if readErr != nil {
 				if r.Context().Err() != nil {
 					releaseBreaker(0, router.OutcomeAborted, "")
 					rec.StatusCode = 499
@@ -336,16 +362,29 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 					return
 				}
 				releaseBreaker(0, router.OutcomeTransportError, "truncated_response")
-				if readErr != nil {
-					rec.Error = fmt.Sprintf("upstream response read error: %v", readErr)
-					s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, readErr)
-				} else {
-					rec.Error = fmt.Sprintf("upstream response exceeded %d byte limit", maxResponseBodyBytes)
-				}
+				rec.Error = fmt.Sprintf("upstream response read error: %v", readErr)
+				s.catalog.RecordTransportError(cand.ProviderID, cand.UpstreamModel, keyIdx, readErr)
 				rec.StatusCode = http.StatusBadGateway
 				rec.DurationMs = time.Since(start).Milliseconds()
 				s.telemetry.RecordDecision(rec)
 				writeJSONError(w, http.StatusBadGateway, "upstream response truncated or exceeded size limit")
+				return
+			}
+			if len(respBody) > maxResponseBodyBytes {
+				// marv's own buffering limit, not an upstream failure: the answer
+				// arrived complete and the compute was spent (a 1024-vector batch of
+				// 3072-dim embeddings is routinely 40-60 MB). Release the breaker
+				// neutral and record no catalog failure, and name the limit so the
+				// caller can split the batch. Streaming the copy instead — so the cap
+				// only bounds buffering, not operability — would drop the
+				// response-model rewrite and usage accounting this handler keeps, so
+				// it stays a documented limit for now.
+				releaseBreaker(0, router.OutcomeNeutral, "response_too_large")
+				rec.Error = fmt.Sprintf("upstream response exceeded marv's %d byte response limit", maxResponseBodyBytes)
+				rec.StatusCode = http.StatusBadGateway
+				rec.DurationMs = time.Since(start).Milliseconds()
+				s.telemetry.RecordDecision(rec)
+				writeJSONError(w, http.StatusBadGateway, rec.Error)
 				return
 			}
 
@@ -362,8 +401,9 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 			rec.UpstreamProvider = cand.ProviderID
 			rec.UpstreamModel = cand.UpstreamModel
 			rec.StatusCode = upResp.StatusCode
-			// Total latency, not first-token latency: pass 0 for TTFT breaker evaluation.
-			rec.TTFTMs = time.Since(start).Milliseconds()
+			// Per-attempt latency, as for inference: the time this candidate took,
+			// not the whole cascade up to it.
+			rec.TTFTMs = time.Since(attemptStart).Milliseconds()
 			releaseBreaker(0, router.OutcomeSuccess, "")
 			rec.ResponseBodyDebug = s.telemetry.SanitizeDebugBody(respBody, redactDebug, auth.VirtualKey.DebugLogging)
 			rec.Usage = bodyTokenUsage(upResp.StatusCode, respBody)
@@ -409,6 +449,24 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 		return
 	}
 
+	if errors.Is(lastErr, router.ErrDialectMismatch) {
+		rec.StatusCode = http.StatusBadRequest
+		rec.Error = lastErr.Error()
+		rec.DurationMs = time.Since(start).Milliseconds()
+		s.telemetry.RecordDecision(rec)
+		writeJSONError(w, http.StatusBadRequest, lastErr.Error())
+		return
+	}
+
+	if errors.Is(lastErr, router.ErrLocalOnlyViolation) {
+		rec.StatusCode = http.StatusForbidden
+		rec.Error = lastErr.Error()
+		rec.DurationMs = time.Since(start).Milliseconds()
+		s.telemetry.RecordDecision(rec)
+		writeJSONError(w, http.StatusForbidden, lastErr.Error())
+		return
+	}
+
 	if lastBreakerBlocked {
 		rec.StatusCode = http.StatusServiceUnavailable
 		if lastErr != nil {
@@ -437,6 +495,15 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 	s.telemetry.RecordDecision(rec)
 	// Never leak internal upstream URLs or Go transport errors to clients.
 	writeJSONError(w, http.StatusBadGateway, "upstream request failed")
+}
+
+// retrievalEndpointMissing reports whether a status means the server does not
+// serve this endpoint's path at all (llama.cpp without --embeddings answers 501;
+// a server without the route 404/405), as opposed to rejecting the request.
+func retrievalEndpointMissing(status int) bool {
+	return status == http.StatusNotFound ||
+		status == http.StatusMethodNotAllowed ||
+		status == http.StatusNotImplemented
 }
 
 // readRetrievalBody reads the size-capped request body and extracts the top-level

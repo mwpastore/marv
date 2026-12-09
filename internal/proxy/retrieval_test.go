@@ -22,18 +22,20 @@ import (
 )
 
 type retrievalFixture struct {
-	embSrv     *httptest.Server
-	cloudSrv   *httptest.Server
-	dataSrv    *httptest.Server
-	tel        *telemetry.Collector
-	embHits    atomic.Int32
-	cloudHits  atomic.Int32
-	embStatus  atomic.Int32 // when set, /v1/embeddings and /v1/rerank answer with it
-	cloudModel string       // the model id the cloud server last saw
-	mu         sync.Mutex
-	lastBody   string
-	lastPath   string
-	lastAuth   string
+	embSrv      *httptest.Server
+	cloudSrv    *httptest.Server
+	dataSrv     *httptest.Server
+	tel         *telemetry.Collector
+	embHits     atomic.Int32
+	cloudHits   atomic.Int32
+	embStatus   atomic.Int32 // when set, /v1/embeddings and /v1/rerank answer with it
+	cloudStatus atomic.Int32 // same, for the cloud server (answers with Retry-After)
+	embOversize atomic.Bool  // when set, the local server answers with an over-cap body
+	cloudModel  string       // the model id the cloud server last saw
+	mu          sync.Mutex
+	lastBody    string
+	lastPath    string
+	lastAuth    string
 }
 
 func newRetrievalFixture(t *testing.T) *retrievalFixture {
@@ -55,6 +57,11 @@ func newRetrievalFixture(t *testing.T) *retrievalFixture {
 		case "/props":
 			w.Write([]byte(`{"total_slots":2,"modalities":{"vision":false},"default_generation_settings":{"n_ctx":8192}}`))
 		case "/v1/embeddings", "/v1/rerank":
+			if f.embOversize.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(strings.Repeat("0", maxResponseBodyBytes+1)))
+				return
+			}
 			if s := int(f.embStatus.Load()); s != 0 {
 				w.WriteHeader(s)
 				fmt.Fprintf(w, `{"error":{"message":"injected %d"}}`, s)
@@ -88,6 +95,12 @@ func newRetrievalFixture(t *testing.T) *retrievalFixture {
 		case "/v1/models":
 			w.Write([]byte(`{"data":[{"id":"qwen3-embedding-0.6b"}]}`))
 		case "/v1/embeddings", "/v1/rerank":
+			if s := int(f.cloudStatus.Load()); s != 0 {
+				w.Header().Set("Retry-After", "7")
+				w.WriteHeader(s)
+				fmt.Fprintf(w, `{"error":{"message":"cloud injected %d"}}`, s)
+				return
+			}
 			var req struct {
 				Model string `json:"model"`
 			}
@@ -135,6 +148,13 @@ virtual_keys:
     key: vk-local-only
     force_local_only: true
 routing:
+  rules:
+    # A complex VM reached through a rule: the client never names it, so a
+    # refusal must not either (see TestRetrievalRuleReachedComplexRefusal).
+    - name: route-hidden-coder
+      scope: all
+      when: 'model == "hidden-coder"'
+      target: virtual/coder
   catch_all: virtual/emb
 virtual_providers:
   virtual:
@@ -225,8 +245,8 @@ func TestRetrievalPassthroughEmbeddingsAndRerank(t *testing.T) {
 		}
 		respBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		want := `"relevance_score"` // the reranker fake answers with scores; the
-		// embeddings fake with vectors (both fake /v1/rerank and /v1/embeddings).
+		var want string
+		// The reranker fake answers with scores; the embeddings fake with vectors.
 		if tc.path == "/v1/rerank" {
 			want = `"relevance_score"`
 		} else {
@@ -428,5 +448,143 @@ func TestRetrievalUpstreamAuthMapsTo502(t *testing.T) {
 	resp.Body.Close()
 	if strings.Contains(string(b), "emb[iapetus]") || !strings.Contains(string(b), "upstream authentication or billing error") {
 		t.Errorf("502 body leaks upstream detail: %s", b)
+	}
+}
+
+// An unknown model on a retrieval endpoint is a 404, never the top-level
+// catch_all: the dialect check cannot tell "speaks OpenAI" from "serves
+// /v1/embeddings", and this fixture's catch_all (virtual/emb, or any chat
+// catch_all) must not silently answer the request.
+func TestRetrievalUnknownModelIsNotFound(t *testing.T) {
+	f := newRetrievalFixture(t)
+	for _, path := range []string{"/v1/embeddings", "/v1/rerank"} {
+		resp := f.post(t, path, "vk-mike", withModel(embBody, "nope/not-exposed"))
+		if resp.StatusCode != http.StatusNotFound {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("%s unknown model: status %d body %s, want 404", path, resp.StatusCode, b)
+		}
+		resp.Body.Close()
+	}
+	if f.embHits.Load() != 0 || f.cloudHits.Load() != 0 {
+		t.Errorf("unknown model reached an upstream (emb=%d cloud=%d)", f.embHits.Load(), f.cloudHits.Load())
+	}
+}
+
+// Non-retryable upstream answers relay verbatim; a missing route (404/501) is
+// diagnostic rather than a failure: it falls back like any pre-commit failure
+// and is relayed only when no candidate serves the path.
+func TestRetrievalNonRetryableStatuses(t *testing.T) {
+	f := newRetrievalFixture(t)
+
+	// A 400 is the caller's problem: relayed verbatim, no fallback, no hits.
+	f.embStatus.Store(http.StatusBadRequest)
+	resp := f.post(t, "/v1/embeddings", "vk-mike", withModel(embBody, "emb[iapetus]/qwen3-emb"))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("upstream 400: status %d, want verbatim 400", resp.StatusCode)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(b), "injected 400") {
+		t.Errorf("400 body not relayed: %s", b)
+	}
+	if f.embHits.Load() != 0 || f.cloudHits.Load() != 0 {
+		t.Errorf("a relayed client error must not fall back (emb=%d cloud=%d)", f.embHits.Load(), f.cloudHits.Load())
+	}
+
+	// A 501 (llama.cpp without --embeddings) with a fallback configured: the
+	// candidate is skipped and the next one serves the request.
+	f.embStatus.Store(http.StatusNotImplemented)
+	resp = f.post(t, "/v1/embeddings", "vk-mike", withModel(embBody, "virtual/emb"))
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("501 with fallback: status %d body %s, want the fallback's 200", resp.StatusCode, b)
+	}
+	resp.Body.Close()
+	if f.cloudHits.Load() != 1 {
+		t.Errorf("501 fallback: cloud hits = %d, want 1", f.cloudHits.Load())
+	}
+
+	// A 501 with no other candidate: relayed verbatim, so the operator sees the
+	// real diagnosis instead of a generic upstream failure.
+	f.embStatus.Store(http.StatusNotImplemented)
+	resp = f.post(t, "/v1/embeddings", "vk-mike", withModel(embBody, "emb[iapetus]/qwen3-emb"))
+	if resp.StatusCode != http.StatusNotImplemented {
+		t.Errorf("501 without fallback: status %d, want verbatim 501", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+// Every candidate retryable: the last upstream answer is relayed, Retry-After
+// included, rather than a generic failure.
+func TestRetrievalAllRetryableRelaysLast(t *testing.T) {
+	f := newRetrievalFixture(t)
+	f.embStatus.Store(http.StatusServiceUnavailable)
+	f.cloudStatus.Store(http.StatusServiceUnavailable)
+
+	resp := f.post(t, "/v1/embeddings", "vk-mike", withModel(embBody, "virtual/emb"))
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("all-retryable: status %d, want the relayed 503", resp.StatusCode)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(b), "cloud injected 503") {
+		t.Errorf("expected the last (cloud) answer relayed, got %s", b)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "7" {
+		t.Errorf("Retry-After = %q, want the upstream's 7", got)
+	}
+}
+
+// marv's response cap is a policy limit, not an upstream failure: 502 naming
+// the limit, and the candidate is not penalised — the next request still
+// reaches it.
+func TestRetrievalOversizedResponseIsPolicy(t *testing.T) {
+	f := newRetrievalFixture(t)
+	f.embOversize.Store(true)
+
+	resp := f.post(t, "/v1/embeddings", "vk-mike", withModel(embBody, "emb[iapetus]/qwen3-emb"))
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("oversized response: status %d, want 502", resp.StatusCode)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	msg := string(b)
+	if !strings.Contains(msg, "marv's") || !strings.Contains(msg, "33554432") {
+		t.Errorf("502 must name marv's limit: %s", msg)
+	}
+
+	// No breaker or key penalty: the same candidate serves the next request.
+	f.embOversize.Store(false)
+	resp = f.post(t, "/v1/embeddings", "vk-mike", withModel(embBody, "emb[iapetus]/qwen3-emb"))
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("after oversized response: status %d body %s, want 200", resp.StatusCode, b)
+	}
+	resp.Body.Close()
+}
+
+// A complex virtual model reached through a routing rule is refused without
+// naming it: the client never named the model, and no client-side choice can
+// avoid it — the operator has to fix the config.
+func TestRetrievalRuleReachedComplexRefusalIsGeneric(t *testing.T) {
+	f := newRetrievalFixture(t)
+	resp := f.post(t, "/v1/embeddings", "vk-mike", withModel(embBody, "hidden-coder"))
+	if resp.StatusCode != http.StatusBadRequest {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("rule-reached complex model: status %d body %s, want 400", resp.StatusCode, b)
+	}
+	var errResp struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&errResp)
+	resp.Body.Close()
+	msg := errResp.Error.Message
+	if !strings.Contains(msg, "routed to") {
+		t.Errorf("expected the generic routed-to phrasing, got %q", msg)
+	}
+	if strings.Contains(msg, "coder") || strings.Contains(msg, "virtual/") {
+		t.Errorf("refusal must not name a model the client did not: %q", msg)
 	}
 }
