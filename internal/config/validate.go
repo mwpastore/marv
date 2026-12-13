@@ -90,8 +90,13 @@ func Validate(cfg *Config) error {
 			errs = append(errs, ValidateCapabilities(fmt.Sprintf("provider %q: models.%s.capabilities", id, m), mv.Capabilities)...)
 		}
 		ep := p.Endpoint
-		if ep.Engine != "" && ep.Engine != EngineLlamaCpp && ep.Engine != EngineVLLM && ep.Engine != EngineOllaya {
-			errs = append(errs, fmt.Errorf("provider %q: unsupported endpoint.engine %q (expected 'llamacpp', 'vllm' or 'ollaya')", id, ep.Engine))
+		if ep.Engine != "" && ep.Engine != EngineLlamaCpp && ep.Engine != EngineVLLM && ep.Engine != EngineOllaya && ep.Engine != EngineGemini {
+			errs = append(errs, fmt.Errorf("provider %q: unsupported endpoint.engine %q (expected 'llamacpp', 'vllm', 'ollaya' or 'gemini')", id, ep.Engine))
+		}
+		if ep.Engine == EngineGemini && len(ep.Dialects) > 0 && ep.Dialects[0] != "openai" {
+			// The engine is the OpenAI-compatibility layer: discovery and the
+			// thought-signature handling both assume that wire.
+			errs = append(errs, fmt.Errorf("provider %q: endpoint.engine 'gemini' requires 'openai' as the primary dialect (got endpoint.dialects %v)", id, ep.Dialects))
 		}
 		if ep.Engine == EngineOllaya && len(ep.Dialects) > 0 && ep.Dialects[0] != DialectTypeSafe {
 			// Ollaya serves no chat API: discovery and inference would both hit endpoints it lacks.

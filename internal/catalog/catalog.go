@@ -1016,6 +1016,9 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 		if err != nil {
 			return nil, usedKeyIdx, 0, fmt.Errorf("parse /v1/models: %w", err)
 		}
+		if pr.cfg.Endpoint.Engine == config.EngineGemini {
+			pageModels = trimGeminiModelPrefix(pageModels)
+		}
 		for k, v := range pageModels {
 			all[k] = v
 		}
@@ -1024,6 +1027,10 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 			break
 		}
 		afterID = lastID
+	}
+
+	if pr.cfg.Endpoint.Engine == config.EngineGemini {
+		c.mergeGeminiNativeModels(ctx, pr, all)
 	}
 
 	return all, usedKeyIdx, 0, nil

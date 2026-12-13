@@ -47,6 +47,9 @@ func isCapabilityDiscoverable(engine, name string) bool {
 		return name == "vision" || name == "context_window" || name == "max_input_tokens"
 	case config.EngineVLLM:
 		return name == "context_window" || name == "max_input_tokens"
+	case config.EngineGemini:
+		// The native model list; `reasoning` only when the model thinks.
+		return name == "context_window" || name == "max_input_tokens" || name == "max_output_tokens"
 	default:
 		return false
 	}
