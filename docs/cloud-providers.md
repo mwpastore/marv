@@ -78,6 +78,8 @@ providers:
 
 The other OpenAI-compatible names above default to `endpoint.dialects: [openai]` and bearer auth (DeepSeek and Fireworks are the exception: `[openai, anthropic]`, see [Anthropic Messages endpoints](#anthropic-messages-endpoints-deepseek-fireworks)). Two serve the OpenAI-compatible API under a path prefix, which the base-URL default already accounts for: Groq under `/openai` and Fireworks under `/inference`. A trailing `/v1` on any `base_url` is trimmed, so `https://api.groq.com/openai/v1` and `https://api.groq.com/openai` are the same provider.
 
+A Cerebras provider whose `base_url` host is `api.cerebras.ai` additionally gets the vendor's public model-metadata endpoint (`GET /public/v1/models`, unauthenticated — the provider key is never sent there) merged into discovery: it fills capability flags and token limits the bare authenticated list does not state, values the main list stated win, and any failure of it is ignored. A Cerebras reached through a gateway does not get the merge (see [capabilities.md](capabilities.md)).
+
 `local` defaults to `false`: a provider is non-local unless it says otherwise, which is what makes [`:local-only`](privacy.md) fail closed. A provider named after a cloud endpoint (any row in the table above) must not also say `local: true` without stating its own `endpoint.base_url`: the name would silently resolve to the public cloud URL while the privacy machinery treats it as on-prem, so startup rejects it.
 
 ## Google Gemini
@@ -159,7 +161,7 @@ Hosted providers are health-checked without spending tokens (reachability and `/
 
 ## Capabilities of cloud models
 
-marv ships an offline table of well-known hosted models (vision, tools, structured outputs, reasoning, token limits) and also reads vendor model lists (Anthropic's `/v1/models`, OpenRouter's, Gemini's native list) when it can. It also reads Fireworks' undocumented `/inference/v1/models` (per-entry `context_length`, `supports_image_input`, `supports_tools`) on the OpenAI wire; see [capabilities.md](capabilities.md) for the mapping, for why its `routers/...` entries are kept on that wire, and for the one operational consequence of what it does *not* map: `supports_chat` is unread, so a non-chat entry stays listed and fails open. Anything it gets wrong can be overridden per provider or model.
+marv ships an offline table of well-known hosted models (vision, tools, structured outputs, reasoning, token limits) and also reads vendor model lists (Anthropic's `/v1/models`, OpenRouter's, Gemini's native list, Cerebras's public list) when it can. It also reads Fireworks' undocumented `/inference/v1/models` (per-entry `context_length`, `supports_image_input`, `supports_tools`) on the OpenAI wire; see [capabilities.md](capabilities.md) for the mapping, for why its `routers/...` entries are kept on that wire, and for the one operational consequence of what it does *not* map: `supports_chat` is unread, so a non-chat entry stays listed and fails open. Anything it gets wrong can be overridden per provider or model.
 
 ## Cross-dialect use
 

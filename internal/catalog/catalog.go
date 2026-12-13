@@ -1035,6 +1035,10 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 	if pr.cfg.Endpoint.Engine == config.EngineGemini {
 		c.mergeGeminiNativeModels(ctx, pr, all)
 	}
+	// Host-keyed, Cerebras-only public metadata merge (issue #114): no engine
+	// value, no config knob — the merge itself checks the host and returns
+	// for every other provider.
+	c.mergeCerebrasPublicModels(ctx, pr, all)
 
 	return all, usedKeyIdx, 0, nil
 }

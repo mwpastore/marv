@@ -800,6 +800,13 @@ const (
 	GeminiDefaultBaseURL = "https://" + GeminiAPIHost + "/v1beta/openai"
 )
 
+// CerebrasAPIHost is the Cerebras inference API's host. A provider whose
+// normalized base_url is on it also gets Cerebras's public model-metadata
+// endpoint (/public/v1/models) merged into discovery (see
+// internal/catalog/cerebras.go); a Cerebras reached through a gateway does
+// not, because the gateway does not serve that path.
+const CerebrasAPIHost = "api.cerebras.ai"
+
 // providerDefaults are the base URLs that follow from a provider's name. Every
 // entry is a first-party hosted API marv can reach with just a key and a wire
 // dialect; anything else requires an explicit endpoint.base_url. Names are
@@ -839,7 +846,7 @@ var providerDefaults = map[string]providerDefault{
 		dialects:        []string{"openai", "anthropic"},
 		dialectBaseURLs: map[string]string{"anthropic": "https://api.deepseek.com/anthropic"},
 	},
-	"cerebras": {baseURL: "https://api.cerebras.ai"},
+	"cerebras": {baseURL: "https://" + CerebrasAPIHost},
 	"together": {baseURL: "https://api.together.xyz"},
 	// Fireworks serves Anthropic Messages at the same base as its OpenAI
 	// endpoint (probe-verified 2026-12-13), so it has no dialect_base_urls entry:
