@@ -833,7 +833,9 @@ var providerDefaults = map[string]providerDefault{
 	"google":     {baseURL: GeminiDefaultBaseURL},
 	"typesafe":   {baseURL: "https://api.typesafe.ai", dialects: []string{DialectTypeSafe}},
 	// OpenAI-compatible hosts, bearer auth; /v1/models discovery where the vendor
-	// serves one in the shape marv parses (Mistral and Fireworks do not yet: #108).
+	// serves one in a shape marv parses (data envelope or bare array; Mistral
+	// serves the bare array, #108; Fireworks serves an undocumented-but-real
+	// list that parses).
 	"xai":     {baseURL: "https://api.x.ai"},
 	"groq":    {baseURL: "https://api.groq.com/openai"},
 	"mistral": {baseURL: "https://api.mistral.ai"},
