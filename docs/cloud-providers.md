@@ -1,6 +1,6 @@
 # Cloud providers and models
 
-How marv talks to hosted APIs (Anthropic, OpenAI, Google Gemini, OpenRouter, anything OpenAI-compatible) and how their models appear to clients. For self-hosted servers see [local-providers.md](local-providers.md).
+How marv talks to hosted APIs (Anthropic, OpenAI, Google Gemini, OpenRouter, xAI, Groq, Mistral, DeepSeek, Cerebras, Together, Fireworks, anything OpenAI-compatible) and how their models appear to clients. For self-hosted servers see [local-providers.md](local-providers.md).
 
 ## Configuration schema
 
@@ -10,7 +10,7 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 providers:
   <name>:                          # anthropic | openai | google | openrouter | typesafe | any other ID
     endpoint:
-      base_url: <url>              # default from the name for the five above (table below);
+      base_url: <url>              # default from the name for the providers in the table below;
                                    # required otherwise; a trailing / or /v1 is dropped
       engine: gemini               # default for name google and for any base_url on
                                    # generativelanguage.googleapis.com; see Google Gemini below
@@ -47,6 +47,13 @@ A provider is a named upstream under `providers:`. Wire settings live under `end
 | `google` | `[openai]` | `https://generativelanguage.googleapis.com/v1beta/openai` (see [Google Gemini](#google-gemini)) |
 | `openrouter` | `[openai]` | `https://openrouter.ai/api` |
 | `typesafe` | `[typesafe]` | `https://api.typesafe.ai` (see [typesafe.md](typesafe.md)) |
+| `xai` | `[openai]` | `https://api.x.ai` |
+| `groq` | `[openai]` | `https://api.groq.com/openai` |
+| `mistral` | `[openai]` | `https://api.mistral.ai` |
+| `deepseek` | `[openai]` | `https://api.deepseek.com` |
+| `cerebras` | `[openai]` | `https://api.cerebras.ai` |
+| `together` | `[openai]` | `https://api.together.xyz` |
+| `fireworks` | `[openai]` | `https://api.fireworks.ai/inference` |
 | anything else | `[openai]` | required |
 
 ```yaml
@@ -60,10 +67,14 @@ providers:
   openrouter:
     keys: ["${env.OPENROUTER_API_KEY}"]
     passthrough: ["qwen/qwen3.8-27b"]
+  groq:                           # a named OpenAI-compatible host needs only a key
+    keys: ["${env.GROQ_API_KEY}"]
   together:                       # any other OpenAI-compatible host
     endpoint: {base_url: https://api.together.xyz}
     keys: ["${env.TOGETHER_API_KEY}"]
 ```
+
+The seven OpenAI-compatible names above (plus `openai` and `openrouter`) all default to `endpoint.dialects: [openai]` and bearer auth. Two serve the OpenAI-compatible API under a path prefix, which the base-URL default already accounts for: Groq under `/openai` and Fireworks under `/inference`. A trailing `/v1` on any `base_url` is trimmed, so `https://api.groq.com/openai/v1` and `https://api.groq.com/openai` are the same provider.
 
 `local` defaults to `false`: a provider is non-local unless it says otherwise, which is what makes [`:local-only`](privacy.md) fail closed.
 

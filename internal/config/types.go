@@ -211,7 +211,8 @@ type ProviderEndpoint struct {
 	// makes that the default when dialects is omitted.
 	Engine string `yaml:"engine"`
 	// BaseURL is the provider's primary upstream URL. When omitted, defaults from the
-	// provider name (anthropic, openai, openrouter, google, typesafe).
+	// provider name (see providerDefaults: anthropic, openai, openrouter, google,
+	// typesafe, xai, groq, mistral, deepseek, cerebras, together, fireworks).
 	BaseURL string `yaml:"base_url"`
 	// Dialects lists every wire dialect ("openai" | "anthropic" | "typesafe") the provider
 	// serves natively, primary first. The primary dialect (Dialects[0]) is used for
@@ -793,6 +794,32 @@ const (
 	GeminiAPIHost        = "generativelanguage.googleapis.com"
 	GeminiDefaultBaseURL = "https://" + GeminiAPIHost + "/v1beta/openai"
 )
+
+// providerDefaults are the base URLs that follow from a provider's name. Every
+// entry is a first-party hosted API marv can reach with just a key and a wire
+// dialect; anything else requires an explicit endpoint.base_url. Names are
+// matched exactly (before the usual lower-casing/trimming of declarations, the
+// map key is used as written).
+type providerDefault struct {
+	baseURL  string
+	dialects []string // nil means the generic [openai] default
+}
+
+var providerDefaults = map[string]providerDefault{
+	"anthropic":  {baseURL: "https://api.anthropic.com", dialects: []string{"anthropic"}},
+	"openai":     {baseURL: "https://api.openai.com"},
+	"openrouter": {baseURL: "https://openrouter.ai/api"},
+	"google":     {baseURL: GeminiDefaultBaseURL},
+	"typesafe":   {baseURL: "https://api.typesafe.ai", dialects: []string{DialectTypeSafe}},
+	// OpenAI-compatible hosts, bearer auth, /v1/models discovery.
+	"xai":       {baseURL: "https://api.x.ai"},
+	"groq":      {baseURL: "https://api.groq.com/openai"},
+	"mistral":   {baseURL: "https://api.mistral.ai"},
+	"deepseek":  {baseURL: "https://api.deepseek.com"},
+	"cerebras":  {baseURL: "https://api.cerebras.ai"},
+	"together":  {baseURL: "https://api.together.xyz"},
+	"fireworks": {baseURL: "https://api.fireworks.ai/inference"},
+}
 
 // Upstream auth header styles accepted in dialect_auth.
 const (

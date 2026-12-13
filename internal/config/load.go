@@ -254,29 +254,19 @@ func applyDefaults(cfg *Config) {
 		}
 		p.Endpoint.DialectBaseURLs = normalizeDialectMap(p.Endpoint.DialectBaseURLs, NormalizeBaseURL)
 		p.Endpoint.DialectAuth = normalizeDialectMap(p.Endpoint.DialectAuth, normalizeDialectName)
+		def := providerDefaults[id]
 		if p.Endpoint.Dialects == nil {
 			switch {
-			case id == "anthropic":
-				p.Endpoint.Dialects = []string{"anthropic"}
-			case id == "typesafe", p.Endpoint.Engine == EngineOllaya:
+			case len(def.dialects) > 0:
+				p.Endpoint.Dialects = append([]string(nil), def.dialects...)
+			case p.Endpoint.Engine == EngineOllaya:
 				p.Endpoint.Dialects = []string{DialectTypeSafe}
 			default:
 				p.Endpoint.Dialects = []string{"openai"}
 			}
 		}
 		if p.Endpoint.BaseURL == "" {
-			switch id {
-			case "anthropic":
-				p.Endpoint.BaseURL = "https://api.anthropic.com"
-			case "openai":
-				p.Endpoint.BaseURL = "https://api.openai.com"
-			case "openrouter":
-				p.Endpoint.BaseURL = "https://openrouter.ai/api"
-			case "google":
-				p.Endpoint.BaseURL = GeminiDefaultBaseURL
-			case "typesafe":
-				p.Endpoint.BaseURL = "https://api.typesafe.ai"
-			}
+			p.Endpoint.BaseURL = def.baseURL
 		}
 		p.Endpoint.BaseURL = NormalizeBaseURL(p.Endpoint.BaseURL)
 		// The Gemini API needs engine-specific handling under any provider name, so the
@@ -318,13 +308,34 @@ func normalizeDialectMap(in map[string]string, normValue func(string) string) ma
 // NormalizeBaseURL trims trailing slashes and a single trailing "/v1" segment so
 // both "https://api.openai.com" and "https://api.openai.com/v1" (or
 // "https://openrouter.ai/api/v1") append "/v1/..." without producing "/v1/v1/...".
+// Only the path is examined; a URL that fails to parse falls back to textual
+// trimming (validation reports the malformed URL separately).
 func NormalizeBaseURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if strings.HasSuffix(u, "/v1") {
-		u = strings.TrimSuffix(u, "/v1")
-		u = strings.TrimRight(u, "/")
+	if u == "" {
+		return u
 	}
-	return u
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return u
+	}
+	p := parsed.Path
+	if !strings.HasSuffix(p, "/v1") {
+		return strings.TrimRight(parsed.String(), "/")
+	}
+	segs := strings.Split(strings.Trim(p, "/"), "/")
+	// Trim only when something remains before the "/v1"; a base that is just
+	// "https://host/v1" collapses to the host, since marv appends "/v1/..."
+	// itself. "https://api.groq.com/openai/v1" therefore normalizes to
+	// "https://api.groq.com/openai", which is where Groq's OpenAI-compatible
+	// API lives (/openai/v1/...).
+	if len(segs) >= 2 {
+		segs = segs[:len(segs)-1]
+	} else {
+		segs = nil
+	}
+	parsed.Path = strings.Join(segs, "/")
+	return strings.TrimRight(parsed.String(), "/")
 }
 
 // UnimplementedWarnings reports configured sections that are parsed by the v2
