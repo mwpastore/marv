@@ -2,6 +2,7 @@ package config
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -126,6 +127,29 @@ providers:
 	}
 }
 
+// TestLocalProviderCannotUseCloudNameDefault checks that local: true under a
+// name-defaulted provider is rejected (the name would resolve to the cloud URL
+// while the privacy machinery trusts the local claim), and that stating an own
+// base_url is the way out.
+func TestLocalProviderCannotUseCloudNameDefault(t *testing.T) {
+	load := func(yfML string) error {
+		_, err := Load([]byte("version: 2\nserver:\n  allow_anonymous: true\nproviders:\n"+yfML), LoadOptions{})
+		return err
+	}
+	err := load("  together:\n    local: true\n    keys: [\"k\"]\n")
+	if err == nil || !strings.Contains(err.Error(), "must state its own endpoint.base_url") {
+		t.Errorf("expected the local/cloud-name rejection, got %v", err)
+	}
+	// An explicit own base_url on the same name is fine, even local.
+	if err := load("  together:\n    local: true\n    endpoint:\n      base_url: https://gateway.lab.home.arpa/together\n    keys: [\"k\"]\n"); err != nil {
+		t.Errorf("explicit own base_url should be accepted, got %v", err)
+	}
+	// A name outside the table keeps the old behaviour (base_url required).
+	if err := load("  my-gateway:\n    local: true\n    keys: [\"k\"]\n"); err == nil || !strings.Contains(err.Error(), "base_url is required") {
+		t.Errorf("expected the missing-base_url rejection, got %v", err)
+	}
+}
+
 func TestNormalizeBaseURLTrailingV1(t *testing.T) {
 	for _, c := range []struct{ in, want string }{
 		{"https://api.openai.com", "https://api.openai.com"},
@@ -152,6 +176,9 @@ func TestNormalizeBaseURLTrailingV1(t *testing.T) {
 		// Schemeless host:port parses as scheme:opaque with no Path, so it
 		// passes through untrimmed (validation rejects it as not http(s)).
 		{"localhost:8080/v1", "localhost:8080/v1"},
+		// A slash before the query hides "/v1" from the suffix check, so this
+		// pre-existing form is not trimmed (same behaviour before the rework).
+		{"https://api.example.com/v1/?x=1", "https://api.example.com/v1/?x=1"},
 	} {
 		if got := NormalizeBaseURL(c.in); got != c.want {
 			t.Errorf("NormalizeBaseURL(%q) = %q, want %q", c.in, got, c.want)

@@ -69,14 +69,14 @@ providers:
     passthrough: ["qwen/qwen3.8-27b"]
   groq:                           # a named OpenAI-compatible host needs only a key
     keys: ["${env.GROQ_API_KEY}"]
-  my-gateway:                    # any other OpenAI-compatible host
+  my-gateway:                     # any other OpenAI-compatible host
     endpoint: {base_url: https://llm.internal.example.com}
     keys: ["${env.GATEWAY_API_KEY}"]
 ```
 
 The seven OpenAI-compatible names above (plus `openai` and `openrouter`) all default to `endpoint.dialects: [openai]` and bearer auth. Two serve the OpenAI-compatible API under a path prefix, which the base-URL default already accounts for: Groq under `/openai` and Fireworks under `/inference`. A trailing `/v1` on any `base_url` is trimmed, so `https://api.groq.com/openai/v1` and `https://api.groq.com/openai` are the same provider.
 
-`local` defaults to `false`: a provider is non-local unless it says otherwise, which is what makes [`:local-only`](privacy.md) fail closed.
+`local` defaults to `false`: a provider is non-local unless it says otherwise, which is what makes [`:local-only`](privacy.md) fail closed. A provider named after a cloud endpoint (any row in the table above) must not also say `local: true` without stating its own `endpoint.base_url`: the name would silently resolve to the public cloud URL while the privacy machinery treats it as on-prem, so startup rejects it.
 
 ## Google Gemini
 

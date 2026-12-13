@@ -162,7 +162,7 @@ func Validate(cfg *Config) error {
 			// endpoint: `local: true` under a known cloud name without stating its
 			// own base_url would silently treat a cloud provider as on-prem.
 			if def, ok := providerDefaults[id]; ok && ep.BaseURL == def.baseURL {
-				errs = append(errs, fmt.Errorf("provider %q: local: true cannot use the cloud endpoint %q that defaults from the provider name; a local provider must state its own endpoint.base_url", id, ep.BaseURL))
+				errs = append(errs, fmt.Errorf("provider %q: local: true cannot use %q, the cloud endpoint providerDefaults assigns to this name; a local provider must state its own endpoint.base_url", id, ep.BaseURL))
 			}
 		}
 		for i, k := range p.Keys {

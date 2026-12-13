@@ -336,9 +336,11 @@ func NormalizeBaseURL(raw string) string {
 		segs = nil
 	}
 	// Keep the path rooted explicitly rather than relying on URL.String()
-	// re-inserting the leading slash for hosts (it does not for hostless URLs).
-	// An empty segment list stays an empty path: a rooted "/" would render as
-	// "https://host/?x=1" when a query follows, which TrimRight cannot fix.
+	// re-inserting the leading slash for hosts (it does not for hostless URLs,
+	// which validation rejects anyway; the rooted form only changes the value
+	// echoed in that rejection). An empty segment list stays an empty path: a
+	// rooted "/" would render as "https://host/?x=1" when a query follows,
+	// which TrimRight cannot fix.
 	if len(segs) > 0 {
 		parsed.Path = "/" + strings.Join(segs, "/")
 	} else {
