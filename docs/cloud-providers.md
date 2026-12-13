@@ -8,7 +8,7 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 
 ```yaml
 providers:
-  <name>:                          # anthropic | openai | google | openrouter | typesafe | any other ID
+  <name>:                          # see the provider-name table below; any other ID also works
     endpoint:
       base_url: <url>              # default from the name for the providers in the table below;
                                    # required otherwise; a trailing / or /v1 is dropped
@@ -69,9 +69,9 @@ providers:
     passthrough: ["qwen/qwen3.8-27b"]
   groq:                           # a named OpenAI-compatible host needs only a key
     keys: ["${env.GROQ_API_KEY}"]
-  together:                       # any other OpenAI-compatible host
-    endpoint: {base_url: https://api.together.xyz}
-    keys: ["${env.TOGETHER_API_KEY}"]
+  my-gateway:                    # any other OpenAI-compatible host
+    endpoint: {base_url: https://llm.internal.example.com}
+    keys: ["${env.GATEWAY_API_KEY}"]
 ```
 
 The seven OpenAI-compatible names above (plus `openai` and `openrouter`) all default to `endpoint.dialects: [openai]` and bearer auth. Two serve the OpenAI-compatible API under a path prefix, which the base-URL default already accounts for: Groq under `/openai` and Fireworks under `/inference`. A trailing `/v1` on any `base_url` is trimmed, so `https://api.groq.com/openai/v1` and `https://api.groq.com/openai` are the same provider.

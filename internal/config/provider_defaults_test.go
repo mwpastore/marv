@@ -56,7 +56,7 @@ func TestProviderNameDefaults(t *testing.T) {
 
 // TestProviderNameDefaultsDoNotOverrideExplicitConfig checks that a named
 // provider still honours explicit endpoint settings (the defaults only fill
-// gaps), and that an unknown name still requires an explicit base_url.
+// gaps, and the two defaults are independent of each other).
 func TestProviderNameDefaultsDoNotOverrideExplicitConfig(t *testing.T) {
 	cfg, err := Load([]byte(`
 version: 2
@@ -79,6 +79,51 @@ providers:
 	if !reflect.DeepEqual(p.Endpoint.Dialects, []string{"openai", "anthropic"}) {
 		t.Errorf("explicit dialects overridden: %v", p.Endpoint.Dialects)
 	}
+
+	// Explicit dialects only: the base URL must still default from the name.
+	cfg, err = Load([]byte(`
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  groq:
+    endpoint:
+      dialects: [openai, anthropic]
+    keys: ["k"]
+`), LoadOptions{})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	p = cfg.Providers["groq"]
+	if p.Endpoint.BaseURL != "https://api.groq.com/openai" {
+		t.Errorf("base_url not defaulted with explicit dialects: %q", p.Endpoint.BaseURL)
+	}
+
+	// Explicit base URL only: the dialects must still default from the name.
+	cfg, err = Load([]byte(`
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  groq:
+    endpoint:
+      base_url: https://gateway.example.com/groq
+    keys: ["k"]
+`), LoadOptions{})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	p = cfg.Providers["groq"]
+	if p.Endpoint.BaseURL != "https://gateway.example.com/groq" {
+		t.Errorf("explicit base_url overridden: %q", p.Endpoint.BaseURL)
+	}
+	if !reflect.DeepEqual(p.Endpoint.Dialects, []string{"openai"}) {
+		t.Errorf("dialects not defaulted with explicit base_url: %v", p.Endpoint.Dialects)
+	}
+	// The new names authenticate with bearer on the OpenAI wire.
+	if got := p.AuthStyleFor("openai"); got != AuthStyleBearer {
+		t.Errorf("AuthStyleFor(openai) = %q, want %q", got, AuthStyleBearer)
+	}
 }
 
 func TestNormalizeBaseURLTrailingV1(t *testing.T) {
@@ -97,6 +142,16 @@ func TestNormalizeBaseURLTrailingV1(t *testing.T) {
 		{"http://127.0.0.1:8080", "http://127.0.0.1:8080"},
 		{"https://api.example.com/v1/v1", "https://api.example.com/v1"},
 		{"", ""},
+		// Behaviours the rework exists for beyond trimming: query and fragment
+		// survive, case is not folded, whitespace collapses, and a bare "/v1"
+		// path collapses to the host.
+		{"https://api.example.com/v1?x=1", "https://api.example.com?x=1"},
+		{"https://api.example.com/v1#frag", "https://api.example.com#frag"},
+		{"https://api.example.com/V1", "https://api.example.com/V1"},
+		{"   ", ""},
+		// Schemeless host:port parses as scheme:opaque with no Path, so it
+		// passes through untrimmed (validation rejects it as not http(s)).
+		{"localhost:8080/v1", "localhost:8080/v1"},
 	} {
 		if got := NormalizeBaseURL(c.in); got != c.want {
 			t.Errorf("NormalizeBaseURL(%q) = %q, want %q", c.in, got, c.want)

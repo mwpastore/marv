@@ -308,8 +308,9 @@ func normalizeDialectMap(in map[string]string, normValue func(string) string) ma
 // NormalizeBaseURL trims trailing slashes and a single trailing "/v1" segment so
 // both "https://api.openai.com" and "https://api.openai.com/v1" (or
 // "https://openrouter.ai/api/v1") append "/v1/..." without producing "/v1/v1/...".
-// Only the path is examined; a URL that fails to parse falls back to textual
-// trimming (validation reports the malformed URL separately).
+// Only the path is examined; a URL that fails to parse is left otherwise
+// untouched apart from trailing-slash trimming (validation reports the
+// malformed URL separately).
 func NormalizeBaseURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if u == "" {
@@ -334,7 +335,15 @@ func NormalizeBaseURL(raw string) string {
 	} else {
 		segs = nil
 	}
-	parsed.Path = strings.Join(segs, "/")
+	// Keep the path rooted explicitly rather than relying on URL.String()
+	// re-inserting the leading slash for hosts (it does not for hostless URLs).
+	// An empty segment list stays an empty path: a rooted "/" would render as
+	// "https://host/?x=1" when a query follows, which TrimRight cannot fix.
+	if len(segs) > 0 {
+		parsed.Path = "/" + strings.Join(segs, "/")
+	} else {
+		parsed.Path = ""
+	}
 	return strings.TrimRight(parsed.String(), "/")
 }
 
