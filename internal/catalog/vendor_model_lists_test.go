@@ -481,7 +481,12 @@ virtual_keys:
 
 // Mistral's GET /v1/models serves a BARE JSON ARRAY of model cards (issue
 // #108) — no {data:[...]} envelope. Shape is sniffed per response, not per
-// provider name, so the same parser handles both.
+// provider name, so the same parser handles both. The first entry's
+// "structured_outputs":false key is a DEFENSIVE fabrication, not a copy of
+// the live list: Mistral's ModelCapabilities schema (docs.mistral.ai) has no
+// structured_outputs field, and the fixture pins that even if a plain boolean
+// ever appeared under a key marv maps only from Anthropic's wrapper, it must
+// stay unmapped.
 const mistralFixture = `[
   {"id":"mistral-large-conversational","object":"model","owned_by":"mistralai",
    "capabilities":{"completion_chat":true,"function_calling":true,"vision":false,
@@ -519,10 +524,260 @@ func TestParseModelsResponseBareArrayMistral(t *testing.T) {
 	if caps.MaxOutputTokens != nil {
 		t.Errorf("MaxOutputTokens must stay unstated, got %d", *caps.MaxOutputTokens)
 	}
-	// Mistral's capabilities object is deliberately unmapped (issue #108
-	// follow-up): vision/function_calling/structured_outputs stay unknown here.
-	if caps.Vision != nil || caps.Tools != nil || caps.StructuredOutputs != nil || caps.Reasoning != nil {
-		t.Errorf("Mistral capabilities must stay unmapped, got %+v", caps)
+	// Mistral's capabilities object maps as PLAIN stated booleans (issue
+	// #110): vision:false and reasoning:false are vendor-stated verdicts and
+	// map to pointer-to-false; function_calling:true maps to Tools. Mistral's
+	// live schema has no structured_outputs field; the fixture carries the key
+	// only as a defensive case, and it must stay unmapped (nil flag).
+	if caps.Vision == nil || *caps.Vision {
+		t.Errorf("vision:false must map to a stated false, got %+v", caps.Vision)
+	}
+	if caps.Tools == nil || !*caps.Tools {
+		t.Errorf("function_calling:true must map to tools=true, got %+v", caps.Tools)
+	}
+	if caps.Reasoning == nil || *caps.Reasoning {
+		t.Errorf("reasoning:false must map to a stated false, got %+v", caps.Reasoning)
+	}
+	if caps.StructuredOutputs != nil {
+		t.Errorf("structured_outputs must stay unmapped for Mistral, got %+v", *caps.StructuredOutputs)
+	}
+	// The second entry states no reasoning: the flag stays nil, not false.
+	magistral := models["magistral-small-conversational"].capabilities
+	if magistral == nil || magistral.Vision == nil || *magistral.Vision ||
+		magistral.Tools == nil || !*magistral.Tools || magistral.Reasoning != nil {
+		t.Errorf("unexpected flags for magistral entry: %+v", magistral)
+	}
+}
+
+// A wrong-typed member under one Mistral capabilities key degrades that one
+// flag only; the siblings still map (issue #110 hardening). The second entry
+// pins the other direction of every flag (true/false swapped), so the
+// "both directions are pinned" claim on vendorEntryCaps holds for all three.
+func TestParseModelsResponseMistralCapabilitiesWrongTypeDegradesFlagOnly(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(
+		`{"data":[
+		  {"id":"m","capabilities":{"vision":"yes","function_calling":true,"reasoning":false}},
+		  {"id":"m2","capabilities":{"vision":true,"function_calling":false,"reasoning":true}}
+		]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	caps := models["m"].capabilities
+	if caps == nil {
+		t.Fatal("entry lost its capabilities to a wrong-typed member")
+	}
+	if caps.Vision != nil {
+		t.Errorf("vision:\"yes\" must degrade to nil, got %+v", *caps.Vision)
+	}
+	if caps.Tools == nil || !*caps.Tools {
+		t.Errorf("function_calling:true must still map, got %+v", caps.Tools)
+	}
+	if caps.Reasoning == nil || *caps.Reasoning {
+		t.Errorf("reasoning:false must still map, got %+v", caps.Reasoning)
+	}
+	// m2: stated trues map to pointer-to-true and stated falses to
+	// pointer-to-false — the reverse direction of every flag.
+	m2 := models["m2"].capabilities
+	if m2 == nil || m2.Vision == nil || !*m2.Vision {
+		t.Errorf("vision:true must map to a stated true, got %+v", m2)
+	}
+	if m2 == nil || m2.Tools == nil || *m2.Tools {
+		t.Errorf("function_calling:false must map to a stated false, got %+v", m2)
+	}
+	if m2 == nil || m2.Reasoning == nil || !*m2.Reasoning {
+		t.Errorf("reasoning:true must map to a stated true, got %+v", m2)
+	}
+}
+
+// An Anthropic-shaped capabilities object in a data envelope still maps as
+// before, and the new Mistral/xAI decoders never cross-map it (issue #110
+// regression): its effort level flags are not a reasoning_effort array, and
+// its structured_outputs wrapper is not a Mistral plain boolean.
+func TestParseModelsResponseAnthropicCapabilitiesNotCrossMapped(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(`{"data":[
+	  {"id":"claude-shape","capabilities":{"image_input":{"supported":true},
+	    "structured_outputs":{"supported":true},"thinking":{"supported":true},
+	    "effort":{"supported":true,"high":{"supported":true}}}}
+	]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	caps := models["claude-shape"].capabilities
+	if caps == nil || caps.Vision == nil || !*caps.Vision ||
+		caps.StructuredOutputs == nil || !*caps.StructuredOutputs ||
+		caps.Reasoning == nil || !*caps.Reasoning {
+		t.Fatalf("Anthropic-shaped capabilities regressed: %+v", caps)
+	}
+	if got := strings.Join(caps.ThinkingLevels, ","); got != "high" {
+		t.Errorf("effort levels = %q, want high (Anthropic effort wire only)", got)
+	}
+	// The Mistral/xAI decoders must not read anything out of an Anthropic
+	// object: no plain-boolean Tools leak from it.
+	if caps.Tools != nil {
+		t.Errorf("Anthropic capabilities must not produce Tools, got %+v", *caps.Tools)
+	}
+}
+
+// DeepSeek per-entry capability fields (issue #110): input_modalities is an
+// exhaustive enumeration (image present -> true, present without image ->
+// false, absent -> nil), and effort.supported_levels maps through the
+// canonical scale in scale order regardless of the vendor's listing order.
+func TestParseModelsResponseDeepSeekCapabilityFields(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(`{"data":[
+	  {"id":"vision-model","input_modalities":["text","image"]},
+	  {"id":"text-model","input_modalities":["text"]},
+	  {"id":"no-modality"},
+	  {"id":"effort-shuffled","effort":{"supported_levels":["max","high"],"default_level":"high"}},
+	  {"id":"effort-foreign","effort":{"supported_levels":"high"}},
+	  {"id":"effort-unknown-only","effort":{"supported_levels":["ultra"],"default_level":"ultra"}},
+	  {"id":"effort-foreign-object","effort":7},
+	  {"id":"modalities-foreign","input_modalities":"text+image"},
+	  {"id":"empty-modality","input_modalities":[]},
+	  {"id":"null-effort","effort":null},
+	  {"id":"null-modality","input_modalities":null},
+	  {"id":"effort-default-only","effort":{"default_level":"high"}},
+	  {"id":"case-modality","input_modalities":["IMAGE"]},
+	  {"id":"case-levels","effort":{"supported_levels":["High"]}}
+	]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if v := models["vision-model"].capabilities; v == nil || v.Vision == nil || !*v.Vision {
+		t.Errorf("input_modalities with image must state vision=true, got %+v", v)
+	}
+	if v := models["text-model"].capabilities; v == nil || v.Vision == nil || *v.Vision {
+		t.Errorf("input_modalities [\"text\"] must state vision=false, got %+v", v)
+	}
+	if v := models["no-modality"].capabilities; v != nil && v.Vision != nil {
+		t.Errorf("absent input_modalities must stay nil, got %+v", *v.Vision)
+	}
+	// canonicalThinkingLevels re-orders onto the canonical scale: high < max.
+	if e := models["effort-shuffled"].capabilities; e == nil ||
+		strings.Join(e.ThinkingLevels, ",") != "high,max" {
+		t.Errorf("supported_levels must map in canonical scale order, got %+v", e)
+	}
+	// Foreign values degrade the field only: a non-array supported_levels and
+	// a non-object effort both leave ThinkingLevels nil without failing the
+	// entry.
+	for _, id := range [...]string{"effort-foreign", "effort-foreign-object"} {
+		if e := models[id].capabilities; e != nil && e.ThinkingLevels != nil {
+			t.Errorf("%s: foreign effort must degrade to nil levels, got %v", id, e.ThinkingLevels)
+		}
+	}
+	// Level names outside the canonical scale are dropped by the helper; with
+	// nothing canonical left, no levels are stated.
+	if e := models["effort-unknown-only"].capabilities; e != nil && e.ThinkingLevels != nil {
+		t.Errorf("non-canonical levels must not state a set, got %v", e.ThinkingLevels)
+	}
+	if m := models["modalities-foreign"].capabilities; m != nil && m.Vision != nil {
+		t.Errorf("foreign input_modalities must degrade to nil, got %+v", *m.Vision)
+	}
+	// An empty array states nothing: the len>0 guard keeps Vision nil rather
+	// than asserting the exhaustive-false.
+	if m := models["empty-modality"].capabilities; m != nil && m.Vision != nil {
+		t.Errorf("empty input_modalities must stay nil, got %+v", *m.Vision)
+	}
+	// Explicit nulls under the new keys degrade the field only, like any
+	// foreign value (tryDecodeLenient rejects null).
+	for _, id := range [...]string{"null-effort", "null-modality"} {
+		if e := models[id].capabilities; e != nil &&
+			(e.ThinkingLevels != nil || e.Vision != nil) {
+			t.Errorf("%s: null must degrade to nil fields, got %+v", id, e)
+		}
+	}
+	// An effort object carrying only default_level states no level set.
+	if e := models["effort-default-only"].capabilities; e != nil && e.ThinkingLevels != nil {
+		t.Errorf("default_level alone must not state levels, got %v", e.ThinkingLevels)
+	}
+	// Case sensitivity is deliberate and pre-existing (canonicalThinkingLevels
+	// matches the canonical scale names exactly; matching thinking.Normalize's
+	// leniency is a possible follow-up, out of scope for issue #110): "IMAGE"
+	// is not "image", so the enumeration asserts vision=false, and "High" is
+	// not a canonical level, so no set is stated.
+	if m := models["case-modality"].capabilities; m == nil || m.Vision == nil || *m.Vision {
+		t.Errorf("[\"IMAGE\"] must assert vision=false (case-sensitive), got %+v", m)
+	}
+	if e := models["case-levels"].capabilities; e != nil && e.ThinkingLevels != nil {
+		t.Errorf("[\"High\"] must drop to no levels (case-sensitive), got %v", e.ThinkingLevels)
+	}
+}
+
+// The union-collision invariant (modelListEntry doc comment): an entry may
+// carry BOTH an Anthropic-shaped capabilities.effort AND a top-level
+// DeepSeek effort.supported_levels. The top-level block runs after the
+// capabilities block in vendorEntryCaps, so the top-level value is the last
+// writer and wins — documented here so a future reordering is caught.
+func TestParseModelsResponseEffortKeyCollisionLastWriterWins(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(`{"data":[
+	  {"id":"collide","capabilities":{"effort":{"supported":true,"max":{"supported":true}}},
+	    "effort":{"supported_levels":["high"]}}
+	]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	caps := models["collide"].capabilities
+	if caps == nil {
+		t.Fatal("colliding entry lost its capabilities")
+	}
+	// Anthropic's capabilities.effort would state ["max"]; the top-level
+	// DeepSeek effort block runs later and overwrites with ["high"].
+	if got := strings.Join(caps.ThinkingLevels, ","); got != "high" {
+		t.Errorf("ThinkingLevels = %q, want high (top-level effort is the last writer)", got)
+	}
+}
+
+// A null capabilities object on a Mistral-shaped entry degrades the
+// capability flags only (issue #110 null-tolerance): the entry survives and
+// its window still maps.
+func TestParseModelsResponseMistralNullCapabilitiesDegrade(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(
+		`[{"id":"m","capabilities":null,"max_context_length":128000}]`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	caps := models["m"].capabilities
+	if caps == nil || caps.ContextWindow == nil || *caps.ContextWindow != 128000 {
+		t.Fatalf("null capabilities must not sink the entry or its window: %+v", caps)
+	}
+	if caps.Vision != nil || caps.Tools != nil || caps.Reasoning != nil || caps.StructuredOutputs != nil {
+		t.Errorf("null capabilities must degrade every flag to nil, got %+v", caps)
+	}
+}
+
+// xAI capabilities.reasoning_effort maps to ThinkingLevels via the canonical
+// scale (issue #110); default_reasoning_effort alone states nothing, and an
+// image-generation-shaped entry is unaffected.
+func TestParseModelsResponseXAICapabilities(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(`{"data":[
+	  {"id":"grok-reasoner","context_length":131072,
+	    "capabilities":{"reasoning_effort":["high","low","xhigh","medium"],"default_reasoning_effort":"medium"}},
+	  {"id":"grok-no-effort","capabilities":{"default_reasoning_effort":"high"}},
+	  {"id":"grok-image-gen","capabilities":{}},
+	  {"id":"grok-foreign-effort","capabilities":{"reasoning_effort":"high"}}
+	]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	r := models["grok-reasoner"].capabilities
+	if r == nil || r.ContextWindow == nil || *r.ContextWindow != 131072 {
+		t.Fatalf("xAI context_length regressed: %+v", r)
+	}
+	// Canonical scale order: low < medium < high < xhigh, whatever order the
+	// vendor listed them in.
+	if got := strings.Join(r.ThinkingLevels, ","); got != "low,medium,high,xhigh" {
+		t.Errorf("reasoning_effort levels = %q, want low,medium,high,xhigh", got)
+	}
+	// default_reasoning_effort is a default, not a stated set.
+	if n := models["grok-no-effort"].capabilities; n != nil && n.ThinkingLevels != nil {
+		t.Errorf("default_reasoning_effort alone must not state levels, got %v", n.ThinkingLevels)
+	}
+	// An image-generation-shaped entry (empty capabilities) is unaffected.
+	if g := models["grok-image-gen"].capabilities; g != nil {
+		t.Errorf("empty capabilities must state nothing, got %+v", g)
+	}
+	// A wrong-typed reasoning_effort degrades the field only.
+	if f := models["grok-foreign-effort"].capabilities; f != nil && f.ThinkingLevels != nil {
+		t.Errorf("foreign reasoning_effort must degrade to nil, got %v", f.ThinkingLevels)
 	}
 }
 
@@ -545,10 +800,14 @@ func TestParseModelsResponseDeepSeekShape(t *testing.T) {
 	if chat.MaxInputTokens != nil {
 		t.Errorf("MaxInputTokens must stay unstated from context_window, got %d", *chat.MaxInputTokens)
 	}
-	// input_modalities and effort.supported_levels are capabilities-shape and
-	// stay unmapped (issue #108 follow-up).
-	if chat.Vision != nil || chat.ThinkingLevels != nil {
-		t.Errorf("DeepSeek capabilities fields must stay unmapped, got %+v", chat)
+	// input_modalities and effort.supported_levels map per issue #110: the
+	// ["text"] enumeration states vision=false, and the level set maps through
+	// the canonical scale.
+	if chat.Vision == nil || *chat.Vision {
+		t.Errorf("input_modalities [\"text\"] must state vision=false, got %+v", chat.Vision)
+	}
+	if got := strings.Join(chat.ThinkingLevels, ","); got != "high,max" {
+		t.Errorf("supported_levels = %q, want high,max", got)
 	}
 	if reasoner := models["deepseek-reasoner"].capabilities; reasoner == nil ||
 		reasoner.MaxOutputTokens == nil || *reasoner.MaxOutputTokens != 64000 {
@@ -774,5 +1033,25 @@ virtual_keys:
 	}
 	if src := e.CapSources.Source("context_window"); src == nil || src.Kind != config.SourceDiscovery {
 		t.Fatalf("context_window provenance = %+v, want discovery", src)
+	}
+	// The Mistral capability booleans discovered end-to-end (issue #110) carry
+	// discovery provenance like every other vendor model-list value: this ID
+	// matches no embedded-table rule, so each stated flag must trace to the
+	// list itself.
+	if e.Capabilities.Vision == nil || *e.Capabilities.Vision ||
+		e.Capabilities.Tools == nil || !*e.Capabilities.Tools ||
+		e.Capabilities.Reasoning == nil || *e.Capabilities.Reasoning {
+		t.Fatalf("Mistral capability booleans not discovered: %+v", e.Capabilities)
+	}
+	for _, field := range [...]string{"vision", "tools", "reasoning"} {
+		if src := e.CapSources.Source(field); src == nil || src.Kind != config.SourceDiscovery {
+			t.Errorf("%s provenance = %+v, want discovery", field, src)
+		}
+	}
+	// structured_outputs is not in Mistral's live schema and not a capability
+	// marv maps for Mistral: the fixture's defensive key must stay absent (no
+	// provenance, nil flag).
+	if e.Capabilities.StructuredOutputs != nil {
+		t.Errorf("structured_outputs must stay unmapped for Mistral, got %+v", *e.Capabilities.StructuredOutputs)
 	}
 }
