@@ -67,6 +67,33 @@ func tryDecodeLenient(raw []byte, v any) bool {
 	return json.Unmarshal(trimmed, v) == nil
 }
 
+// statedStrictInt decodes raw JSON as a plain integer, tolerating NO float
+// form: "4096.0", "1e300", "big" and anything non-positive all fail. This is
+// max_model_len's documented strictness (issue #108 review), kept separate
+// from lenientInt on purpose — a served window is a hard local-server figure,
+// not a marketing number, and silently rounding it would misstate it.
+func statedStrictInt(raw json.RawMessage) (int, bool) {
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// firstStatedLimit returns the first positive limit that leniently decodes
+// from the given raw fields, in argument order (issue #108): it lets several
+// vendor synonyms for one concept share a single precedence slot without
+// duplicating the decode-and-range-check dance at each call site.
+func firstStatedLimit(raws ...json.RawMessage) (int, bool) {
+	for _, raw := range raws {
+		var n lenientInt
+		if tryDecodeLenient(raw, &n) && n > 0 {
+			return int(n), true
+		}
+	}
+	return 0, false
+}
+
 // anthropicModelCapabilitiesWire mirrors the subset of Anthropic's
 // ModelCapabilities object marv maps (issue #34): image_input,
 // structured_outputs, effort and thinking. Members stay raw so one malformed
@@ -170,13 +197,17 @@ func canonicalThinkingLevels(candidates []string) []string {
 // modelListEntry is one entry of a /v1/models-shaped list. Optional vendor
 // fields carry the union of the shapes marv understands so the body is decoded
 // ONCE and each entry is interpreted by whichever fields it actually carries —
-// no global shape sniffing, no misrouting when two upstreams add overlapping
+// no per-entry shape routing, no misrouting when two upstreams add overlapping
 // key names, and a foreign value under any of these keys degrades that field
-// only. max_model_len keeps its original strictly typed decode (pre-existing
-// behaviour, unchanged).
+// only. (Envelope-level shape sniffing — data envelope vs bare array, issue
+// #108 — happens in parseModelsResponse, before entries reach this union.)
+// max_model_len keeps its original no-float strictness ("4096.0" and "1e300"
+// stay rejected) but is decoded leniently at the field level (issue #108
+// review): a wrong-typed value degrades the window, never the entry, so the
+// model stays routable and the next window tier wins.
 type modelListEntry struct {
-	ID          string `json:"id"`
-	MaxModelLen int    `json:"max_model_len"` // vLLM field
+	ID          string          `json:"id"`
+	MaxModelLen json.RawMessage `json:"max_model_len"` // vLLM field
 
 	// Anthropic Models API (all optional).
 	MaxInputTokens json.RawMessage `json:"max_input_tokens"`
@@ -189,6 +220,16 @@ type modelListEntry struct {
 	TopProvider         json.RawMessage `json:"top_provider"`
 	SupportedParameters json.RawMessage `json:"supported_parameters"`
 	Reasoning           json.RawMessage `json:"reasoning"`
+
+	// Mistral (max_context_length) and DeepSeek (context_window, max_output_tokens)
+	// model lists (all optional, issue #108). The two window fields are synonyms
+	// of OpenRouter's context_length and no vendor serves more than one of them,
+	// so they join it in the same lowest window precedence tier. Their
+	// capabilities objects (Mistral vision/function_calling, DeepSeek
+	// input_modalities, effort levels) are deliberately left unmapped.
+	MaxContextLength json.RawMessage `json:"max_context_length"`
+	ContextWindow    json.RawMessage `json:"context_window"`
+	MaxOutputTokens  json.RawMessage `json:"max_output_tokens"`
 }
 
 // openRouterArchitecture carries the input-modality enumeration marv maps.
@@ -207,12 +248,14 @@ type openRouterReasoning struct {
 //
 // The window and input maximum always come from exactly ONE stated source,
 // resolved in a fixed precedence that governs all three of them —
-// max_model_len > Anthropic max_input_tokens > OpenRouter context_length
-// (first stated wins; the pair is set together or not at all, and an
-// unusable higher-ranked value falls through rather than blocking the next)
-// — so one entry never mixes two sources into one limit pair. On hosts
-// without max_model_len a bare context_length often means the TRAINED context
-// rather than the served window, which is why the more specific figures win.
+// max_model_len > Anthropic max_input_tokens > the context-window synonyms
+// (OpenRouter context_length, Mistral max_context_length, DeepSeek
+// context_window; first stated wins within that lowest tier, and the pair is
+// set together or not at all), and an unusable higher-ranked value falls
+// through rather than blocking the next — so one entry never mixes two
+// sources into one limit pair. On hosts without max_model_len a bare
+// context_length often means the TRAINED context rather than the served
+// window, which is why the more specific figures win.
 // The bullets below describe each source's mapping once it has won that
 // resolution; the output cap (max_tokens) is its own concept and maps
 // independently of the window source.
@@ -229,6 +272,13 @@ type openRouterReasoning struct {
 //     per-level flags (gated on effort.supported) -> ThinkingLevels;
 //     capabilities.thinking.types.adaptive / .enabled -> ThinkingForm (see
 //     anthropicThinkingStates.form);
+//   - Mistral max_context_length / DeepSeek context_window -> ContextWindow
+//     ONLY, in the same lowest tier as OpenRouter context_length (they are
+//     synonyms of it and no vendor serves more than one, so the tier order
+//     among them is context_length, then max_context_length, then
+//     context_window). DeepSeek max_output_tokens -> MaxOutputTokens, its own
+//     concept, ranked with Anthropic max_tokens in the same slot. Their
+//     capabilities objects stay unmapped (separate follow-up).
 //   - OpenRouter top-level context_length -> ContextWindow ONLY.
 //     top_provider.max_completion_tokens is deliberately NOT mapped: it
 //     describes a single endpoint whose fan-out marv does not see, and 124 of
@@ -258,14 +308,18 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 
 	// Window + input maximum: exactly one stated source, fixed precedence
 	// (PR #72 review): a local server's served window (max_model_len) outranks
-	// Anthropic's stated input window, which outranks a generic
-	// context_length — on hosts without max_model_len a bare context_length
-	// often means the TRAINED context rather than the served window.
+	// Anthropic's stated input window, which outranks the context-window
+	// synonyms — on hosts without max_model_len a bare context_length often
+	// means the TRAINED context rather than the served window.
+	var maxLen int
+	var maxLenOK bool
+	if n, ok := statedStrictInt(item.MaxModelLen); ok {
+		maxLen, maxLenOK = n, true
+	}
 	switch {
-	case item.MaxModelLen > 0:
-		n := item.MaxModelLen
-		caps.ContextWindow = &n
-		caps.MaxInputTokens = &n
+	case maxLenOK:
+		caps.ContextWindow = &maxLen
+		caps.MaxInputTokens = &maxLen
 		stated = true
 	default:
 		var maxIn lenientInt
@@ -282,13 +336,15 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 			n := int(item.ContextLength)
 			caps.ContextWindow = &n
 			stated = true
+		} else if n, ok := firstStatedLimit(item.MaxContextLength, item.ContextWindow); ok {
+			caps.ContextWindow = &n
+			stated = true
 		}
 	}
 	// Output cap is its own concept and maps independently of the window
-	// source.
-	var maxOut lenientInt
-	if tryDecodeLenient(item.MaxTokens, &maxOut) && maxOut > 0 {
-		n := int(maxOut)
+	// source: Anthropic max_tokens, then DeepSeek max_output_tokens (issue
+	// #108); no vendor serves both, so the order only fixes determinism.
+	if n, ok := firstStatedLimit(item.MaxTokens, item.MaxOutputTokens); ok {
 		caps.MaxOutputTokens = &n
 		stated = true
 	}

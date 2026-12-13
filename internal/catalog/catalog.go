@@ -1294,21 +1294,86 @@ func parsePromSampleLine(line string) (name string, val float64, ok bool) {
 }
 
 // parseModelsResponse decodes a /v1/models-shaped list from any upstream marv
-// polls. The entry union and the lenient, per-field decoding rules live in
-// vendor_model_lists.go (issue #34): optional vendor metadata may never fail
-// discovery, so a foreign shape under these keys degrades one field, not the
-// provider. vLLM's max_model_len keeps its original strictly typed decode.
+// polls. The shape is sniffed per response, not per provider name (issue #108):
+// most vendors publish the OpenAI envelope {"object":"list","data":[...]}, but
+// Mistral serves a bare JSON array of model cards. The entry union and the
+// lenient, per-field decoding rules live in vendor_model_lists.go (issue #34):
+// optional vendor metadata may never fail discovery, so a malformed entry or a
+// foreign shape under these keys degrades that entry or field, not the
+// provider. vLLM's max_model_len keeps its no-float strictness but degrades
+// its field, not the entry (issue #108 review).
 func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMore bool, lastID string, err error) {
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '[' {
+		entries, derr := decodeModelListEntries(trimmed)
+		if derr != nil {
+			return nil, false, "", derr
+		}
+		models, lastID = collectDiscoveredModels(entries)
+		return models, false, lastID, nil
+	}
+
 	var envelope struct {
-		Data    []modelListEntry `json:"data"`
-		HasMore bool             `json:"has_more"`
-		LastID  string           `json:"last_id"`
+		Data    json.RawMessage `json:"data"`
+		HasMore bool            `json:"has_more"`
+		LastID  string          `json:"last_id"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, false, "", err
 	}
-	out := make(map[string]*discoveredModel, len(envelope.Data))
-	for _, item := range envelope.Data {
+	entries, derr := decodeModelListEntries(envelope.Data)
+	if derr != nil {
+		return nil, false, "", derr
+	}
+	models, lastID = collectDiscoveredModels(entries)
+	if envelope.LastID != "" {
+		lastID = envelope.LastID
+	}
+	return models, envelope.HasMore, lastID, nil
+}
+
+// decodeModelListEntries decodes a JSON array of model-list entries leniently:
+// an entry that fails to decode (a wrong type under ANY key of the entry union,
+// a bare string, a number) degrades that entry only and is skipped, never
+// failing the whole list (issue #108, extending the issue #34 per-field rule to
+// the entry level). A missing or null array (an envelope without "data")
+// decodes to no entries; a non-array value is an error, as before.
+//
+// Silent-zero guard (issue #108 review, the typesafe.go principle): a list
+// whose raw array is non-empty and non-null but decoded ZERO entries is a
+// non-answer — most likely a shape marv does not understand (e.g. a bare
+// array of plain ID strings) — not an empty catalog. It returns an error so
+// the provider is marked unhealthy instead of silently discovering nothing;
+// a genuinely empty array [] stays a legitimate empty list.
+func decodeModelListEntries(raw json.RawMessage) ([]modelListEntry, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, err
+	}
+	entries := make([]modelListEntry, 0, len(items))
+	for _, item := range items {
+		var entry modelListEntry
+		if err := json.Unmarshal(item, &entry); err != nil {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	if len(items) > 0 && len(entries) == 0 {
+		return nil, fmt.Errorf("model list of %d entries decoded none", len(items))
+	}
+	return entries, nil
+}
+
+// collectDiscoveredModels turns decoded list entries into the discovery map,
+// skipping entries without an ID and returning the last retained ID (the
+// Anthropic pagination-cursor fallback; empty for non-paginated lists).
+func collectDiscoveredModels(entries []modelListEntry) (map[string]*discoveredModel, string) {
+	out := make(map[string]*discoveredModel, len(entries))
+	lastID := ""
+	for _, item := range entries {
 		if item.ID == "" {
 			continue
 		}
@@ -1318,10 +1383,7 @@ func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMo
 		}
 		lastID = item.ID
 	}
-	if envelope.LastID != "" {
-		lastID = envelope.LastID
-	}
-	return out, envelope.HasMore, lastID, nil
+	return out, lastID
 }
 
 // ParseRetryAfter parses an HTTP Retry-After value (integer seconds or HTTP-date)
