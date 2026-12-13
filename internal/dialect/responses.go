@@ -200,7 +200,10 @@ func TranslateResponsesRequest(body []byte, upstreamDialect, upstreamModel strin
 	if in.User != "" {
 		out["user"] = in.User
 	}
-	if in.PromptCacheKey != "" && upstreamDialect == OpenAI {
+	if in.PromptCacheKey != "" && upstreamDialect == OpenAI && !opts.RejectsPromptCacheKey {
+		// A target confirmed to 400 on prompt_cache_key (issue #115: the Gemini
+		// compat layer) never sees the field; the proxy's gemini scrub stays as
+		// defense in depth for client-forwarded bodies.
 		out["prompt_cache_key"] = in.PromptCacheKey
 	}
 

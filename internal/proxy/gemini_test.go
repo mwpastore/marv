@@ -3,8 +3,10 @@ package proxy
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -219,7 +221,10 @@ providers:
 	if err != nil {
 		t.Fatalf("router: %v", err)
 	}
-	srv := httptest.NewServer(New(rt, cat, telemetry.New(cfg.Telemetry, nil)).DataHandler())
+	logs := &debugCapture{}
+	s := New(rt, cat, telemetry.New(cfg.Telemetry, nil))
+	s.logger = slog.New(logs)
+	srv := httptest.NewServer(s.DataHandler())
 	defer srv.Close()
 
 	post := func(path, body string) string {
@@ -266,18 +271,38 @@ providers:
 		}
 	}
 
-	// Translated from the Responses API: marv's own translator synthesizes
-	// prompt_cache_key for OpenAI-dialect upstreams (responses.go, issue #115) —
-	// the live probe confirmed Gemini 400s on it, and the scrub at the gemini
-	// choke point drops it even though marv itself put it there. The translator's
+	// Positive control for the debug capture itself: the passthrough POST above
+	// performed a real drop, so its drop message must already be captured. If it
+	// is not, the negative check below could stay green while verifying nothing
+	// (a reworded log message or a regressed capture level filter).
+	if !slices.Contains(logs.messages(), geminiScrubDropLogMsg) {
+		t.Fatalf("the scrub's drop message %q should be captured from the passthrough POST, got %q", geminiScrubDropLogMsg, logs.messages())
+	}
+
+	// Translated from the Responses API: since issue #115 the translator itself
+	// omits prompt_cache_key toward a gemini-engine target (the proxy sets
+	// RequestOptions.RejectsPromptCacheKey from Endpoint.Engine at the call
+	// site), so the field never reaches the scrub — the scrub stays as defense
+	// in depth for client-forwarded bodies. The debug-log assertion below is
+	// what pins the call-site wiring: the field is the only gemini-rejected
+	// field the translator can synthesize, so a correct translation produces no
+	// "dropped gemini-rejected request fields" log at all, while a mis-threaded
+	// fact (translator emits, scrub drops) would log one. The translator's
 	// parallel_tool_calls (emitted when the request declares tools AND
-	// parallel_tool_calls) now SURVIVES: the live probe showed Gemini accepts it.
+	// parallel_tool_calls) SURVIVES translation: the live probe showed Gemini
+	// accepts it.
+	logs.reset()
 	post("/v1/responses", `{"model":"google/gemini-4-neon","input":[{"role":"user","content":"weather?"}],
 		"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],
 		"parallel_tool_calls":true,"prompt_cache_key":"pk"}`)
 	got = sent("gemini")
 	if strings.Contains(got, `"prompt_cache_key"`) {
-		t.Fatalf("translated responses request should drop marv-synthesized prompt_cache_key, got %s", got)
+		t.Fatalf("translated responses request should not carry prompt_cache_key, got %s", got)
+	}
+	for _, msg := range logs.messages() {
+		if msg == geminiScrubDropLogMsg {
+			t.Fatal("the gemini scrub dropped a field on a translated responses request: the translator must not emit prompt_cache_key toward gemini in the first place (issue #115)")
+		}
 	}
 	if !strings.Contains(got, `"parallel_tool_calls":true`) {
 		t.Fatalf("translated responses request should keep parallel_tool_calls (Gemini accepts it), got %s", got)
@@ -323,4 +348,37 @@ providers:
 			t.Fatalf("non-gemini provider must keep %q, got %s", f, got)
 		}
 	}
+}
+
+// debugCapture is a slog.Handler keeping every record's message at Debug level
+// and above. Unlike captureHandler in count_tokens_test.go (Warn and above), it
+// lets a test observe the proxy's debug logs — e.g. the gemini scrub's
+// "dropped gemini-rejected request fields", whose presence means a
+// gemini-rejected field reached the choke point instead of being suppressed at
+// its source (issue #115).
+type debugCapture struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (c *debugCapture) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelDebug }
+func (c *debugCapture) WithAttrs([]slog.Attr) slog.Handler           { return c }
+func (c *debugCapture) WithGroup(string) slog.Handler                { return c }
+func (c *debugCapture) Handle(_ context.Context, r slog.Record) error {
+	c.mu.Lock()
+	c.msgs = append(c.msgs, r.Message)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *debugCapture) reset() {
+	c.mu.Lock()
+	c.msgs = nil
+	c.mu.Unlock()
+}
+
+func (c *debugCapture) messages() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.msgs...)
 }

@@ -129,6 +129,26 @@ func TestResponsesRequestToChatCompletions(t *testing.T) {
 	}
 }
 
+// Issue #115: a target confirmed to 400 on prompt_cache_key (the proxy sets
+// RequestOptions.RejectsPromptCacheKey from the candidate's gemini engine) must
+// not receive the field: the translator omits it instead of emitting it for the
+// proxy's gemini scrub to drop. With the fact unset the emission is unchanged.
+func TestResponsesPromptCacheKeyOmittedForRejectingTarget(t *testing.T) {
+	body := `{"input":"hi","prompt_cache_key":"k1","temperature":0.2}`
+	_, m := translateResponses(t, OpenAI, "upstream-m", body, &RequestOptions{RejectsPromptCacheKey: true})
+	if _, ok := m["prompt_cache_key"]; ok {
+		t.Fatalf("a target that rejects prompt_cache_key must not receive it, got %v", m)
+	}
+	// Everything else about the translation is unchanged.
+	if m["temperature"].(float64) != 0.2 || m["model"] != "upstream-m" {
+		t.Fatalf("suppression changed unrelated fields: %v", m)
+	}
+	_, m = translateResponses(t, OpenAI, "upstream-m", body, nil)
+	if m["prompt_cache_key"] != "k1" {
+		t.Fatalf("without the fact the emission must be unchanged, got %v", m)
+	}
+}
+
 func TestResponsesRequestSmallForms(t *testing.T) {
 	// A bare string input is one user message; a function call with no assistant text
 	// before it gets an assistant message of its own.
