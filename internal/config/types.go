@@ -211,7 +211,8 @@ type ProviderEndpoint struct {
 	// makes that the default when dialects is omitted.
 	Engine string `yaml:"engine"`
 	// BaseURL is the provider's primary upstream URL. When omitted, defaults from the
-	// provider name (anthropic, openai, openrouter, google, typesafe).
+	// provider name (see providerDefaults: anthropic, openai, openrouter, google,
+	// typesafe, xai, groq, mistral, deepseek, cerebras, together, fireworks).
 	BaseURL string `yaml:"base_url"`
 	// Dialects lists every wire dialect ("openai" | "anthropic" | "typesafe") the provider
 	// serves natively, primary first. The primary dialect (Dialects[0]) is used for
@@ -222,6 +223,11 @@ type ProviderEndpoint struct {
 	Dialects []string `yaml:"dialects"`
 	// DialectBaseURLs optionally overrides base_url for a natively served non-primary
 	// dialect, for providers that expose their second dialect under a different URL prefix.
+	// Provider-name defaults may inject an entry (see providerDefault.dialectBaseURLs),
+	// but only while the dialects list still serves that dialect and the effective
+	// base_url equals the cloud default: an operator who points base_url at some
+	// other URL, or drops the dialect from dialects, owns the topology and gets
+	// no injection. An explicit base_url equal to the cloud default still gets one.
 	DialectBaseURLs map[string]string `yaml:"dialect_base_urls"`
 	// DialectBaseURLsAllowRemote lets a local provider's dialect_base_urls point at a
 	// different host than base_url. Off by default so `local: true` keeps meaning one host.
@@ -793,6 +799,54 @@ const (
 	GeminiAPIHost        = "generativelanguage.googleapis.com"
 	GeminiDefaultBaseURL = "https://" + GeminiAPIHost + "/v1beta/openai"
 )
+
+// providerDefaults are the base URLs that follow from a provider's name. Every
+// entry is a first-party hosted API marv can reach with just a key and a wire
+// dialect; anything else requires an explicit endpoint.base_url. Names are
+// matched exactly (before the usual lower-casing/trimming of declarations, the
+// map key is used as written).
+type providerDefault struct {
+	baseURL  string
+	dialects []string // nil means the generic [openai] default
+	// dialectBaseURLs gives the base URL for a non-primary dialect the provider
+	// serves natively under a different URL prefix (nil = none). applyDefaults
+	// injects an entry only when the operator left dialect_base_urls for that
+	// dialect unset, the dialect is in the effective dialects list, and the
+	// effective normalized base_url equals baseURL — a base_url other than the
+	// cloud default (a gateway, say) keeps every dialect on that gateway.
+	// Compared against NormalizeBaseURL(baseURL), so table entries may be
+	// written non-canonically without silently disabling the injection.
+	dialectBaseURLs map[string]string
+}
+
+var providerDefaults = map[string]providerDefault{
+	"anthropic":  {baseURL: "https://api.anthropic.com", dialects: []string{"anthropic"}},
+	"openai":     {baseURL: "https://api.openai.com"},
+	"openrouter": {baseURL: "https://openrouter.ai/api"},
+	"google":     {baseURL: GeminiDefaultBaseURL},
+	"typesafe":   {baseURL: "https://api.typesafe.ai", dialects: []string{DialectTypeSafe}},
+	// OpenAI-compatible hosts, bearer auth; /v1/models discovery where the vendor
+	// serves one in the shape marv parses (Mistral and Fireworks do not yet: #108).
+	"xai":     {baseURL: "https://api.x.ai"},
+	"groq":    {baseURL: "https://api.groq.com/openai"},
+	"mistral": {baseURL: "https://api.mistral.ai"},
+	// DeepSeek serves the Anthropic Messages API under an /anthropic prefix
+	// (probe-verified 2026-12-13), so its anthropic dialect gets its own base.
+	"deepseek": {
+		baseURL:         "https://api.deepseek.com",
+		dialects:        []string{"openai", "anthropic"},
+		dialectBaseURLs: map[string]string{"anthropic": "https://api.deepseek.com/anthropic"},
+	},
+	"cerebras": {baseURL: "https://api.cerebras.ai"},
+	"together": {baseURL: "https://api.together.xyz"},
+	// Fireworks serves Anthropic Messages at the same base as its OpenAI
+	// endpoint (probe-verified 2026-12-13), so it has no dialect_base_urls entry:
+	// BaseURLFor("anthropic") stays equal to BaseURLFor("openai").
+	"fireworks": {
+		baseURL:  "https://api.fireworks.ai/inference",
+		dialects: []string{"openai", "anthropic"},
+	},
+}
 
 // Upstream auth header styles accepted in dialect_auth.
 const (

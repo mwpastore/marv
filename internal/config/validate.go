@@ -156,6 +156,17 @@ func Validate(cfg *Config) error {
 			errs = append(errs, fmt.Errorf("provider %q: endpoint.base_url is required", id))
 		} else if parsed, err := url.Parse(ep.BaseURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			errs = append(errs, fmt.Errorf("provider %q: invalid endpoint.base_url %q (expected http:// or https:// URL)", id, ep.BaseURL))
+		} else if p.Local {
+			// A local provider's privacy guarantee rests on its traffic staying on
+			// the LAN, but a name-defaulted provider resolves to a public cloud
+			// endpoint: `local: true` under a known cloud name without stating its
+			// own base_url would silently treat a cloud provider as on-prem.
+			// NormalizeBaseURL(def.baseURL) for the same reason the injection rule
+			// normalizes: a future table entry written non-canonically must not
+			// silently disable this privacy guard while the injection still fires.
+			if def, ok := providerDefaults[id]; ok && ep.BaseURL == NormalizeBaseURL(def.baseURL) {
+				errs = append(errs, fmt.Errorf("provider %q: local: true cannot use %q, the cloud endpoint providerDefaults assigns to this name; a local provider must state its own endpoint.base_url", id, ep.BaseURL))
+			}
 		}
 		for i, k := range p.Keys {
 			if strings.TrimSpace(k) == "" {

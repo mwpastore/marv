@@ -254,31 +254,43 @@ func applyDefaults(cfg *Config) {
 		}
 		p.Endpoint.DialectBaseURLs = normalizeDialectMap(p.Endpoint.DialectBaseURLs, NormalizeBaseURL)
 		p.Endpoint.DialectAuth = normalizeDialectMap(p.Endpoint.DialectAuth, normalizeDialectName)
+		def := providerDefaults[id]
 		if p.Endpoint.Dialects == nil {
 			switch {
-			case id == "anthropic":
-				p.Endpoint.Dialects = []string{"anthropic"}
-			case id == "typesafe", p.Endpoint.Engine == EngineOllaya:
+			case len(def.dialects) > 0:
+				p.Endpoint.Dialects = append([]string(nil), def.dialects...)
+			case p.Endpoint.Engine == EngineOllaya:
 				p.Endpoint.Dialects = []string{DialectTypeSafe}
 			default:
 				p.Endpoint.Dialects = []string{"openai"}
 			}
 		}
 		if p.Endpoint.BaseURL == "" {
-			switch id {
-			case "anthropic":
-				p.Endpoint.BaseURL = "https://api.anthropic.com"
-			case "openai":
-				p.Endpoint.BaseURL = "https://api.openai.com"
-			case "openrouter":
-				p.Endpoint.BaseURL = "https://openrouter.ai/api"
-			case "google":
-				p.Endpoint.BaseURL = GeminiDefaultBaseURL
-			case "typesafe":
-				p.Endpoint.BaseURL = "https://api.typesafe.ai"
-			}
+			p.Endpoint.BaseURL = def.baseURL
 		}
 		p.Endpoint.BaseURL = NormalizeBaseURL(p.Endpoint.BaseURL)
+		// Name-defaulted per-dialect bases (DeepSeek's /anthropic prefix). Injection happens
+		// only while the provider is still at the cloud endpoint the name describes: an
+		// operator entry for the dialect wins, the dialect must be in the effective dialects
+		// list, and the effective normalized base_url must equal the name's default — an
+		// operator who points base_url at their own gateway keeps every dialect on that
+		// gateway. This runs after dialect and base_url normalization so all comparisons
+		// see canonical values; the default itself is normalized here too, so a table
+		// entry written with a trailing /v1 cannot silently disable the injection.
+		if def.dialectBaseURLs != nil && p.Endpoint.BaseURL == NormalizeBaseURL(def.baseURL) {
+			for dialect, u := range def.dialectBaseURLs {
+				if _, ok := p.Endpoint.DialectBaseURLs[dialect]; ok {
+					continue // operator value wins
+				}
+				if !p.Speaks(dialect) {
+					continue // operator narrowed dialects; do not inject
+				}
+				if p.Endpoint.DialectBaseURLs == nil {
+					p.Endpoint.DialectBaseURLs = make(map[string]string, len(def.dialectBaseURLs))
+				}
+				p.Endpoint.DialectBaseURLs[dialect] = NormalizeBaseURL(u)
+			}
+		}
 		// The Gemini API needs engine-specific handling under any provider name, so the
 		// engine follows the host unless one is declared.
 		if p.Endpoint.Engine == "" {
@@ -318,13 +330,45 @@ func normalizeDialectMap(in map[string]string, normValue func(string) string) ma
 // NormalizeBaseURL trims trailing slashes and a single trailing "/v1" segment so
 // both "https://api.openai.com" and "https://api.openai.com/v1" (or
 // "https://openrouter.ai/api/v1") append "/v1/..." without producing "/v1/v1/...".
+// Only the path is examined; a URL that fails to parse is left otherwise
+// untouched apart from trailing-slash trimming (validation reports the
+// malformed URL separately).
 func NormalizeBaseURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if strings.HasSuffix(u, "/v1") {
-		u = strings.TrimSuffix(u, "/v1")
-		u = strings.TrimRight(u, "/")
+	if u == "" {
+		return u
 	}
-	return u
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return u
+	}
+	p := parsed.Path
+	if !strings.HasSuffix(p, "/v1") {
+		return strings.TrimRight(parsed.String(), "/")
+	}
+	segs := strings.Split(strings.Trim(p, "/"), "/")
+	// Trim only when something remains before the "/v1"; a base that is just
+	// "https://host/v1" collapses to the host, since marv appends "/v1/..."
+	// itself. "https://api.groq.com/openai/v1" therefore normalizes to
+	// "https://api.groq.com/openai", which is where Groq's OpenAI-compatible
+	// API lives (/openai/v1/...).
+	if len(segs) >= 2 {
+		segs = segs[:len(segs)-1]
+	} else {
+		segs = nil
+	}
+	// Keep the path rooted explicitly rather than relying on URL.String()
+	// re-inserting the leading slash for hosts (it does not for hostless URLs,
+	// which validation rejects anyway; the rooted form only changes the value
+	// echoed in that rejection). An empty segment list stays an empty path: a
+	// rooted "/" would render as "https://host/?x=1" when a query follows,
+	// which TrimRight cannot fix.
+	if len(segs) > 0 {
+		parsed.Path = "/" + strings.Join(segs, "/")
+	} else {
+		parsed.Path = ""
+	}
+	return strings.TrimRight(parsed.String(), "/")
 }
 
 // UnimplementedWarnings reports configured sections that are parsed by the v2

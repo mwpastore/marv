@@ -76,6 +76,7 @@ In addition:
 - Upstream HTTP redirects are disabled, remote `image_url`s are never fetched for `:local-only` requests, and request/response bodies are redacted from debug logs and external telemetry even with debug logging on (`telemetry.redact_local_only_bodies`, default on).
 - `/v1/messages/count_tokens` and the OpenAI Responses API obey the same rules: hosted tools that make the upstream contact the network are refused with `403` on `:local-only` ([responses-api.md](responses-api.md#hosted-tools)), and follow-ups to state held by a non-local target are refused too.
 - `endpoint.dialect_base_urls` on a `local: true` provider must share `endpoint.base_url`'s scheme and host (a different port is fine) unless `dialect_base_urls_allow_remote: true`, so `local` always names one vetted host.
+- A provider named after a cloud endpoint (a row in the [provider table](cloud-providers.md)) cannot be `local: true` while resolving to that cloud URL: startup rejects it unless the provider states its own `endpoint.base_url`, so a name cannot silently turn a cloud provider into a trusted-local one.
 
 ## What it does not do
 

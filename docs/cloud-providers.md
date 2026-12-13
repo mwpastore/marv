@@ -1,6 +1,6 @@
 # Cloud providers and models
 
-How marv talks to hosted APIs (Anthropic, OpenAI, Google Gemini, OpenRouter, anything OpenAI-compatible) and how their models appear to clients. For self-hosted servers see [local-providers.md](local-providers.md).
+How marv talks to hosted APIs (Anthropic, OpenAI, Google Gemini, OpenRouter, xAI, Groq, Mistral, DeepSeek, Cerebras, Together, Fireworks, anything OpenAI-compatible) and how their models appear to clients. For self-hosted servers see [local-providers.md](local-providers.md).
 
 ## Configuration schema
 
@@ -8,17 +8,19 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 
 ```yaml
 providers:
-  <name>:                          # anthropic | openai | google | openrouter | typesafe | any other ID
+  <name>:                          # see the provider-name table below; any other ID also works
     endpoint:
-      base_url: <url>              # default from the name for the five above (table below);
+      base_url: <url>              # default from the name for the providers in the table below;
                                    # required otherwise; a trailing / or /v1 is dropped
       engine: gemini               # default for name google and for any base_url on
                                    # generativelanguage.googleapis.com; see Google Gemini below
       dialects: [<dialect>, ...]   # openai | anthropic | typesafe, primary first, no duplicates
                                    # default [openai]; name anthropic -> [anthropic];
-                                   # name typesafe or engine ollaya -> [typesafe]
+                                   # name typesafe or engine ollaya -> [typesafe];
+                                   # names deepseek and fireworks -> [openai, anthropic];
                                    # typesafe cannot be combined with another dialect
-      dialect_base_urls:           # default none: every dialect uses base_url
+      dialect_base_urls:           # default none (name deepseek injects its anthropic base);
+                                   # an entry you write always wins
         <non-primary dialect>: <url>
       dialect_auth:                # bearer | x-api-key | both; default inferred per dialect:
         <dialect>: <style>         # openai -> bearer; anthropic -> x-api-key, or both when
@@ -47,6 +49,13 @@ A provider is a named upstream under `providers:`. Wire settings live under `end
 | `google` | `[openai]` | `https://generativelanguage.googleapis.com/v1beta/openai` (see [Google Gemini](#google-gemini)) |
 | `openrouter` | `[openai]` | `https://openrouter.ai/api` |
 | `typesafe` | `[typesafe]` | `https://api.typesafe.ai` (see [typesafe.md](typesafe.md)) |
+| `xai` | `[openai]` | `https://api.x.ai` |
+| `groq` | `[openai]` | `https://api.groq.com/openai` |
+| `mistral` | `[openai]` | `https://api.mistral.ai` |
+| `deepseek` | `[openai, anthropic]` | `https://api.deepseek.com` (anthropic: `https://api.deepseek.com/anthropic`) |
+| `cerebras` | `[openai]` | `https://api.cerebras.ai` |
+| `together` | `[openai]` | `https://api.together.xyz` |
+| `fireworks` | `[openai, anthropic]` | `https://api.fireworks.ai/inference` |
 | anything else | `[openai]` | required |
 
 ```yaml
@@ -60,12 +69,16 @@ providers:
   openrouter:
     keys: ["${env.OPENROUTER_API_KEY}"]
     passthrough: ["qwen/qwen3.8-27b"]
-  together:                       # any other OpenAI-compatible host
-    endpoint: {base_url: https://api.together.xyz}
-    keys: ["${env.TOGETHER_API_KEY}"]
+  groq:                           # a named OpenAI-compatible host needs only a key
+    keys: ["${env.GROQ_API_KEY}"]
+  my-gateway:                     # any other OpenAI-compatible host
+    endpoint: {base_url: https://llm.internal.example.com}
+    keys: ["${env.GATEWAY_API_KEY}"]
 ```
 
-`local` defaults to `false`: a provider is non-local unless it says otherwise, which is what makes [`:local-only`](privacy.md) fail closed.
+The other OpenAI-compatible names above default to `endpoint.dialects: [openai]` and bearer auth (DeepSeek and Fireworks are the exception: `[openai, anthropic]`, see [Anthropic Messages endpoints](#anthropic-messages-endpoints-deepseek-fireworks)). Two serve the OpenAI-compatible API under a path prefix, which the base-URL default already accounts for: Groq under `/openai` and Fireworks under `/inference`. A trailing `/v1` on any `base_url` is trimmed, so `https://api.groq.com/openai/v1` and `https://api.groq.com/openai` are the same provider.
+
+`local` defaults to `false`: a provider is non-local unless it says otherwise, which is what makes [`:local-only`](privacy.md) fail closed. A provider named after a cloud endpoint (any row in the table above) must not also say `local: true` without stating its own `endpoint.base_url`: the name would silently resolve to the public cloud URL while the privacy machinery treats it as on-prem, so startup rejects it.
 
 ## Google Gemini
 
@@ -85,6 +98,15 @@ What the engine does:
 - **Thought signatures on tool calls.** Gemini 3 and later answer `400` ("Function call is missing a thought_signature") when the first tool call of an assistant turn comes back without the signature Gemini issued for it. The signature rides in `tool_calls[].extra_content.google.thought_signature`, which the Anthropic and Responses wire formats cannot carry and many OpenAI clients drop, and a conversation that started on another model never had one. For each such turn marv sends the placeholder Gemini documents for this case, `skip_thought_signature_validator`. A signature the client does send is passed through untouched. This is the one place where a same-dialect request body is changed beyond `model`. Google notes that skipping validation may reduce answer quality across tool steps, so an OpenAI-dialect client that echoes `extra_content` back gets the best results.
 
 The engine requires `openai` as the primary dialect. Gemini does not serve the Responses API; `/v1/responses` requests are translated to Chat Completions as for any such provider ([responses-api.md](responses-api.md)), and declaring `default_capabilities: {responses_api: false}` skips the occasional probe. `reasoning_effort` is passed through as sent, and the accepted values differ by model (`gemini-4-neon` takes `none`, `low`, `medium`, `high` and `xhigh`); declare `thinking_levels` per model if translated requests should be mapped onto them ([capabilities.md](capabilities.md)).
+
+## Anthropic Messages endpoints (DeepSeek, Fireworks)
+
+DeepSeek and Fireworks serve the Anthropic Messages API natively (probe-verified 2026-12-13), so a provider named after either defaults `dialects: [openai, anthropic]` with no extra configuration:
+
+- **DeepSeek** serves it at `https://api.deepseek.com/anthropic`; the name default injects `endpoint.dialect_base_urls: {anthropic: https://api.deepseek.com/anthropic}` (an explicit `base_url` other than the cloud default, or a `dialects` list without `anthropic`, suppresses the injection). The native `deepseek-*` model IDs are first-class; `claude-*` aliases map server-side. Thinking is on by default and can be disabled per request, and `count_tokens` returns real counts. An anthropic-first DeepSeek provider (`dialects: [anthropic, ...]`) must state `endpoint.base_url: https://api.deepseek.com/anthropic` itself: without it the injected entry would target the primary dialect and startup rejects it. Stating the anthropic URL suppresses the injection (the base no longer equals the cloud default), and a provider that also serves the OpenAI dialect adds `dialect_base_urls: {openai: https://api.deepseek.com}` to put that dialect back on the OpenAI base.
+- **Fireworks** serves it at `https://api.fireworks.ai/inference/v1/messages`, the same base as its OpenAI endpoint, so no dialect base override exists. Models must be Fireworks resource names (`accounts/fireworks/models/...`), `max_tokens` is required, thinking is on by default with a documented thinking-budget-to-effort mapping, and `count_tokens` 404s — marv falls back to its own estimate.
+
+Declaring the dialect moves Anthropic-dialect traffic from marv-translated to native passthrough: marv-side thinking-level mapping and error normalization do not apply on that path. Both vendors map effort/thinking server-side and return Anthropic-shaped error envelopes, so both losses are mitigated. Both accept `x-api-key` and bearer auth, so no `dialect_auth` entry is needed. (xAI is excluded: its endpoint is undocumented and its error envelopes are not Anthropic-shaped.)
 
 ## Addressing
 
