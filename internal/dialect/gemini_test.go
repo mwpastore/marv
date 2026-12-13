@@ -3,6 +3,7 @@ package dialect
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -134,12 +135,16 @@ func TestScrubGeminiRequestFieldsDropsOnlyTheAuditedFields(t *testing.T) {
 	out, dropped := ScrubGeminiRequestFields(body)
 	want := []string{"store", "logprobs", "top_logprobs", "seed", "frequency_penalty",
 		"logit_bias", "prediction", "functions", "function_call", "prompt_cache_key"}
+	// The dropped set is what matters; the order it is reported in (list order,
+	// not body order) only affects the debug log's readability, so a
+	// behaviour-neutral reordering of geminiDroppedRequestFields must not break
+	// this test.
 	if len(dropped) != len(want) {
 		t.Fatalf("dropped = %v, want %v", dropped, want)
 	}
-	for i, f := range want {
-		if dropped[i] != f {
-			t.Fatalf("dropped = %v, want %v", dropped, want)
+	for _, f := range want {
+		if !slices.Contains(dropped, f) {
+			t.Fatalf("dropped = %v, missing %v", dropped, f)
 		}
 	}
 	var top map[string]json.RawMessage

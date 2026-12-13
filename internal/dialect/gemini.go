@@ -11,8 +11,9 @@ import (
 // probe on 2026-12-13 (issue #112, superseding the community-report audit of the
 // same date): each field 400s with the Unknown-name wording on gemini-flash-latest.
 // Fields probed and found KNOWN are deliberately NOT dropped — presence_penalty
-// and n are model-gated ("Penalty/Multiple candidates is not enabled for this
-// model"), parallel_tool_calls, stop, user, modalities, audio, stream_options,
+// ("Penalty is not enabled for this model") and n ("Multiple candidates is not
+// enabled for this model") are model-gated capability 400s, and
+// parallel_tool_calls, stop, user, modalities, audio, stream_options,
 // service_tier, temperature, top_p and both max_tokens spellings are accepted;
 // marv fails loud on those rather than scrubbing a field that works.
 var geminiDroppedRequestFields = []string{

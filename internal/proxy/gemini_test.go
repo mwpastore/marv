@@ -286,6 +286,21 @@ providers:
 		t.Fatalf("translated responses request should keep tools and messages, got %s", got)
 	}
 
+	// Positive control for the prompt_cache_key pin above: the SAME Responses
+	// request to a non-gemini provider must arrive with marv-synthesized
+	// prompt_cache_key INTACT — otherwise the absence assertion above could pass
+	// because the translator never emitted the field at all.
+	post("/v1/responses", `{"model":"plain/plain-model","input":[{"role":"user","content":"weather?"}],
+		"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],
+		"parallel_tool_calls":true,"prompt_cache_key":"pk"}`)
+	got = sent("plain")
+	if !strings.Contains(got, `"prompt_cache_key":"pk"`) {
+		t.Fatalf("non-gemini translated request should keep marv-synthesized prompt_cache_key, got %s", got)
+	}
+	if !strings.Contains(got, `"parallel_tool_calls":true`) {
+		t.Fatalf("non-gemini translated request should keep parallel_tool_calls, got %s", got)
+	}
+
 	// Scrub and thought-signature hook compose: a dirty body with an unsigned
 	// assistant tool call still gets the placeholder, with the drop-fields gone.
 	post("/v1/chat/completions", `{"model":"google/gemini-4-neon","seed":42,"messages":[
