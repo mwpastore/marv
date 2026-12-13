@@ -7,18 +7,25 @@ import (
 
 // geminiDroppedRequestFields are the OpenAI Chat Completions request fields the
 // Gemini API's OpenAI-compatibility layer rejects with 400 ("Invalid JSON payload
-// received. Unknown name ..."). Confirmed-by-400-report only, field audit
-// 2026-12-13 (issue #112). Fields the audit left docs-silent (top_logprobs, user,
-// logit_bias, prediction, modalities, audio, functions, function_call, stop,
-// max_tokens) are deliberately NOT dropped: marv fails loud over speculative
-// scrubbing, so if Gemini ever rejects one, the vendor 400 surfaces as-is.
+// received. Unknown name ..."). Every entry was confirmed by a live authenticated
+// probe on 2026-12-13 (issue #112, superseding the community-report audit of the
+// same date): each field 400s with the Unknown-name wording on gemini-flash-latest.
+// Fields probed and found KNOWN are deliberately NOT dropped — presence_penalty
+// and n are model-gated ("Penalty/Multiple candidates is not enabled for this
+// model"), parallel_tool_calls, stop, user, modalities, audio, stream_options,
+// service_tier, temperature, top_p and both max_tokens spellings are accepted;
+// marv fails loud on those rather than scrubbing a field that works.
 var geminiDroppedRequestFields = []string{
 	"store",
 	"logprobs",
+	"top_logprobs",
 	"seed",
-	"presence_penalty",
 	"frequency_penalty",
-	"parallel_tool_calls",
+	"logit_bias",
+	"prediction",
+	"functions",
+	"function_call",
+	"prompt_cache_key",
 }
 
 // ScrubGeminiRequestFields removes the fields in geminiDroppedRequestFields from

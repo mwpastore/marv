@@ -119,17 +119,21 @@ func TestEnsureGeminiThoughtSignaturesLeavesOtherRequestsAlone(t *testing.T) {
 }
 
 // Issue #112: Gemini's OpenAI-compatibility layer 400s on unknown top-level
-// request fields; the six confirmed-by-400-report fields are dropped, nothing else.
-func TestScrubGeminiRequestFieldsDropsOnlyTheAuditedSix(t *testing.T) {
+// request fields; the ten live-probe-confirmed fields are dropped, nothing else.
+func TestScrubGeminiRequestFieldsDropsOnlyTheAuditedFields(t *testing.T) {
 	body := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],
-		"store":false,"logprobs":true,"seed":42,"presence_penalty":0.5,"frequency_penalty":0.5,
-		"parallel_tool_calls":true,
+		"store":false,"logprobs":true,"top_logprobs":3,"seed":42,"frequency_penalty":0.5,
+		"logit_bias":{"1":2},"prediction":{"type":"content"},
+		"functions":[{"name":"f"}],"function_call":"auto","prompt_cache_key":"pk",
 		"temperature":0.7,"top_p":0.9,"stream":true,"stream_options":{"include_usage":true},
 		"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"auto",
 		"response_format":{"type":"json_schema","json_schema":{"name":"n"}},
-		"max_completion_tokens":100,"reasoning_effort":"low","service_tier":"default","n":1}`)
+		"max_completion_tokens":100,"reasoning_effort":"low","service_tier":"default","n":1,
+		"presence_penalty":0.5,"parallel_tool_calls":true,"stop":["x"],"user":"u",
+		"modalities":["text"],"audio":{"voice":"v"},"max_tokens":10}`)
 	out, dropped := ScrubGeminiRequestFields(body)
-	want := []string{"store", "logprobs", "seed", "presence_penalty", "frequency_penalty", "parallel_tool_calls"}
+	want := []string{"store", "logprobs", "top_logprobs", "seed", "frequency_penalty",
+		"logit_bias", "prediction", "functions", "function_call", "prompt_cache_key"}
 	if len(dropped) != len(want) {
 		t.Fatalf("dropped = %v, want %v", dropped, want)
 	}
@@ -147,11 +151,16 @@ func TestScrubGeminiRequestFieldsDropsOnlyTheAuditedSix(t *testing.T) {
 			t.Errorf("field %q should have been dropped, body: %s", f, out)
 		}
 	}
-	// Safe fields pass through with their values intact.
+	// Safe fields pass through with their values intact. The live probe (2026-12-13)
+	// confirmed presence_penalty and n are KNOWN fields (model-gated 400s, not
+	// unknown-name) and parallel_tool_calls, stop, user, modalities, audio and the
+	// legacy max_tokens are accepted — none may be scrubbed.
 	for _, keep := range []string{`"model":"gemini-4-neon"`, `"temperature":0.7`, `"top_p":0.9`,
 		`"stream":true`, `"stream_options":{"include_usage":true}`, `"tool_choice":"auto"`,
 		`"response_format":{"type":"json_schema","json_schema":{"name":"n"}}`,
-		`"max_completion_tokens":100`, `"reasoning_effort":"low"`, `"service_tier":"default"`, `"n":1`} {
+		`"max_completion_tokens":100`, `"reasoning_effort":"low"`, `"service_tier":"default"`, `"n":1`,
+		`"presence_penalty":0.5`, `"parallel_tool_calls":true`, `"stop":["x"]`, `"user":"u"`,
+		`"modalities":["text"]`, `"audio":{"voice":"v"}`, `"max_tokens":10`} {
 		if !bytes.Contains(out, []byte(keep)) {
 			t.Errorf("safe field %s missing from scrubbed body: %s", keep, out)
 		}
@@ -163,11 +172,12 @@ func TestScrubGeminiRequestFieldsDropsOnlyTheAuditedSix(t *testing.T) {
 }
 
 func TestScrubGeminiRequestFieldsLeavesCleanBodyUnchanged(t *testing.T) {
-	// The docs-silent fields (top_logprobs, user, stop, max_tokens, ...) are not
-	// scrubbed: a vendor 400 on them must surface, not be masked (fail-loud rule).
+	// Fields the live probe (2026-12-13) confirmed KNOWN to the compat layer are
+	// not scrubbed: a vendor 400 on them must surface, not be masked (fail-loud
+	// rule) — presence_penalty and n are model-gated, the rest are accepted.
 	for _, body := range []string{
 		`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],"temperature":0.7}`,
-		`{"model":"m","messages":[],"top_logprobs":3,"user":"u","logit_bias":{"1":2},"stop":["x"],"max_tokens":10,"modalities":["text"],"audio":{"voice":"v"},"prediction":{"type":"content"},"functions":[],"function_call":"none"}`,
+		`{"model":"m","messages":[],"presence_penalty":0.5,"parallel_tool_calls":true,"stop":["x"],"user":"u","modalities":["text"],"audio":{"voice":"v"},"n":1,"max_tokens":10,"service_tier":"flex"}`,
 	} {
 		in := []byte(body)
 		out, dropped := ScrubGeminiRequestFields(in)

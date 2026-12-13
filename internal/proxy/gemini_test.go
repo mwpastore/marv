@@ -156,9 +156,9 @@ providers:
 	}
 }
 
-// Issue #112: the six OpenAI fields Gemini's compat layer 400s on as unknown
-// are dropped from every gemini-bound chat-completions body (passthrough and
-// translated) and from nowhere else.
+// Issue #112: the OpenAI fields Gemini's compat layer 400s on as unknown (live
+// probe, 2026-12-13) are dropped from every gemini-bound chat-completions body
+// (passthrough and translated) and from nowhere else.
 func TestGeminiRequestFieldScrub(t *testing.T) {
 	var mu sync.Mutex
 	lastBody := map[string]string{}
@@ -241,33 +241,46 @@ providers:
 		return lastBody[name]
 	}
 	dirty := `{"model":"google/gemini-4-neon","messages":[{"role":"user","content":"hi"}],
-		"store":false,"logprobs":true,"seed":42,"presence_penalty":0.5,"frequency_penalty":0.5,
-		"parallel_tool_calls":true,"temperature":0.7,"stream":false}`
+		"store":false,"logprobs":true,"top_logprobs":3,"seed":42,"frequency_penalty":0.5,
+		"logit_bias":{"1":2},"prediction":{"type":"content"},"functions":[{"name":"f"}],
+		"function_call":"auto","prompt_cache_key":"pk",
+		"presence_penalty":0.5,"parallel_tool_calls":true,"temperature":0.7,"stream":false}`
 
-	// Same-dialect passthrough: the six are gone, the safe fields survive.
+	droppedFields := []string{"store", "logprobs", "top_logprobs", "seed", "frequency_penalty",
+		"logit_bias", "prediction", "functions", "function_call", "prompt_cache_key"}
+
+	// Same-dialect passthrough: the ten are gone, the safe fields survive —
+	// presence_penalty and parallel_tool_calls included (live probe: known fields,
+	// accepted or model-gated, never scrubbed).
 	post("/v1/chat/completions", dirty)
 	got := sent("gemini")
-	for _, f := range []string{"store", "logprobs", "seed", "presence_penalty", "frequency_penalty", "parallel_tool_calls"} {
+	for _, f := range droppedFields {
 		if strings.Contains(got, `"`+f+`"`) {
 			t.Fatalf("gemini passthrough should drop %q, got %s", f, got)
 		}
 	}
-	for _, keep := range []string{`"temperature":0.7`, `"stream":false`, `"messages":[{"role":"user","content":"hi"}]`, `"model":"gemini-4-neon"`} {
+	for _, keep := range []string{`"temperature":0.7`, `"stream":false`, `"messages":[{"role":"user","content":"hi"}]`, `"model":"gemini-4-neon"`,
+		`"presence_penalty":0.5`, `"parallel_tool_calls":true`} {
 		if !strings.Contains(got, keep) {
 			t.Fatalf("gemini passthrough should keep %s, got %s", keep, got)
 		}
 	}
 
-	// Translated from the Responses API: the translator emits parallel_tool_calls
-	// when the request declares tools AND parallel_tool_calls (responses.go); the
-	// scrub must strip it before egress. `store` is not asserted absent: the
-	// translator never emits it toward chat (store: true is untranslatable).
+	// Translated from the Responses API: marv's own translator synthesizes
+	// prompt_cache_key for OpenAI-dialect upstreams (responses.go, issue #115) —
+	// the live probe confirmed Gemini 400s on it, and the scrub at the gemini
+	// choke point drops it even though marv itself put it there. The translator's
+	// parallel_tool_calls (emitted when the request declares tools AND
+	// parallel_tool_calls) now SURVIVES: the live probe showed Gemini accepts it.
 	post("/v1/responses", `{"model":"google/gemini-4-neon","input":[{"role":"user","content":"weather?"}],
 		"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],
-		"parallel_tool_calls":true}`)
+		"parallel_tool_calls":true,"prompt_cache_key":"pk"}`)
 	got = sent("gemini")
-	if strings.Contains(got, `"parallel_tool_calls"`) {
-		t.Fatalf("translated responses request should drop parallel_tool_calls, got %s", got)
+	if strings.Contains(got, `"prompt_cache_key"`) {
+		t.Fatalf("translated responses request should drop marv-synthesized prompt_cache_key, got %s", got)
+	}
+	if !strings.Contains(got, `"parallel_tool_calls":true`) {
+		t.Fatalf("translated responses request should keep parallel_tool_calls (Gemini accepts it), got %s", got)
 	}
 	if !strings.Contains(got, `"tools":[`) || !strings.Contains(got, `"messages":[`) {
 		t.Fatalf("translated responses request should keep tools and messages, got %s", got)
@@ -290,7 +303,7 @@ providers:
 	// A non-gemini provider keeps every field: passthrough is untouched.
 	post("/v1/chat/completions", strings.Replace(dirty, "google/gemini-4-neon", "plain/plain-model", 1))
 	got = sent("plain")
-	for _, f := range []string{"store", "logprobs", "seed", "presence_penalty", "frequency_penalty", "parallel_tool_calls"} {
+	for _, f := range append(droppedFields, "presence_penalty", "parallel_tool_calls") {
 		if !strings.Contains(got, `"`+f+`"`) {
 			t.Fatalf("non-gemini provider must keep %q, got %s", f, got)
 		}
