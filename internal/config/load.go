@@ -269,6 +269,28 @@ func applyDefaults(cfg *Config) {
 			p.Endpoint.BaseURL = def.baseURL
 		}
 		p.Endpoint.BaseURL = NormalizeBaseURL(p.Endpoint.BaseURL)
+		// Name-defaulted per-dialect bases (DeepSeek's /anthropic prefix). Injection happens
+		// only while the provider is still at the cloud endpoint the name describes: an
+		// operator entry for the dialect wins, the dialect must be in the effective dialects
+		// list, and the effective normalized base_url must equal the name's default — an
+		// operator who points base_url at their own gateway keeps every dialect on that
+		// gateway. This runs after dialect and base_url normalization so all comparisons
+		// see canonical values; the default itself is normalized here too, so a table
+		// entry written with a trailing /v1 cannot silently disable the injection.
+		if def.dialectBaseURLs != nil && p.Endpoint.BaseURL == NormalizeBaseURL(def.baseURL) {
+			for dialect, u := range def.dialectBaseURLs {
+				if _, ok := p.Endpoint.DialectBaseURLs[dialect]; ok {
+					continue // operator value wins
+				}
+				if !p.Speaks(dialect) {
+					continue // operator narrowed dialects; do not inject
+				}
+				if p.Endpoint.DialectBaseURLs == nil {
+					p.Endpoint.DialectBaseURLs = make(map[string]string, len(def.dialectBaseURLs))
+				}
+				p.Endpoint.DialectBaseURLs[dialect] = NormalizeBaseURL(u)
+			}
+		}
 		// The Gemini API needs engine-specific handling under any provider name, so the
 		// engine follows the host unless one is declared.
 		if p.Endpoint.Engine == "" {

@@ -6,9 +6,12 @@ import (
 	"testing"
 )
 
-// TestProviderNameDefaults covers the base URLs and dialects that follow from a
-// provider's name: the five original defaults plus the OpenAI-compatible hosted
-// APIs (xai, groq, mistral, deepseek, cerebras, together, fireworks).
+// TestProviderNameDefaults covers the base URLs, dialects, and injected
+// dialect_base_urls that follow from a provider's name: the five original
+// defaults plus the OpenAI-compatible hosted APIs (xai, groq, mistral, deepseek,
+// cerebras, together, fireworks). DeepSeek and Fireworks also serve the
+// Anthropic Messages API (#109), so they default dialects [openai, anthropic],
+// and only deepseek has an injected per-dialect base.
 func TestProviderNameDefaults(t *testing.T) {
 	names := []string{"anthropic", "openai", "openrouter", "google", "typesafe",
 		"xai", "groq", "mistral", "deepseek", "cerebras", "together", "fireworks"}
@@ -23,22 +26,35 @@ func TestProviderNameDefaults(t *testing.T) {
 	want := map[string]struct {
 		base     string
 		dialects []string
+		// dbURLs is the expected endpoint.dialect_base_urls after defaulting: nil for
+		// every name without a dialectBaseURLs default (no injection), and deepseek's
+		// injected anthropic entry for that name.
+		dbURLs map[string]string
 	}{
-		"anthropic":  {"https://api.anthropic.com", []string{"anthropic"}},
-		"openai":     {"https://api.openai.com", []string{"openai"}},
-		"openrouter": {"https://openrouter.ai/api", []string{"openai"}},
-		"google":     {GeminiDefaultBaseURL, []string{"openai"}},
-		"typesafe":   {"https://api.typesafe.ai", []string{DialectTypeSafe}},
-		"xai":        {"https://api.x.ai", []string{"openai"}},
-		"groq":       {"https://api.groq.com/openai", []string{"openai"}},
-		"mistral":    {"https://api.mistral.ai", []string{"openai"}},
-		"deepseek":   {"https://api.deepseek.com", []string{"openai"}},
-		"cerebras":   {"https://api.cerebras.ai", []string{"openai"}},
-		"together":   {"https://api.together.xyz", []string{"openai"}},
-		"fireworks":  {"https://api.fireworks.ai/inference", []string{"openai"}},
+		"anthropic":  {"https://api.anthropic.com", []string{"anthropic"}, nil},
+		"openai":     {"https://api.openai.com", []string{"openai"}, nil},
+		"openrouter": {"https://openrouter.ai/api", []string{"openai"}, nil},
+		"google":     {GeminiDefaultBaseURL, []string{"openai"}, nil},
+		"typesafe":   {"https://api.typesafe.ai", []string{DialectTypeSafe}, nil},
+		"xai":        {"https://api.x.ai", []string{"openai"}, nil},
+		"groq":       {"https://api.groq.com/openai", []string{"openai"}, nil},
+		"mistral":    {"https://api.mistral.ai", []string{"openai"}, nil},
+		"deepseek": {"https://api.deepseek.com", []string{"openai", "anthropic"},
+			map[string]string{"anthropic": "https://api.deepseek.com/anthropic"}},
+		"cerebras":  {"https://api.cerebras.ai", []string{"openai"}, nil},
+		"together":  {"https://api.together.xyz", []string{"openai"}, nil},
+		"fireworks": {"https://api.fireworks.ai/inference", []string{"openai", "anthropic"}, nil},
 	}
 	if len(want) != len(names) {
 		t.Fatalf("test table out of sync: %d names, %d expectations", len(names), len(want))
+	}
+	// The expectations must cover the REAL table: a thirteenth providerDefaults
+	// entry with no expectation here would otherwise ship untested (the len
+	// check above only compares the two test-side lists).
+	for n := range providerDefaults {
+		if _, ok := want[n]; !ok {
+			t.Fatalf("providerDefaults has %q but the expectation table does not", n)
+		}
 	}
 	for _, n := range names {
 		p := cfg.Providers[n]
@@ -51,6 +67,9 @@ func TestProviderNameDefaults(t *testing.T) {
 		}
 		if !reflect.DeepEqual(p.Endpoint.Dialects, w.dialects) {
 			t.Errorf("%s: dialects = %v, want %v", n, p.Endpoint.Dialects, w.dialects)
+		}
+		if !reflect.DeepEqual(p.Endpoint.DialectBaseURLs, w.dbURLs) {
+			t.Errorf("%s: dialect_base_urls = %v, want %v", n, p.Endpoint.DialectBaseURLs, w.dbURLs)
 		}
 	}
 }
