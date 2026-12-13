@@ -191,6 +191,7 @@ virtual_providers:
 | Topic | |
 |---|---|
 | [Cloud providers and models](docs/cloud-providers.md) | Providers, keys, addressing, passthrough, aliases, serving-tier variants |
+| [OpenAI-compatible hosted APIs](docs/openai-compatible-hosts.md) | xAI, Groq, Mistral, DeepSeek, Cerebras, Together, Fireworks: path prefixes, Anthropic Messages endpoints, per-host quirks |
 | [Local engines, providers and models](docs/local-providers.md) | llama.cpp, vLLM, Ollaya, discovery, GPU pools |
 | [Virtual providers and models](docs/virtual-models.md) | Simple and complex models, classifiers, pruning, nesting |
 | [Routing rules and fallbacks](docs/routing.md) | CEL rules, catch-all, weighted fallbacks, virtual keys |
