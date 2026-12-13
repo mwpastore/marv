@@ -30,7 +30,8 @@
 #   3. Runtime-discovered metadata (llama.cpp /props, vLLM /v1/models
 #      max_model_len, Anthropic /v1/models limits+capabilities, OpenRouter
 #      model-list context/completion/modalities/parameters, Gemini native
-#      model-list limits+thinking)
+#      model-list limits+thinking, Cerebras public-endpoint
+#      capabilities+limits)
 #   4. Per-model config overrides (providers.<id>.models.<model>.capabilities)
 # The table's token limits are dropped as a set when the provider is
 # `local: true` or when any higher layer sets any token limit, so limits from
