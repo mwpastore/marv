@@ -1,6 +1,6 @@
 # Cloud providers and models
 
-How marv talks to hosted APIs (Anthropic, OpenAI, OpenRouter, anything OpenAI-compatible) and how their models appear to clients. For self-hosted servers see [local-providers.md](local-providers.md).
+How marv talks to hosted APIs (Anthropic, OpenAI, Google Gemini, OpenRouter, anything OpenAI-compatible) and how their models appear to clients. For self-hosted servers see [local-providers.md](local-providers.md).
 
 ## Configuration schema
 
@@ -8,10 +8,12 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 
 ```yaml
 providers:
-  <name>:                          # anthropic | openai | openrouter | typesafe | any other ID
+  <name>:                          # anthropic | openai | google | openrouter | typesafe | any other ID
     endpoint:
-      base_url: <url>              # default from the name for the four above (table below);
+      base_url: <url>              # default from the name for the five above (table below);
                                    # required otherwise; a trailing / or /v1 is dropped
+      engine: gemini               # default for name google and for any base_url on
+                                   # generativelanguage.googleapis.com; see Google Gemini below
       dialects: [<dialect>, ...]   # openai | anthropic | typesafe, primary first, no duplicates
                                    # default [openai]; name anthropic -> [anthropic];
                                    # name typesafe or engine ollaya -> [typesafe]
@@ -42,6 +44,7 @@ A provider is a named upstream under `providers:`. Wire settings live under `end
 |---|---|---|
 | `anthropic` | `[anthropic]` | `https://api.anthropic.com` |
 | `openai` | `[openai]` | `https://api.openai.com` |
+| `google` | `[openai]` | `https://generativelanguage.googleapis.com/v1beta/openai` (see [Google Gemini](#google-gemini)) |
 | `openrouter` | `[openai]` | `https://openrouter.ai/api` |
 | `typesafe` | `[typesafe]` | `https://api.typesafe.ai` (see [typesafe.md](typesafe.md)) |
 | anything else | `[openai]` | required |
@@ -51,6 +54,9 @@ providers:
   anthropic:
     keys: ["${env.ANTHROPIC_API_KEY}"]
     passthrough: ["claude-*-5-5"]
+  google:
+    keys: ["${env.GOOGLE_API_KEY}"]
+    passthrough: ["gemini-4-neon"]
   openrouter:
     keys: ["${env.OPENROUTER_API_KEY}"]
     passthrough: ["qwen/qwen3.8-27b"]
@@ -60,6 +66,25 @@ providers:
 ```
 
 `local` defaults to `false`: a provider is non-local unless it says otherwise, which is what makes [`:local-only`](privacy.md) fail closed.
+
+## Google Gemini
+
+marv talks to the Gemini API through its OpenAI-compatibility layer. A provider named `google` needs only a key; any other provider name whose `base_url` is on `generativelanguage.googleapis.com` behaves the same, because `endpoint.engine` defaults to `gemini` for that host. Set `endpoint.engine: gemini` yourself when the API is reached through another host, such as a gateway.
+
+```yaml
+providers:
+  google:
+    keys: ["${env.GOOGLE_API_KEY}"]
+    passthrough: ["gemini-4-neon", "gemini-3.8-flash"]
+```
+
+What the engine does:
+
+- **Bare model IDs.** Gemini lists every model as `models/<id>`; marv drops the prefix, so `passthrough`, aliases and route targets name `gemini-4-neon` and clients call `google/gemini-4-neon`.
+- **Limits from the native model list.** The compatibility list states nothing but the ID, so marv also reads `GET /v1beta/models` on the same host (derived from a `base_url` ending in `/openai`, sent with `x-goog-api-key`) for `inputTokenLimit`, `outputTokenLimit` and `thinking`. It is optional: if it fails, discovery carries on without it.
+- **Thought signatures on tool calls.** Gemini 3 and later answer `400` ("Function call is missing a thought_signature") when the first tool call of an assistant turn comes back without the signature Gemini issued for it. The signature rides in `tool_calls[].extra_content.google.thought_signature`, which the Anthropic and Responses wire formats cannot carry and many OpenAI clients drop, and a conversation that started on another model never had one. For each such turn marv sends the placeholder Gemini documents for this case, `skip_thought_signature_validator`. A signature the client does send is passed through untouched. This is the one place where a same-dialect request body is changed beyond `model`. Google notes that skipping validation may reduce answer quality across tool steps, so an OpenAI-dialect client that echoes `extra_content` back gets the best results.
+
+The engine requires `openai` as the primary dialect. Gemini does not serve the Responses API; `/v1/responses` requests are translated to Chat Completions as for any such provider ([responses-api.md](responses-api.md)), and declaring `default_capabilities: {responses_api: false}` skips the occasional probe. `reasoning_effort` is passed through as sent, and the accepted values differ by model (`gemini-4-neon` takes `none`, `low`, `medium`, `high` and `xhigh`); declare `thinking_levels` per model if translated requests should be mapped onto them ([capabilities.md](capabilities.md)).
 
 ## Addressing
 
@@ -110,7 +135,7 @@ Hosted providers are health-checked without spending tokens (reachability and `/
 
 ## Capabilities of cloud models
 
-marv ships an offline table of well-known hosted models (vision, tools, structured outputs, reasoning, token limits) and also reads vendor model lists (Anthropic's `/v1/models`, OpenRouter's) when it can. Anything it gets wrong can be overridden per provider or model. See [capabilities.md](capabilities.md).
+marv ships an offline table of well-known hosted models (vision, tools, structured outputs, reasoning, token limits) and also reads vendor model lists (Anthropic's `/v1/models`, OpenRouter's, Gemini's native list) when it can. Anything it gets wrong can be overridden per provider or model. See [capabilities.md](capabilities.md).
 
 ## Cross-dialect use
 

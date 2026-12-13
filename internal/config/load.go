@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -271,11 +272,20 @@ func applyDefaults(cfg *Config) {
 				p.Endpoint.BaseURL = "https://api.openai.com"
 			case "openrouter":
 				p.Endpoint.BaseURL = "https://openrouter.ai/api"
+			case "google":
+				p.Endpoint.BaseURL = GeminiDefaultBaseURL
 			case "typesafe":
 				p.Endpoint.BaseURL = "https://api.typesafe.ai"
 			}
 		}
 		p.Endpoint.BaseURL = NormalizeBaseURL(p.Endpoint.BaseURL)
+		// The Gemini API needs engine-specific handling under any provider name, so the
+		// engine follows the host unless one is declared.
+		if p.Endpoint.Engine == "" {
+			if u, err := url.Parse(p.Endpoint.BaseURL); err == nil && strings.EqualFold(u.Hostname(), GeminiAPIHost) {
+				p.Endpoint.Engine = EngineGemini
+			}
+		}
 		if p.DiscoverInterval.Duration == 0 {
 			p.DiscoverInterval.Duration = 30 * time.Second
 		}

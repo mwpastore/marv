@@ -576,6 +576,16 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			writeJSONError(w, http.StatusBadRequest, "failed to rewrite model field")
 			return
 		}
+		// Gemini rejects a tool-call history without thought signatures. Translation
+		// cannot carry them and many clients drop them, so this applies to passthrough
+		// too: the one case where a same-dialect request body is changed beyond `model`.
+		if cand.ProviderCfg.Endpoint.Engine == config.EngineGemini && upstreamPath == dialect.EndpointPath(dialect.OpenAI) {
+			var added int
+			if rewritten, added = dialect.EnsureGeminiThoughtSignatures(rewritten); added > 0 {
+				s.logger.Debug("added placeholder gemini thought signatures",
+					"request_id", reqID, "model", cand.CanonicalID, "tool_call_messages", added)
+			}
+		}
 
 		// Acquire circuit-breaker slot ONCE per candidate (outside multi-key retry loop so
 		// rotating across 3 rate-limited keys on one request cannot count as 3 breaker errors).

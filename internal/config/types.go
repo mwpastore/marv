@@ -199,14 +199,19 @@ func EffectiveQueueDepth(def CircuitBreakerPolicy, pool *CircuitBreakerPolicy) (
 
 type ProviderEndpoint struct {
 	// Engine optionally identifies the inference server engine ("llamacpp" | "vllm" |
-	// "ollaya") so marv can run its engine-specific zero-cost metadata and capacity probes
-	// (llama.cpp /props & /slots; vLLM and Ollaya Prometheus /metrics queue depth), whether
-	// the provider is local or non-local. Omit for hosted APIs or generic servers.
+	// "ollaya" | "gemini") so marv can run its engine-specific zero-cost metadata and
+	// capacity probes (llama.cpp /props & /slots; vLLM and Ollaya Prometheus /metrics queue
+	// depth), whether the provider is local or non-local. Omit for other hosted APIs or
+	// generic servers.
+	// "gemini" is the Gemini API's OpenAI-compatibility layer: model IDs are listed without
+	// their "models/" prefix, limits come from the native model list, and tool calls sent
+	// upstream always carry a thought signature. It is the default for the provider named
+	// "google" and for any base_url on generativelanguage.googleapis.com.
 	// Ollaya serves the TypeSafe wire only, so "ollaya" requires dialects [typesafe] and
 	// makes that the default when dialects is omitted.
 	Engine string `yaml:"engine"`
 	// BaseURL is the provider's primary upstream URL. When omitted, defaults from the
-	// provider name (anthropic, openai, openrouter, typesafe).
+	// provider name (anthropic, openai, openrouter, google, typesafe).
 	BaseURL string `yaml:"base_url"`
 	// Dialects lists every wire dialect ("openai" | "anthropic" | "typesafe") the provider
 	// serves natively, primary first. The primary dialect (Dialects[0]) is used for
@@ -777,6 +782,16 @@ const (
 	// EngineOllaya is Ollaya, a self-hosted server for decision models that speaks the
 	// TypeSafe wire (/v1/systemone, /v1/models) and reports queue depth on /metrics.
 	EngineOllaya = "ollaya"
+	// EngineGemini is the Gemini API's OpenAI-compatibility layer
+	// (generativelanguage.googleapis.com/v1beta/openai). See ProviderEndpoint.Engine.
+	EngineGemini = "gemini"
+)
+
+// GeminiAPIHost is the Gemini API's host; a base_url on it implies EngineGemini.
+// GeminiDefaultBaseURL is where its OpenAI-compatibility layer is served.
+const (
+	GeminiAPIHost        = "generativelanguage.googleapis.com"
+	GeminiDefaultBaseURL = "https://" + GeminiAPIHost + "/v1beta/openai"
 )
 
 // Upstream auth header styles accepted in dialect_auth.
