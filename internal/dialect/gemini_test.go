@@ -3,6 +3,7 @@ package dialect
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -115,5 +116,86 @@ func TestEnsureGeminiThoughtSignaturesLeavesOtherRequestsAlone(t *testing.T) {
 		if added != 0 || !bytes.Equal(out, in) {
 			t.Fatalf("%s: expected the body unchanged, got added=%d %s", name, added, out)
 		}
+	}
+}
+
+// Issue #112: Gemini's OpenAI-compatibility layer 400s on unknown top-level
+// request fields; the ten live-probe-confirmed fields are dropped, nothing else.
+func TestScrubGeminiRequestFieldsDropsOnlyTheAuditedFields(t *testing.T) {
+	body := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],
+		"store":false,"logprobs":true,"top_logprobs":3,"seed":42,"frequency_penalty":0.5,
+		"logit_bias":{"1":2},"prediction":{"type":"content"},
+		"functions":[{"name":"f"}],"function_call":"auto","prompt_cache_key":"pk",
+		"temperature":0.7,"top_p":0.9,"stream":true,"stream_options":{"include_usage":true},
+		"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"auto",
+		"response_format":{"type":"json_schema","json_schema":{"name":"n"}},
+		"max_completion_tokens":100,"reasoning_effort":"low","service_tier":"default","n":1,
+		"presence_penalty":0.5,"parallel_tool_calls":true,"stop":["x"],"user":"u",
+		"modalities":["text"],"audio":{"voice":"v"},"max_tokens":10}`)
+	out, dropped := ScrubGeminiRequestFields(body)
+	want := []string{"store", "logprobs", "top_logprobs", "seed", "frequency_penalty",
+		"logit_bias", "prediction", "functions", "function_call", "prompt_cache_key"}
+	// The dropped set is what matters; the order it is reported in (list order,
+	// not body order) only affects the debug log's readability, so a
+	// behaviour-neutral reordering of geminiDroppedRequestFields must not break
+	// this test.
+	if len(dropped) != len(want) {
+		t.Fatalf("dropped = %v, want %v", dropped, want)
+	}
+	for _, f := range want {
+		if !slices.Contains(dropped, f) {
+			t.Fatalf("dropped = %v, missing %v", dropped, f)
+		}
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(out, &top); err != nil {
+		t.Fatalf("result is not valid JSON: %v\n%s", err, out)
+	}
+	for _, f := range want {
+		if _, present := top[f]; present {
+			t.Errorf("field %q should have been dropped, body: %s", f, out)
+		}
+	}
+	// Safe fields pass through with their values intact. The live probe (2026-12-13)
+	// confirmed presence_penalty and n are KNOWN fields (model-gated 400s, not
+	// unknown-name) and parallel_tool_calls, stop, user, modalities, audio and the
+	// legacy max_tokens are accepted — none may be scrubbed.
+	for _, keep := range []string{`"model":"gemini-4-neon"`, `"temperature":0.7`, `"top_p":0.9`,
+		`"stream":true`, `"stream_options":{"include_usage":true}`, `"tool_choice":"auto"`,
+		`"response_format":{"type":"json_schema","json_schema":{"name":"n"}}`,
+		`"max_completion_tokens":100`, `"reasoning_effort":"low"`, `"service_tier":"default"`, `"n":1`,
+		`"presence_penalty":0.5`, `"parallel_tool_calls":true`, `"stop":["x"]`, `"user":"u"`,
+		`"modalities":["text"]`, `"audio":{"voice":"v"}`, `"max_tokens":10`} {
+		if !bytes.Contains(out, []byte(keep)) {
+			t.Errorf("safe field %s missing from scrubbed body: %s", keep, out)
+		}
+	}
+	var msgs []json.RawMessage
+	if json.Unmarshal(top["messages"], &msgs) != nil || len(msgs) != 1 {
+		t.Errorf("messages should be untouched: %s", out)
+	}
+}
+
+func TestScrubGeminiRequestFieldsLeavesCleanBodyUnchanged(t *testing.T) {
+	// Fields the live probe (2026-12-13) confirmed KNOWN to the compat layer are
+	// not scrubbed: a vendor 400 on them must surface, not be masked (fail-loud
+	// rule) — presence_penalty and n are model-gated, the rest are accepted.
+	for _, body := range []string{
+		`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],"temperature":0.7}`,
+		`{"model":"m","messages":[],"presence_penalty":0.5,"parallel_tool_calls":true,"stop":["x"],"user":"u","modalities":["text"],"audio":{"voice":"v"},"n":1,"max_tokens":10,"service_tier":"flex"}`,
+	} {
+		in := []byte(body)
+		out, dropped := ScrubGeminiRequestFields(in)
+		if len(dropped) != 0 || !bytes.Equal(out, in) {
+			t.Fatalf("expected the body unchanged, got dropped=%v out=%s", dropped, out)
+		}
+	}
+}
+
+func TestScrubGeminiRequestFieldsIgnoresUnparseableBodies(t *testing.T) {
+	in := []byte(`not json`)
+	out, dropped := ScrubGeminiRequestFields(in)
+	if len(dropped) != 0 || !bytes.Equal(out, in) {
+		t.Fatalf("expected the body unchanged, got dropped=%v out=%s", dropped, out)
 	}
 }

@@ -155,3 +155,172 @@ providers:
 		t.Fatalf("a non-Gemini provider must not get a thought signature, got %s", got)
 	}
 }
+
+// Issue #112: the OpenAI fields Gemini's compat layer 400s on as unknown (live
+// probe, 2026-12-13) are dropped from every gemini-bound chat-completions body
+// (passthrough and translated) and from nowhere else.
+func TestGeminiRequestFieldScrub(t *testing.T) {
+	var mu sync.Mutex
+	lastBody := map[string]string{}
+	upstream := func(name string) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/v1/models") {
+				w.Write([]byte(`{"data":[{"id":"models/gemini-4-neon"},{"id":"plain-model"}]}`))
+				return
+			}
+			if r.URL.Path == "/v1beta/models" {
+				w.Write([]byte(`{"models":[]}`))
+				return
+			}
+			if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+				http.NotFound(w, r)
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			lastBody[name] = r.URL.Path + " " + string(b)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"id":"c","object":"chat.completion","created":1,"model":"m",
+				"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+				"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	gemini, plain := upstream("gemini"), upstream("plain")
+
+	cfg, err := config.Load([]byte(`
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  google:
+    endpoint:
+      engine: gemini
+      base_url: `+gemini.URL+`/v1beta/openai
+    keys: ["g-key"]
+    passthrough: ["gemini-4-neon"]
+  plain:
+    endpoint:
+      base_url: `+plain.URL+`
+    keys: ["p-key"]
+    passthrough: ["plain-model"]
+`), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("config load: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	srv := httptest.NewServer(New(rt, cat, telemetry.New(cfg.Telemetry, nil)).DataHandler())
+	defer srv.Close()
+
+	post := func(path, body string) string {
+		t.Helper()
+		resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("post %s: %v", path, err)
+		}
+		out, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d: %s", path, resp.StatusCode, out)
+		}
+		return string(out)
+	}
+	sent := func(name string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastBody[name]
+	}
+	dirty := `{"model":"google/gemini-4-neon","messages":[{"role":"user","content":"hi"}],
+		"store":false,"logprobs":true,"top_logprobs":3,"seed":42,"frequency_penalty":0.5,
+		"logit_bias":{"1":2},"prediction":{"type":"content"},"functions":[{"name":"f"}],
+		"function_call":"auto","prompt_cache_key":"pk",
+		"presence_penalty":0.5,"parallel_tool_calls":true,"temperature":0.7,"stream":false}`
+
+	droppedFields := []string{"store", "logprobs", "top_logprobs", "seed", "frequency_penalty",
+		"logit_bias", "prediction", "functions", "function_call", "prompt_cache_key"}
+
+	// Same-dialect passthrough: the ten are gone, the safe fields survive —
+	// presence_penalty and parallel_tool_calls included (live probe: known fields,
+	// accepted or model-gated, never scrubbed).
+	post("/v1/chat/completions", dirty)
+	got := sent("gemini")
+	for _, f := range droppedFields {
+		if strings.Contains(got, `"`+f+`"`) {
+			t.Fatalf("gemini passthrough should drop %q, got %s", f, got)
+		}
+	}
+	for _, keep := range []string{`"temperature":0.7`, `"stream":false`, `"messages":[{"role":"user","content":"hi"}]`, `"model":"gemini-4-neon"`,
+		`"presence_penalty":0.5`, `"parallel_tool_calls":true`} {
+		if !strings.Contains(got, keep) {
+			t.Fatalf("gemini passthrough should keep %s, got %s", keep, got)
+		}
+	}
+
+	// Translated from the Responses API: marv's own translator synthesizes
+	// prompt_cache_key for OpenAI-dialect upstreams (responses.go, issue #115) —
+	// the live probe confirmed Gemini 400s on it, and the scrub at the gemini
+	// choke point drops it even though marv itself put it there. The translator's
+	// parallel_tool_calls (emitted when the request declares tools AND
+	// parallel_tool_calls) now SURVIVES: the live probe showed Gemini accepts it.
+	post("/v1/responses", `{"model":"google/gemini-4-neon","input":[{"role":"user","content":"weather?"}],
+		"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],
+		"parallel_tool_calls":true,"prompt_cache_key":"pk"}`)
+	got = sent("gemini")
+	if strings.Contains(got, `"prompt_cache_key"`) {
+		t.Fatalf("translated responses request should drop marv-synthesized prompt_cache_key, got %s", got)
+	}
+	if !strings.Contains(got, `"parallel_tool_calls":true`) {
+		t.Fatalf("translated responses request should keep parallel_tool_calls (Gemini accepts it), got %s", got)
+	}
+	if !strings.Contains(got, `"tools":[`) || !strings.Contains(got, `"messages":[`) {
+		t.Fatalf("translated responses request should keep tools and messages, got %s", got)
+	}
+
+	// Positive control for the prompt_cache_key pin above: the SAME Responses
+	// request to a non-gemini provider must arrive with marv-synthesized
+	// prompt_cache_key INTACT — otherwise the absence assertion above could pass
+	// because the translator never emitted the field at all.
+	post("/v1/responses", `{"model":"plain/plain-model","input":[{"role":"user","content":"weather?"}],
+		"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],
+		"parallel_tool_calls":true,"prompt_cache_key":"pk"}`)
+	got = sent("plain")
+	if !strings.Contains(got, `"prompt_cache_key":"pk"`) {
+		t.Fatalf("non-gemini translated request should keep marv-synthesized prompt_cache_key, got %s", got)
+	}
+	if !strings.Contains(got, `"parallel_tool_calls":true`) {
+		t.Fatalf("non-gemini translated request should keep parallel_tool_calls, got %s", got)
+	}
+
+	// Scrub and thought-signature hook compose: a dirty body with an unsigned
+	// assistant tool call still gets the placeholder, with the drop-fields gone.
+	post("/v1/chat/completions", `{"model":"google/gemini-4-neon","seed":42,"messages":[
+		{"role":"user","content":"weather in Paris?"},
+		{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":"18C"}]}`)
+	got = sent("gemini")
+	if !strings.Contains(got, `"thought_signature":"`+dialect.GeminiSkipThoughtSignature+`"`) {
+		t.Fatalf("scrubbed body should still carry the thought-signature placeholder, got %s", got)
+	}
+	if strings.Contains(got, `"seed"`) {
+		t.Fatalf("scrubbed body should drop seed, got %s", got)
+	}
+
+	// A non-gemini provider keeps every field: passthrough is untouched.
+	post("/v1/chat/completions", strings.Replace(dirty, "google/gemini-4-neon", "plain/plain-model", 1))
+	got = sent("plain")
+	for _, f := range append(droppedFields, "presence_penalty", "parallel_tool_calls") {
+		if !strings.Contains(got, `"`+f+`"`) {
+			t.Fatalf("non-gemini provider must keep %q, got %s", f, got)
+		}
+	}
+}
