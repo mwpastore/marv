@@ -596,3 +596,72 @@ providers:
 		}
 	}
 }
+
+// Issue #103: ":batch"-tagged IDs belong to an upstream's separate batch
+// endpoint, so discovery drops them before wildcards, variants or target
+// verification can see them.
+func TestBatchTaggedModelsExcludedFromDiscovery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[
+			{"id":"vendor/model-a"},
+			{"id":"vendor/model-a:batch"},
+			{"id":"vendor/model-a:free"},
+			{"id":"vendor/model-a:batch:free"},
+			{"id":"vendor/batch"},
+			{"id":"batch/model-b"},
+			{"id":"vendor/model-c:batched"}
+		]}`))
+	}))
+	defer srv.Close()
+
+	rawYAML := `
+version: 2
+providers:
+  aggregator:
+    endpoint:
+      dialects: [openai]
+      base_url: ` + srv.URL + `
+    local: false
+    passthrough:
+      - "*"
+virtual_keys:
+  k1: { name: test, key: vk-1 }
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+
+	ids, ok := cat.DiscoveredModelIDs("aggregator")
+	if !ok {
+		t.Fatal("provider not found")
+	}
+	got := map[string]bool{}
+	for _, id := range ids {
+		got[id] = true
+	}
+	for _, id := range []string{"vendor/model-a", "vendor/model-a:free", "vendor/batch", "batch/model-b", "vendor/model-c:batched"} {
+		if !got[id] {
+			t.Errorf("expected %q to be discovered, got %v", id, ids)
+		}
+	}
+	for _, id := range []string{"vendor/model-a:batch", "vendor/model-a:batch:free"} {
+		if got[id] {
+			t.Errorf("%q must be dropped at discovery", id)
+		}
+		if _, ok := cat.Get("aggregator/" + id); ok {
+			t.Errorf("%q must not have a catalog entry", id)
+		}
+		if err := cat.VerifyOrDiscoverTarget(context.Background(), "aggregator/"+id); err == nil {
+			t.Errorf("%q must not verify as a routing target", id)
+		}
+	}
+	if e, ok := cat.Get("aggregator/vendor/model-a:free"); !ok || !e.Exposed {
+		t.Errorf("sibling variant must stay exposed, got %+v", e)
+	}
+}

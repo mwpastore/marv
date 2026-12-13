@@ -1020,6 +1020,9 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 			pageModels = trimGeminiModelPrefix(pageModels)
 		}
 		for k, v := range pageModels {
+			if isBatchOnlyModelID(k) {
+				continue
+			}
 			all[k] = v
 		}
 
@@ -1896,6 +1899,24 @@ func splitVariantSuffix(uid string) (base string, ok bool) {
 		return "", false
 	}
 	return base, true
+}
+
+// isBatchOnlyModelID reports whether an upstream model ID carries a ":batch"
+// tag in its final path segment ("vendor/model:batch", also stacked as in
+// "model:batch:free"). Upstreams list these for their separate batch endpoint;
+// they do not answer the inference routes marv serves, so discovery drops them
+// before anything else sees them: they are never exposed by a passthrough
+// wildcard, never become a variant, and never verify as a routing target
+// (issue #103).
+func isBatchOnlyModelID(uid string) bool {
+	seg := uid[strings.LastIndexByte(uid, '/')+1:]
+	tags := strings.Split(seg, ":")
+	for _, tag := range tags[1:] {
+		if tag == "batch" {
+			return true
+		}
+	}
+	return false
 }
 
 // mergedVariantOverrides layers a model's operator capabilities overrides from

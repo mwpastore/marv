@@ -115,6 +115,7 @@ Aggregators, notably OpenRouter, list *variants* as separate IDs (`vendor/model:
 - Exposed variants carry `marv_variant_of` in [`GET /v1/models`](model-list.md), linking them to their exposed base model (never to an unexposed base, never for an aliased model whose upstream ID stays hidden, and suppressed for keys whose `allowed_models` cannot see the base).
 - A variant routes as a plain passthrough to the raw upstream ID, may be used verbatim as a route, classifier or fallback target or in `allowed_models`, and inherits any capabilities override configured on its base.
 - Capability *detection* is unchanged: known aggregator routing tags (`:free`, `:nitro`, ...) are stripped for the embedded-table lookup, and other suffixes stay capability-neutral (fail open).
+- **`:batch` is not a variant.** IDs tagged `:batch` (`vendor/model:batch`, also stacked as in `model:batch:free`) are for the upstream's separate batch endpoint and do not answer the inference routes marv serves. Discovery drops them: no passthrough wildcard exposes them, they are absent from `GET /v1/models`, and a route, classifier or fallback target naming one fails verification as not listed by the provider.
 
 ## Aliasing
 
