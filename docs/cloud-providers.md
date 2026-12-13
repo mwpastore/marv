@@ -159,7 +159,7 @@ Hosted providers are health-checked without spending tokens (reachability and `/
 
 ## Capabilities of cloud models
 
-marv ships an offline table of well-known hosted models (vision, tools, structured outputs, reasoning, token limits) and also reads vendor model lists (Anthropic's `/v1/models`, OpenRouter's, Gemini's native list) when it can. Anything it gets wrong can be overridden per provider or model. See [capabilities.md](capabilities.md).
+marv ships an offline table of well-known hosted models (vision, tools, structured outputs, reasoning, token limits) and also reads vendor model lists (Anthropic's `/v1/models`, OpenRouter's, Gemini's native list) when it can. It also reads Fireworks' undocumented `/inference/v1/models` (per-entry `context_length`, `supports_image_input`, `supports_tools`) on the OpenAI wire; see [capabilities.md](capabilities.md) for the mapping, for why its `routers/...` entries are kept on that wire, and for the one operational consequence of what it does *not* map: `supports_chat` is unread, so a non-chat entry stays listed and fails open. Anything it gets wrong can be overridden per provider or model.
 
 ## Cross-dialect use
 

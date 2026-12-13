@@ -284,6 +284,14 @@ type modelListEntry struct {
 	// TestParseModelsResponseEffortKeyCollisionLastWriterWins).
 	InputModalities json.RawMessage `json:"input_modalities"`
 	Effort          json.RawMessage `json:"effort"`
+
+	// Fireworks per-entry capability fields (all optional): top-level plain
+	// stated booleans on its /inference/v1/models list. Shape-keyed, not
+	// URL-keyed: ANY entry carrying these keys is read as stated booleans,
+	// whichever host serves it (today no other vendor's shape uses these key
+	// names, so the union stays collision-free).
+	SupportsImageInput json.RawMessage `json:"supports_image_input"`
+	SupportsTools      json.RawMessage `json:"supports_tools"`
 }
 
 // openRouterArchitecture carries the input-modality enumeration marv maps.
@@ -349,6 +357,17 @@ type openRouterReasoning struct {
 //     scale (issue #110); capabilities.default_reasoning_effort is a default,
 //     not a stated set, and stays unread. xAI's top-level context_length maps
 //     through the OpenRouter-shaped field above.
+//   - Fireworks top-level supports_image_input / supports_tools -> Vision /
+//     Tools as plain stated booleans, both directions (a stated false is
+//     vendor knowledge and maps). Interpretation is shape-keyed, not
+//     URL-keyed: any entry carrying these keys is read this way regardless of
+//     host or provider. supports_chat is deliberately unmapped — marv has no
+//     capability field for chat-gating (a future one could use it); kind is a
+//     serving-technology label, not a capability. The list mixes
+//     accounts/fireworks/models/... and accounts/fireworks/routers/... entries
+//     and both are kept: routers are invocable invocation recipes and client
+//     exposure is already gated by passthrough globs, so filtering discovery
+//     would remove callable IDs without a safety gain.
 //   - OpenRouter top-level context_length -> ContextWindow ONLY.
 //     top_provider.max_completion_tokens is deliberately NOT mapped: it
 //     describes a single endpoint whose fan-out marv does not see, and 124 of
@@ -474,9 +493,9 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 		// object under the same key can never cross-map. Each flag degrades on
 		// its own: a wrong-typed member leaves that one flag unstated. An entry
 		// carries at most one Vision source today (write order: Anthropic
-		// image_input, Mistral capabilities, DeepSeek input_modalities,
-		// OpenRouter architecture); if two ever appear on one entry, the later
-		// block wins.
+		// image_input, Mistral capabilities, DeepSeek input_modalities, Fireworks
+		// supports_image_input, OpenRouter architecture); if two ever appear on
+		// one entry, the later block wins.
 		var mistral mistralCapabilitiesWire
 		if tryDecodeLenient(item.Capabilities, &mistral) {
 			if v, ok := statedBool(mistral.Vision); ok {
@@ -511,8 +530,9 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 	// DeepSeek per-entry capability fields (issue #110): the modalities
 	// enumeration and the effort level set, each degraded on its own. An entry
 	// carries at most one Vision source today (write order: Anthropic
-	// image_input, Mistral capabilities, DeepSeek input_modalities,
-	// OpenRouter architecture); if two ever appear on one entry, the later block wins.
+	// image_input, Mistral capabilities, DeepSeek input_modalities, Fireworks
+	// supports_image_input, OpenRouter architecture); if two ever appear on one
+	// entry, the later block wins.
 	if len(item.InputModalities) > 0 {
 		var mods []string
 		if tryDecodeLenient(item.InputModalities, &mods) && len(mods) > 0 {
@@ -532,6 +552,20 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 				}
 			}
 		}
+	}
+
+	// Fireworks per-entry booleans: top-level plain stated booleans, each
+	// degraded on its own (statedBool), shape-keyed like every other field in
+	// this union. supports_chat and kind stay unread (see the doc comment).
+	// OpenRouter's supported_parameters is a later Tools writer; if both ever
+	// appear on one entry, that block wins, as for Vision.
+	if v, ok := statedBool(item.SupportsImageInput); ok {
+		caps.Vision = &v
+		stated = true
+	}
+	if v, ok := statedBool(item.SupportsTools); ok {
+		caps.Tools = &v
+		stated = true
 	}
 
 	// top_provider is deliberately unread: its max_completion_tokens is

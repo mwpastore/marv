@@ -781,6 +781,180 @@ func TestParseModelsResponseXAICapabilities(t *testing.T) {
 	}
 }
 
+// Fireworks' /inference/v1/models (undocumented but real, probe-verified
+// 2026-12-13) carries top-level plain booleans supports_chat,
+// supports_image_input and supports_tools, plus context_length and a kind
+// label. The live list mixes accounts/fireworks/models/... and
+// accounts/fireworks/routers/... entries; both are kept (routers are invocable
+// and exposure is passthrough-gated). supports_chat stays unmapped (no marv
+// capability field for chat-gating) and kind is a serving-technology label,
+// not a capability. supports_image_input/supports_tools map both directions;
+// context_length maps through the existing OpenRouter-shaped field with no
+// double-map and no MaxInputTokens derivation.
+func TestParseModelsResponseFireworksSupportsFields(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(`{"object":"list","data":[
+	  {"id":"accounts/fireworks/models/llama-v3p3-70b-instruct","object":"model","created":1796350868,
+	    "kind":"HF_BASE_MODEL","owned_by":"fireworks",
+	    "context_length":131072,"supports_chat":true,"supports_image_input":false,"supports_tools":true},
+	  {"id":"accounts/fireworks/models/some-vision-model","object":"model",
+	    "kind":"HF_BASE_MODEL","context_length":32768,"supports_chat":true,"supports_image_input":true,"supports_tools":false},
+	  {"id":"accounts/fireworks/routers/balanced-router","object":"model",
+	    "kind":"HF_BASE_MODEL","context_length":131072,"supports_chat":true,"supports_image_input":false,"supports_tools":true}
+	]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(models) != 3 {
+		t.Fatalf("expected 3 models, got %d", len(models))
+	}
+
+	textModel := models["accounts/fireworks/models/llama-v3p3-70b-instruct"]
+	if textModel == nil {
+		t.Fatal("model entry dropped from the discovery map")
+	}
+	text := textModel.capabilities
+	if text == nil || text.ContextWindow == nil || *text.ContextWindow != 131072 {
+		t.Fatalf("context_length must still map to the window, got %+v", text)
+	}
+	// Window-only source: no input maximum is derived from it.
+	if text.MaxInputTokens != nil {
+		t.Errorf("MaxInputTokens must stay unstated from context_length, got %d", *text.MaxInputTokens)
+	}
+	if text.Vision == nil || *text.Vision {
+		t.Errorf("supports_image_input:false must map to a stated false, got %+v", text.Vision)
+	}
+	if text.Tools == nil || !*text.Tools {
+		t.Errorf("supports_tools:true must map to a stated true, got %+v", text.Tools)
+	}
+
+	// The reverse direction of every flag on a second entry.
+	visionModel := models["accounts/fireworks/models/some-vision-model"]
+	if visionModel == nil {
+		t.Fatal("vision model entry dropped from the discovery map")
+	}
+	vision := visionModel.capabilities
+	if vision == nil || vision.Vision == nil || !*vision.Vision {
+		t.Errorf("supports_image_input:true must map to a stated true, got %+v", vision)
+	}
+	if vision == nil || vision.Tools == nil || *vision.Tools {
+		t.Errorf("supports_tools:false must map to a stated false, got %+v", vision.Tools)
+	}
+
+	// A router entry is kept and read like any other: the same stated booleans
+	// map, and the window maps (no router-specific filtering or routing).
+	routerModel := models["accounts/fireworks/routers/balanced-router"]
+	if routerModel == nil {
+		t.Fatal("router entry dropped from the discovery map")
+	}
+	router := routerModel.capabilities
+	if router == nil || router.ContextWindow == nil || *router.ContextWindow != 131072 ||
+		router.Vision == nil || *router.Vision || router.Tools == nil || !*router.Tools {
+		t.Errorf("router entry not kept and mapped as stated: %+v", router)
+	}
+
+	// An entry with neither new key keeps the pre-existing behavior: context_
+	// length alone maps the window, the booleans stay nil.
+	models, _, _, err = parseModelsResponse([]byte(`{"data":[
+	  {"id":"bare-fw","context_length":8192}
+	]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	bareModel := models["bare-fw"]
+	if bareModel == nil {
+		t.Fatal("bare entry dropped from the discovery map")
+	}
+	bare := bareModel.capabilities
+	if bare == nil || bare.ContextWindow == nil || *bare.ContextWindow != 8192 ||
+		bare.Vision != nil || bare.Tools != nil {
+		t.Errorf("absent supports_* keys must stay nil, got %+v", bare)
+	}
+
+	// supports_chat is unread: no marv capability field exists for chat-gating.
+	// Nothing else in the entry changed — exactly the stated fields map — so
+	// the fixture pins that reading indirectly.
+}
+
+// Fireworks supports_* leniency: wrong-typed and null values degrade the one
+// field only (statedBool), never the entry, never a sibling, never the list.
+// A single stated key still marks the entry as having stated information: a
+// stated true alone (the Fireworks-list-realistic minimum) must not degrade
+// to nil capabilities.
+func TestParseModelsResponseFireworksSupportsFieldsDegradeOnly(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(`{"data":[
+	  {"id":"fw-foreign","supports_image_input":"yes","supports_tools":["chat"]},
+	  {"id":"fw-null","supports_image_input":null,"supports_tools":null,"context_length":4096},
+	  {"id":"fw-good-sibling","supports_image_input":true,"supports_tools":false},
+	  {"id":"fw-tools-only","supports_tools":true},
+	  {"id":"fw-vision-only","supports_image_input":true},
+	  {"id":"fw-partial","supports_image_input":"yes","supports_tools":false}
+	]}`))
+	if err != nil {
+		t.Fatalf("foreign values failed discovery: %v", err)
+	}
+	for _, id := range [...]string{"fw-foreign", "fw-null"} {
+		if _, ok := models[id]; !ok {
+			t.Errorf("entry lost to a foreign value: %s", id)
+			continue
+		}
+	}
+	// A wrong-typed entry states nothing, so it must not even register as
+	// having capabilities; the null entry keeps only its window.
+	foreign := models["fw-foreign"]
+	if foreign == nil {
+		t.Fatal("foreign-value entry dropped from the discovery map")
+	}
+	if c := foreign.capabilities; c != nil {
+		t.Errorf("foreign-only entry must state nothing, got %+v", c)
+	}
+	nullModel := models["fw-null"]
+	if nullModel == nil {
+		t.Fatal("null-value entry dropped from the discovery map")
+	}
+	if c := nullModel.capabilities; c == nil || c.ContextWindow == nil || *c.ContextWindow != 4096 ||
+		c.Vision != nil || c.Tools != nil {
+		t.Errorf("null supports_* must degrade the flags only, window intact: %+v", c)
+	}
+	goodModel := models["fw-good-sibling"]
+	if goodModel == nil {
+		t.Fatal("good-sibling entry dropped from the discovery map")
+	}
+	good := goodModel.capabilities
+	if good == nil || good.Vision == nil || !*good.Vision || good.Tools == nil || *good.Tools {
+		t.Errorf("good siblings must still map: %+v", good)
+	}
+	// One stated boolean alone: stated=true from a single branch marks the
+	// entry, so a mutant dropping that assignment must not silently nil the
+	// capabilities of a tools-only entry.
+	toolsOnlyModel := models["fw-tools-only"]
+	if toolsOnlyModel == nil {
+		t.Fatal("tools-only entry dropped from the discovery map")
+	}
+	if c := toolsOnlyModel.capabilities; c == nil || c.Tools == nil || !*c.Tools || c.Vision != nil {
+		t.Errorf("a lone stated supports_tools:true must map to Tools=true with Vision nil, got %+v", c)
+	}
+	// The symmetric case: a lone stated supports_image_input:true must register
+	// the entry through the VISION branch's stated=true too — a mutant dropping
+	// only that assignment must not silently nil a vision-only entry (every
+	// other fixture states both keys or gets stated from another field).
+	visionOnlyModel := models["fw-vision-only"]
+	if visionOnlyModel == nil {
+		t.Fatal("vision-only entry dropped from the discovery map")
+	}
+	if c := visionOnlyModel.capabilities; c == nil || c.Vision == nil || !*c.Vision || c.Tools != nil {
+		t.Errorf("a lone stated supports_image_input:true must map to Vision=true with Tools nil, got %+v", c)
+	}
+	// A wrong-typed sibling on the SAME entry degrades only its own field: the
+	// stated false under supports_tools still maps.
+	partialModel := models["fw-partial"]
+	if partialModel == nil {
+		t.Fatal("partial entry dropped from the discovery map")
+	}
+	if c := partialModel.capabilities; c == nil || c.Vision != nil || c.Tools == nil || *c.Tools {
+		t.Errorf("wrong-typed supports_image_input must degrade Vision only while the stated Tools=false maps, got %+v", c)
+	}
+}
+
 // DeepSeek's GET /v1/models uses the data envelope but names its fields
 // context_window / max_output_tokens (issue #108).
 func TestParseModelsResponseDeepSeekShape(t *testing.T) {
