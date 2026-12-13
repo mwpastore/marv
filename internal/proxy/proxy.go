@@ -578,8 +578,17 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		}
 		// Gemini rejects a tool-call history without thought signatures. Translation
 		// cannot carry them and many clients drop them, so this applies to passthrough
-		// too: the one case where a same-dialect request body is changed beyond `model`.
+		// too: one of the two cases where a same-dialect request body is changed
+		// beyond `model` (the other is the field scrub below).
 		if cand.ProviderCfg.Endpoint.Engine == config.EngineGemini && upstreamPath == dialect.EndpointPath(dialect.OpenAI) {
+			// Gemini's compat layer 400s on unknown top-level fields, so fields it
+			// rejects outright are dropped here for every gemini-bound chat body
+			// (client-forwarded and marv-translated alike); issue #112.
+			var dropped []string
+			if rewritten, dropped = dialect.ScrubGeminiRequestFields(rewritten); len(dropped) > 0 {
+				s.logger.Debug("dropped gemini-rejected request fields",
+					"request_id", reqID, "model", cand.CanonicalID, "fields", strings.Join(dropped, ","))
+			}
 			var added int
 			if rewritten, added = dialect.EnsureGeminiThoughtSignatures(rewritten); added > 0 {
 				s.logger.Debug("added placeholder gemini thought signatures",

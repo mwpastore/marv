@@ -5,6 +5,52 @@ import (
 	"encoding/json"
 )
 
+// geminiDroppedRequestFields are the OpenAI Chat Completions request fields the
+// Gemini API's OpenAI-compatibility layer rejects with 400 ("Invalid JSON payload
+// received. Unknown name ..."). Confirmed-by-400-report only, field audit
+// 2026-12-13 (issue #112). Fields the audit left docs-silent (top_logprobs, user,
+// logit_bias, prediction, modalities, audio, functions, function_call, stop,
+// max_tokens) are deliberately NOT dropped: marv fails loud over speculative
+// scrubbing, so if Gemini ever rejects one, the vendor 400 surfaces as-is.
+var geminiDroppedRequestFields = []string{
+	"store",
+	"logprobs",
+	"seed",
+	"presence_penalty",
+	"frequency_penalty",
+	"parallel_tool_calls",
+}
+
+// ScrubGeminiRequestFields removes the fields in geminiDroppedRequestFields from
+// the top level of an OpenAI Chat Completions request body, so the Gemini
+// compat layer does not 400 on an unknown-field error. It returns the body to
+// send and the names of the fields it dropped; when nothing was dropped (or the
+// body is not a JSON object) the input slice is returned unchanged. Values are
+// never altered; the re-marshalled object may change key order and compact
+// insignificant whitespace inside nested values, as EnsureGeminiThoughtSignatures
+// does. Callers must apply this to a Gemini-engine upstream only.
+func ScrubGeminiRequestFields(body []byte) ([]byte, []string) {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil {
+		return body, nil
+	}
+	var dropped []string
+	for _, field := range geminiDroppedRequestFields {
+		if _, present := top[field]; present {
+			delete(top, field)
+			dropped = append(dropped, field)
+		}
+	}
+	if len(dropped) == 0 {
+		return body, nil
+	}
+	out, err := marshalNoEscapeHTML(top)
+	if err != nil {
+		return body, nil
+	}
+	return out, dropped
+}
+
 // GeminiSkipThoughtSignature is the placeholder Gemini documents for a function
 // call whose real thought signature is not available (history written by
 // another model, or by a client that dropped the field). Gemini accepts it in

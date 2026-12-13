@@ -117,3 +117,70 @@ func TestEnsureGeminiThoughtSignaturesLeavesOtherRequestsAlone(t *testing.T) {
 		}
 	}
 }
+
+// Issue #112: Gemini's OpenAI-compatibility layer 400s on unknown top-level
+// request fields; the six confirmed-by-400-report fields are dropped, nothing else.
+func TestScrubGeminiRequestFieldsDropsOnlyTheAuditedSix(t *testing.T) {
+	body := []byte(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],
+		"store":false,"logprobs":true,"seed":42,"presence_penalty":0.5,"frequency_penalty":0.5,
+		"parallel_tool_calls":true,
+		"temperature":0.7,"top_p":0.9,"stream":true,"stream_options":{"include_usage":true},
+		"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"auto",
+		"response_format":{"type":"json_schema","json_schema":{"name":"n"}},
+		"max_completion_tokens":100,"reasoning_effort":"low","service_tier":"default","n":1}`)
+	out, dropped := ScrubGeminiRequestFields(body)
+	want := []string{"store", "logprobs", "seed", "presence_penalty", "frequency_penalty", "parallel_tool_calls"}
+	if len(dropped) != len(want) {
+		t.Fatalf("dropped = %v, want %v", dropped, want)
+	}
+	for i, f := range want {
+		if dropped[i] != f {
+			t.Fatalf("dropped = %v, want %v", dropped, want)
+		}
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(out, &top); err != nil {
+		t.Fatalf("result is not valid JSON: %v\n%s", err, out)
+	}
+	for _, f := range want {
+		if _, present := top[f]; present {
+			t.Errorf("field %q should have been dropped, body: %s", f, out)
+		}
+	}
+	// Safe fields pass through with their values intact.
+	for _, keep := range []string{`"model":"gemini-4-neon"`, `"temperature":0.7`, `"top_p":0.9`,
+		`"stream":true`, `"stream_options":{"include_usage":true}`, `"tool_choice":"auto"`,
+		`"response_format":{"type":"json_schema","json_schema":{"name":"n"}}`,
+		`"max_completion_tokens":100`, `"reasoning_effort":"low"`, `"service_tier":"default"`, `"n":1`} {
+		if !bytes.Contains(out, []byte(keep)) {
+			t.Errorf("safe field %s missing from scrubbed body: %s", keep, out)
+		}
+	}
+	var msgs []json.RawMessage
+	if json.Unmarshal(top["messages"], &msgs) != nil || len(msgs) != 1 {
+		t.Errorf("messages should be untouched: %s", out)
+	}
+}
+
+func TestScrubGeminiRequestFieldsLeavesCleanBodyUnchanged(t *testing.T) {
+	// The docs-silent fields (top_logprobs, user, stop, max_tokens, ...) are not
+	// scrubbed: a vendor 400 on them must surface, not be masked (fail-loud rule).
+	for _, body := range []string{
+		`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],"temperature":0.7}`,
+		`{"model":"m","messages":[],"top_logprobs":3,"user":"u","logit_bias":{"1":2},"stop":["x"],"max_tokens":10,"modalities":["text"],"audio":{"voice":"v"},"prediction":{"type":"content"},"functions":[],"function_call":"none"}`,
+	} {
+		in := []byte(body)
+		out, dropped := ScrubGeminiRequestFields(in)
+		if len(dropped) != 0 || !bytes.Equal(out, in) {
+			t.Fatalf("expected the body unchanged, got dropped=%v out=%s", dropped, out)
+		}
+	}
+}
+
+func TestScrubGeminiRequestFieldsIgnoresUnparseableBodies(t *testing.T) {
+	in := []byte(`not json`)
+	out, dropped := ScrubGeminiRequestFields(in)
+	if len(dropped) != 0 || !bytes.Equal(out, in) {
+		t.Fatalf("expected the body unchanged, got dropped=%v out=%s", dropped, out)
+	}
+}

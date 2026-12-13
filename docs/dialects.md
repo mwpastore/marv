@@ -8,7 +8,7 @@ marv speaks three client dialects on its data plane:
 | `anthropic` | `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /v1/models` |
 | `typesafe` | `POST /v1/systemone`, `GET /v1/models` ([typesafe.md](typesafe.md)) |
 
-Providers speak them too, in both directions. The rule that keeps requests lossless: **when the client and the upstream share a dialect, the payload passes through with only `model` and the auth headers rewritten**, so vendor and beta fields (`cache_control`, thinking signatures, `reasoning_effort`, custom sampling parameters) survive intact. The one exception is a Gemini upstream, where a tool call that arrives without its thought signature gets a placeholder ([cloud-providers.md](cloud-providers.md#google-gemini)). Translation happens only when it has to, and native passthrough is always preferred.
+Providers speak them too, in both directions. The rule that keeps requests lossless: **when the client and the upstream share a dialect, the payload passes through with only `model` and the auth headers rewritten**, so vendor and beta fields (`cache_control`, thinking signatures, `reasoning_effort`, custom sampling parameters) survive intact. Two exceptions for a Gemini upstream: a tool call that arrives without its thought signature gets a placeholder, and six request fields its compat layer rejects with a 400 are dropped ([cloud-providers.md](cloud-providers.md#google-gemini)). Translation happens only when it has to, and native passthrough is always preferred.
 
 ## Configuration schema
 
