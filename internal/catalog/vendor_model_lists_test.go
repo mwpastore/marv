@@ -478,3 +478,301 @@ virtual_keys:
 		t.Fatalf("context_window provenance = %+v, want discovery", src)
 	}
 }
+
+// Mistral's GET /v1/models serves a BARE JSON ARRAY of model cards (issue
+// #108) — no {data:[...]} envelope. Shape is sniffed per response, not per
+// provider name, so the same parser handles both.
+const mistralFixture = `[
+  {"id":"mistral-large-conversational","object":"model","owned_by":"mistralai",
+   "capabilities":{"completion_chat":true,"function_calling":true,"vision":false,
+     "reasoning":false,"structured_outputs":false,"audio":false,"tier":"content"},
+   "max_context_length":128000,"deprecation":{"status":"active","future_deprecation_date":null}},
+  {"id":"magistral-small-conversational","object":"model",
+   "capabilities":{"vision":false,"function_calling":true},
+   "max_context_length":128000},
+  {"max_context_length":1}
+]`
+
+func TestParseModelsResponseBareArrayMistral(t *testing.T) {
+	models, hasMore, lastID, err := parseModelsResponse([]byte(mistralFixture))
+	if err != nil {
+		t.Fatalf("bare-array parse failed: %v", err)
+	}
+	if hasMore {
+		t.Fatal("a bare array carries no pagination; hasMore must be false")
+	}
+	if len(models) != 2 {
+		t.Fatalf("expected 2 models, got %d", len(models))
+	}
+	if lastID != "magistral-small-conversational" {
+		t.Errorf("lastID = %q, want last array entry id", lastID)
+	}
+
+	caps := models["mistral-large-conversational"].capabilities
+	if caps == nil || caps.ContextWindow == nil || *caps.ContextWindow != 128000 {
+		t.Fatalf("max_context_length must map to the context window, got %+v", caps)
+	}
+	// Window-only source: no input maximum is derived from it.
+	if caps.MaxInputTokens != nil {
+		t.Errorf("MaxInputTokens must stay unstated, got %d", *caps.MaxInputTokens)
+	}
+	if caps.MaxOutputTokens != nil {
+		t.Errorf("MaxOutputTokens must stay unstated, got %d", *caps.MaxOutputTokens)
+	}
+	// Mistral's capabilities object is deliberately unmapped (issue #108
+	// follow-up): vision/function_calling/structured_outputs stay unknown here.
+	if caps.Vision != nil || caps.Tools != nil || caps.StructuredOutputs != nil || caps.Reasoning != nil {
+		t.Errorf("Mistral capabilities must stay unmapped, got %+v", caps)
+	}
+}
+
+// DeepSeek's GET /v1/models uses the data envelope but names its fields
+// context_window / max_output_tokens (issue #108).
+func TestParseModelsResponseDeepSeekShape(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(`{"object":"list","data":[
+	  {"id":"deepseek-chat","object":"model","context_window":128000,"max_output_tokens":8192,
+	   "input_modalities":["text"],"effort":{"supported_levels":["high","max"]}},
+	  {"id":"deepseek-reasoner","context_window":128000,"max_output_tokens":64000}
+	]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	chat := models["deepseek-chat"].capabilities
+	if chat == nil || chat.ContextWindow == nil || *chat.ContextWindow != 128000 ||
+		chat.MaxOutputTokens == nil || *chat.MaxOutputTokens != 8192 {
+		t.Fatalf("context_window/max_output_tokens not mapped: %+v", chat)
+	}
+	if chat.MaxInputTokens != nil {
+		t.Errorf("MaxInputTokens must stay unstated from context_window, got %d", *chat.MaxInputTokens)
+	}
+	// input_modalities and effort.supported_levels are capabilities-shape and
+	// stay unmapped (issue #108 follow-up).
+	if chat.Vision != nil || chat.ThinkingLevels != nil {
+		t.Errorf("DeepSeek capabilities fields must stay unmapped, got %+v", chat)
+	}
+	if reasoner := models["deepseek-reasoner"].capabilities; reasoner == nil ||
+		reasoner.MaxOutputTokens == nil || *reasoner.MaxOutputTokens != 64000 {
+		t.Errorf("second entry misread: %+v", reasoner)
+	}
+}
+
+// Garbage entries degrade themselves only, in BOTH wire shapes: a string,
+// number, null, or object with a wrong-typed id is skipped without failing
+// discovery for the rest of the list (issue #108 hardening).
+func TestParseModelsResponseGarbageEntriesDegradeEntryOnly(t *testing.T) {
+	bodies := []string{
+		`{"data":["garbage",42,null,{"id":123},{"id":"good","context_length":1000},{"id":"also-good"}]}`,
+		`[{"id":"good","max_context_length":1000},"garbage",42,null,{"id":123},{"id":"also-good"}]`,
+	}
+	for _, body := range bodies {
+		models, _, _, err := parseModelsResponse([]byte(body))
+		if err != nil {
+			t.Errorf("garbage entries failed discovery: %v\nbody: %s", err, body)
+			continue
+		}
+		if _, ok := models["good"]; !ok {
+			t.Errorf("good entry lost to a garbage sibling: %s", body)
+		}
+		for id := range models {
+			if id == "" {
+				t.Errorf("malformed entry leaked into the discovery map: %s", body)
+			}
+		}
+	}
+
+	// A wrong-typed max_model_len degrades the window FIELD only (issue #108
+	// review): the entry is RETAINED — the model stays routable — without a
+	// window, and a lower window tier can still win. No float tolerance:
+	// "4096.0" stays rejected exactly like "big".
+	retained := [...]string{
+		`{"data":[{"id":"bad","max_model_len":"big"},{"id":"good"}]}`,
+		`[{"id":"bad","max_model_len":[1,2]},{"id":"good","max_context_length":2048}]`,
+		`{"data":[{"id":"bad","max_model_len":4096.0},{"id":"good","context_length":8192}]}`,
+	}
+	for _, body := range retained {
+		models, _, _, err := parseModelsResponse([]byte(body))
+		if err != nil {
+			t.Errorf("wrong-typed max_model_len failed discovery: %v\nbody: %s", err, body)
+			continue
+		}
+		bad, ok := models["bad"]
+		if !ok {
+			t.Errorf("entry with wrong-typed max_model_len was dropped: %s", body)
+			continue
+		}
+		if bad.capabilities != nil && (bad.capabilities.ContextWindow != nil || bad.capabilities.MaxInputTokens != nil) {
+			t.Errorf("bad max_model_len leaked a window: %+v", bad.capabilities)
+		}
+		if _, ok := models["good"]; !ok {
+			t.Errorf("good sibling lost: %s", body)
+		}
+	}
+}
+
+// A non-empty raw list that decoded ZERO entries is a non-answer (most likely
+// a shape marv does not understand), not an empty catalog: it must error so the
+// provider goes unhealthy instead of silently discovering nothing (issue #108
+// review, the typesafe.go principle). A genuinely empty array stays legitimate.
+func TestParseModelsResponseSilentZeroIsAnError(t *testing.T) {
+	for _, body := range []string{
+		`["gpt-4o"]`,
+		`["gpt-4o","gpt-5"]`,
+		`{"data":["garbage",42]}`,
+	} {
+		if _, _, _, err := parseModelsResponse([]byte(body)); err == nil {
+			t.Errorf("silent-zero list must error, got nil: %s", body)
+		}
+	}
+	for _, body := range []string{
+		`[]`,
+		`{"data":[]}`,
+	} {
+		models, _, _, err := parseModelsResponse([]byte(body))
+		if err != nil || len(models) != 0 {
+			t.Errorf("empty list must stay legitimate: models=%v err=%v (body %s)", models, err, body)
+		}
+	}
+}
+
+// A "data" value that is not an array is a shape error, in both forms.
+func TestParseModelsResponseNonArrayDataErrors(t *testing.T) {
+	for _, body := range []string{
+		`{"data":{}}`,
+		`{"data":"oops"}`,
+	} {
+		if _, _, _, err := parseModelsResponse([]byte(body)); err == nil {
+			t.Errorf("non-array data must error: %s", body)
+		}
+	}
+}
+
+// The bare-array sniff tolerates leading whitespace (bytes.TrimSpace pins it).
+func TestParseModelsResponseSniffToleratesLeadingWhitespace(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte("\n\t  [{\"id\":\"m\",\"max_context_length\":128000}]"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(models) != 1 {
+		t.Fatalf("expected 1 model, got %d", len(models))
+	}
+	if caps := models["m"].capabilities; caps == nil || caps.ContextWindow == nil || *caps.ContextWindow != 128000 {
+		t.Fatalf("window not mapped: %+v", caps)
+	}
+}
+
+// The new vendor window fields join the EXISTING lowest precedence tier
+// (context_length), so max_model_len and Anthropic max_input_tokens still win
+// and no two sources mix into one entry (issue #108).
+func TestWindowPrecedenceWithNewVendorFields(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		window      int
+		inputTokens *int
+	}{
+		{"max_model_len beats max_context_length",
+			`{"data":[{"id":"m","max_model_len":32768,"max_context_length":128000}]}`,
+			32768, ptr(32768)},
+		{"unusable max_model_len falls through to context_length",
+			`{"data":[{"id":"m","max_model_len":"big","context_length":8192}]}`,
+			8192, nil},
+		{"zero max_model_len is unstated, not a window",
+			`{"data":[{"id":"m","max_model_len":0,"context_length":8192}]}`,
+			8192, nil},
+		{"max_input_tokens beats context_window",
+			`{"data":[{"id":"m","max_input_tokens":200000,"context_window":128000}]}`,
+			200000, ptr(200000)},
+		{"context_length outranks max_context_length",
+			`{"data":[{"id":"m","context_length":64000,"max_context_length":128000}]}`,
+			64000, nil},
+		{"max_context_length alone states window only",
+			`[{"id":"m","max_context_length":128000}]`,
+			128000, nil},
+		{"context_window alone states window only",
+			`{"data":[{"id":"m","context_window":128000}]}`,
+			128000, nil},
+		{"max_output_tokens never feeds the window",
+			`{"data":[{"id":"m","max_output_tokens":8192}]}`,
+			0, nil},
+		// Out-of-range upper tiers fall through to the next stated source
+		// rather than blocking it (issue #108 review).
+		{"out-of-range max_input_tokens falls through to context_length",
+			`{"data":[{"id":"m","max_input_tokens":2147483648,"context_length":131072}]}`,
+			131072, nil},
+		{"malformed max_context_length falls through to context_window",
+			`[{"id":"m","max_context_length":"huge","context_window":128000}]`,
+			128000, nil},
+		{"max_context_length outranks context_window in the same tier",
+			`{"data":[{"id":"m","max_context_length":128000,"context_window":64000}]}`,
+			128000, nil},
+	}
+	for _, tc := range cases {
+		models, _, _, err := parseModelsResponse([]byte(tc.body))
+		if err != nil {
+			t.Fatalf("%s: parse: %v", tc.name, err)
+		}
+		caps := models["m"].capabilities
+		if tc.window == 0 {
+			if caps != nil && (caps.ContextWindow != nil || caps.MaxInputTokens != nil) {
+				t.Errorf("%s: nothing window-shaped is stated, got %+v", tc.name, caps)
+			}
+			continue
+		}
+		if caps == nil || caps.ContextWindow == nil || *caps.ContextWindow != tc.window {
+			t.Errorf("%s: window = %+v, want %d", tc.name, caps, tc.window)
+			continue
+		}
+		if tc.inputTokens == nil {
+			if caps.MaxInputTokens != nil {
+				t.Errorf("%s: input maximum must stay unstated, got %d", tc.name, *caps.MaxInputTokens)
+			}
+		} else if caps.MaxInputTokens == nil || *caps.MaxInputTokens != *tc.inputTokens {
+			t.Errorf("%s: input maximum = %+v, want %d", tc.name, caps.MaxInputTokens, *tc.inputTokens)
+		}
+	}
+}
+
+// End-to-end through the catalog: an openai-dialect provider serving the
+// Mistral bare-array shape must be discovered with its stated window (issue
+// #108).
+func TestCatalogDiscoversBareArrayProvider(t *testing.T) {
+	mistralSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(mistralFixture))
+	}))
+	defer mistralSrv.Close()
+
+	rawYAML := `
+version: 2
+providers:
+  mistral:
+    endpoint:
+      dialects: [openai]
+      base_url: ` + mistralSrv.URL + `
+    local: false
+    keys: ["mis-key"]
+    passthrough:
+      - "mistral-*"
+virtual_keys:
+  k1: { name: test, key: vk-1 }
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cat, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("new catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+
+	e, ok := cat.Get("mistral/mistral-large-conversational")
+	if !ok || e.Status != StatusHealthy {
+		t.Fatalf("bare-array provider not discovered: %+v", e)
+	}
+	if e.Capabilities == nil || e.Capabilities.ContextWindow == nil || *e.Capabilities.ContextWindow != 128000 {
+		t.Fatalf("max_context_length not discovered: %+v", e.Capabilities)
+	}
+	if src := e.CapSources.Source("context_window"); src == nil || src.Kind != config.SourceDiscovery {
+		t.Fatalf("context_window provenance = %+v, want discovery", src)
+	}
+}
