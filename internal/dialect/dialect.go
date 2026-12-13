@@ -118,6 +118,13 @@ type RequestOptions struct {
 	// its answer. Only a translated TypeSafe request reads it: true sends the
 	// schema; false and nil (unknown) leave it out and rely on the prompt.
 	StructuredOutputs *bool
+	// RejectsPromptCacheKey says the target's OpenAI-compatible layer answers
+	// prompt_cache_key with a 400 (the Gemini compat layer, live probe
+	// 2026-12-13; the only target confirmed to reject it). The Responses
+	// translator omits the field toward such a target instead of emitting it
+	// for the proxy's gemini scrub to drop; false (the default) keeps the
+	// emission.
+	RejectsPromptCacheKey bool
 }
 
 // Declared request forms, spelled as config.Capabilities spells them.

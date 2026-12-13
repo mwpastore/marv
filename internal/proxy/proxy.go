@@ -35,6 +35,10 @@ import (
 const (
 	maxRequestBodyBytes  = 32 * 1024 * 1024 // 32 MiB
 	maxResponseBodyBytes = 32 * 1024 * 1024 // 32 MiB
+
+	// geminiScrubDropLogMsg is the debug message the gemini field scrub logs
+	// when it drops fields. Tests match on it, so it is declared once here.
+	geminiScrubDropLogMsg = "dropped gemini-rejected request fields"
 )
 
 var (
@@ -542,6 +546,12 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		var respTr *dialect.ResponsesTranslation
 		if translated {
 			rOpts := s.requestOptionsFor(cand.CanonicalID)
+			if cand.ProviderCfg.Endpoint.Engine == config.EngineGemini {
+				// Issue #115: the Gemini compat layer 400s on prompt_cache_key, so the
+				// Responses translator omits it toward a gemini-engine target instead of
+				// emitting it for the scrub below to drop.
+				rOpts.RejectsPromptCacheKey = true
+			}
 			rOpts.OnThinkingAdjustment = func(requested, effective string) {
 				// Make a level mapping visible: per-attempt record field and debug log.
 				rec.ThinkingMapping = requested + "->" + effective
@@ -586,7 +596,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// (client-forwarded and marv-translated alike); issue #112.
 			var dropped []string
 			if rewritten, dropped = dialect.ScrubGeminiRequestFields(rewritten); len(dropped) > 0 {
-				s.logger.Debug("dropped gemini-rejected request fields",
+				s.logger.Debug(geminiScrubDropLogMsg,
 					"request_id", reqID, "model", cand.CanonicalID, "fields", strings.Join(dropped, ","))
 			}
 			var added int
