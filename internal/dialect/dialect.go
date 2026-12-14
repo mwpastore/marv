@@ -125,6 +125,12 @@ type RequestOptions struct {
 	// its answer. Only a translated TypeSafe request reads it: true sends the
 	// schema; false and nil (unknown) leave it out and rely on the prompt.
 	StructuredOutputs *bool
+	// Reasoning says whether the upstream model accepts reasoning at all
+	// (config.Capabilities.Reasoning). False drops reasoning_effort from
+	// requests translated toward an OpenAI upstream, silently and without a
+	// recorded level adjustment; true and nil (unknown) keep the current
+	// thinking/effort mapping.
+	Reasoning *bool
 	// RejectsPromptCacheKey says the target's OpenAI-compatible layer answers
 	// prompt_cache_key with a 400 (the Gemini compat layer, live probe
 	// 2026-12-13; the only target confirmed to reject it). The Responses

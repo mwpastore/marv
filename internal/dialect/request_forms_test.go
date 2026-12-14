@@ -149,3 +149,42 @@ func TestDeclaredOutputLimitFieldOverridesNameRule(t *testing.T) {
 		t.Fatalf("declared max_tokens: %s", got)
 	}
 }
+
+// A declared reasoning: false upstream accepts no reasoning at all: effort and
+// thinking are dropped silently toward it, without a level adjustment; nil or
+// true keeps today's mapping.
+func TestDeclaredReasoningFalseDropsReasoningEffort(t *testing.T) {
+	yes, no := true, false
+	effortBody := `{"model":"x","max_tokens":64,"output_config":{"effort":"high"},"messages":[{"role":"user","content":"q"}]}`
+	thinkingBody := `{"model":"x","max_tokens":64,"thinking":{"type":"enabled","budget_tokens":5000},"messages":[{"role":"user","content":"q"}]}`
+	effort := func(body string, opts *RequestOptions) (string, bool) {
+		t.Helper()
+		out, err := TranslateRequest(Anthropic, OpenAI, []byte(body), "gpt-5.4-mini", opts)
+		if err != nil {
+			t.Fatalf("translate: %v", err)
+		}
+		m := decodeTranslatable(t, out)
+		got, ok := m["reasoning_effort"].(string)
+		return got, ok
+	}
+	for name, body := range map[string]string{"output_config effort": effortBody, "thinking enabled": thinkingBody} {
+		if got, ok := effort(body, &RequestOptions{Reasoning: &no}); ok {
+			t.Fatalf("declared reasoning: false (%s) must not send reasoning_effort, got %q", name, got)
+		}
+	}
+	// A dropped field must not be observable as a level adjustment.
+	adjusted := false
+	effort(effortBody, &RequestOptions{Reasoning: &no, OnThinkingAdjustment: func(requested, effective string) { adjusted = true }})
+	if adjusted {
+		t.Fatal("dropped reasoning_effort must not trigger OnThinkingAdjustment")
+	}
+	// nil (unknown) and true keep today's mapping.
+	for _, opts := range []*RequestOptions{nil, {Reasoning: &yes}} {
+		if got, ok := effort(effortBody, opts); !ok || got != "high" {
+			t.Fatalf("reasoning nil/true, effort high: reasoning_effort = %q (present %v), want high", got, ok)
+		}
+		if got, ok := effort(thinkingBody, opts); !ok || got != "medium" {
+			t.Fatalf("reasoning nil/true, budget 5000: reasoning_effort = %q (present %v), want medium", got, ok)
+		}
+	}
+}

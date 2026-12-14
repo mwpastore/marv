@@ -15,7 +15,7 @@ providers:
       vision: <bool>
       tools: <bool>
       structured_outputs: <bool>
-      reasoning: <bool>            # "supports thinking at all"
+      reasoning: <bool>            # "supports thinking at all"; false drops reasoning_effort from translated requests
       thinking_levels: [<none|minimal|low|medium|high|xhigh|max>, ...]
                                    # non-empty, with at least one level other than none;
                                    # unset: translation assumes low, medium, high
@@ -85,7 +85,7 @@ providers:
           max_output_tokens: 147456
 ```
 
-`reasoning: true` is the "supports thinking at all" gate; `thinking_levels` is never a routing reject signal, only a translation input. A configured set must include at least one level other than `none`.
+`reasoning: true` is the "supports thinking at all" gate; `thinking_levels` is never a routing reject signal, only a translation input. A configured set must include at least one level other than `none`. `reasoning: false` states the upstream accepts no reasoning at all: Anthropic→OpenAI translation then drops `reasoning_effort` from the request, silently and without a `thinking_mapping` record.
 
 ## Where values come from
 

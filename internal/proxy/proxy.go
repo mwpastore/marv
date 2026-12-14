@@ -1409,6 +1409,7 @@ func (s *Server) requestOptionsFor(canonicalID string) *dialect.RequestOptions {
 			opts.SamplingParams = c.SamplingParams
 			opts.OutputLimitField = c.OutputLimitField
 			opts.StructuredOutputs = c.StructuredOutputs
+			opts.Reasoning = c.Reasoning
 		}
 	}
 	return opts
