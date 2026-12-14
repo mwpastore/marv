@@ -887,10 +887,11 @@ func thinkingBudgetForEffort(effort string, explicitBudget int) int {
 // The candidate level is derived first — the request's explicit effort when it
 // names an active thinking level, otherwise the budget ladder — and then always
 // runs through the mismatch policy against the target's supported set (its
-// thinking_levels, or {low, medium, high} when undeclared): nearest supported,
-// ties up. So a budget-only request on a {medium, xhigh} model yields xhigh,
-// not an unsupported high, and effort "none" falls back to the budget ladder
-// rather than emitting effort "none" beside adaptive thinking.
+// thinking_levels, or {low, medium, high} when undeclared or stated-empty):
+// nearest supported, ties up. So a budget-only request on a {medium, xhigh}
+// model yields xhigh, not an unsupported high, and effort "none" falls back
+// to the budget ladder rather than emitting effort "none" beside adaptive
+// thinking.
 func adaptiveEffortForBudget(effort string, budget int, opts *RequestOptions) string {
 	candidate := ""
 	if thinking.IsValid(effort) && effort != "none" {

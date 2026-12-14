@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -72,8 +73,8 @@ func TestThinkingLevelsValidation(t *testing.T) {
 			cfg.Providers["p"].DefaultCapabilities,
 			cfg.Providers["p"].Models["m"].Capabilities,
 		} {
-			if caps.ThinkingLevels == nil {
-				t.Fatalf("stated-empty must survive as a non-nil pointer, got nil")
+			if caps.ThinkingLevels == nil || *caps.ThinkingLevels == nil {
+				t.Fatalf("stated-empty must survive as a non-nil pointer to a non-nil slice, got %v", caps.ThinkingLevels)
 			}
 			if len(*caps.ThinkingLevels) != 0 {
 				t.Fatalf("stated-empty must hold no levels, got %q", *caps.ThinkingLevels)
@@ -89,7 +90,7 @@ func TestThinkingLevelsValidation(t *testing.T) {
 			t.Fatalf("none-only thinking_levels rejected: %v", err)
 		}
 		got := cfg.Providers["p"].Models["m"].Capabilities.ThinkingLevels
-		if got == nil || len(*got) != 0 {
+		if got == nil || *got == nil || len(*got) != 0 {
 			t.Fatalf("none-only set must normalize to stated-empty, got %v", got)
 		}
 	})
@@ -136,34 +137,57 @@ func TestThinkingLevelsMergeClones(t *testing.T) {
 	// A stated-empty override (pointer to empty) is a set value: it replaces
 	// the base set and records provenance like any other override, so an
 	// operator's explicit "no levels" is never swallowed (issue #73).
-	empty := &Capabilities{ThinkingLevels: &[]string{}}
-	kept := base.Merge(empty)
+	statedEmpty := &Capabilities{ThinkingLevels: &[]string{}}
+	kept := base.Merge(statedEmpty)
 	if kept.ThinkingLevels == nil || len(*kept.ThinkingLevels) != 0 {
 		t.Fatalf("stated-empty override must replace the base set, got %v", kept.ThinkingLevels)
 	}
-	if _, p := kept.MergeTraced(nil, empty, CapabilitySource{Kind: SourceModelConfig}); len(p) != 1 {
+	if _, p := kept.MergeTraced(nil, statedEmpty, CapabilitySource{Kind: SourceModelConfig}); len(p) != 1 {
 		t.Fatalf("stated-empty override must record provenance for thinking_levels, got %+v", p)
 	}
 	// The stated-empty result must not alias the override's slice.
 	(*kept.ThinkingLevels) = append(*kept.ThinkingLevels, "tampered")
-	if len(*empty.ThinkingLevels) != 0 {
-		t.Fatalf("Merge aliased the stated-empty override slice: %v", *empty.ThinkingLevels)
+	if len(*statedEmpty.ThinkingLevels) != 0 {
+		t.Fatalf("Merge aliased the stated-empty override slice: %v", *statedEmpty.ThinkingLevels)
 	}
 
-	// Clone keeps stated-empty distinct from unknown.
+	// A stated-empty BASE is a set value too: Merge(nil) and an unset override
+	// keep it stated-empty (the base arm must not collapse it to unknown), and
+	// a populated override still wins over it.
+	for name, m := range map[string]*Capabilities{
+		"nil override":   statedEmpty.Merge(nil),
+		"empty override": statedEmpty.Merge(&Capabilities{}),
+	} {
+		if m.ThinkingLevels == nil || *m.ThinkingLevels == nil || len(*m.ThinkingLevels) != 0 {
+			t.Fatalf("%s: stated-empty base must survive stated-empty, got %v", name, m.ThinkingLevels)
+		}
+	}
+	rev := statedEmpty.Merge(&Capabilities{ThinkingLevels: &[]string{"low"}})
+	if rev.ThinkingLevels == nil || len(*rev.ThinkingLevels) != 1 || (*rev.ThinkingLevels)[0] != "low" {
+		t.Fatalf("populated override must win over a stated-empty base, got %v", rev.ThinkingLevels)
+	}
+
+	// Clone keeps stated-empty distinct from unknown and never aliases the
+	// source: the stated-empty clone gets its own pointer and slice, so
+	// mutating it cannot reach back into the original.
 	cloned := cloneCapabilities(base)
 	if cloned.ThinkingLevels == nil || len(*cloned.ThinkingLevels) != 2 {
 		t.Fatalf("Clone lost the base levels: %v", cloned.ThinkingLevels)
 	}
-	statedEmpty := &Capabilities{ThinkingLevels: &[]string{}}
 	sc := cloneCapabilities(statedEmpty)
 	if sc.ThinkingLevels == nil || len(*sc.ThinkingLevels) != 0 {
 		t.Fatalf("Clone must preserve stated-empty, got %v", sc.ThinkingLevels)
 	}
-	unknown := cloneCapabilities(statedEmpty)
-	unknown.ThinkingLevels = nil
+	if sc.ThinkingLevels == statedEmpty.ThinkingLevels {
+		t.Fatal("Clone must not alias the stated-empty pointer")
+	}
+	*sc.ThinkingLevels = append(*sc.ThinkingLevels, "tampered")
+	if len(*statedEmpty.ThinkingLevels) != 0 {
+		t.Fatalf("Clone aliased the stated-empty slice: %v", *statedEmpty.ThinkingLevels)
+	}
+	unknown := cloneCapabilities(&Capabilities{})
 	if unknown.ThinkingLevels != nil {
-		t.Fatal("nil must stay nil")
+		t.Fatalf("Clone of an unknown set must stay nil, got %v", *unknown.ThinkingLevels)
 	}
 }
 
@@ -215,6 +239,63 @@ func TestThinkingLevelsStatedEmptyRoundTrip(t *testing.T) {
 	nyb, _ := yaml.Marshal(&Capabilities{})
 	if got := string(nyb); strings.Contains(got, "thinking_levels") {
 		t.Fatalf("nil must be omitted from YAML, got %q", got)
+	}
+
+	// A populated set round-trips through both wire formats with order and
+	// content intact.
+	pop := &Capabilities{ThinkingLevels: &[]string{"medium", "xhigh"}}
+	pb, err := json.Marshal(pop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pdec Capabilities
+	if err := json.Unmarshal(pb, &pdec); err != nil {
+		t.Fatal(err)
+	}
+	if pdec.ThinkingLevels == nil || !slices.Equal(*pdec.ThinkingLevels, []string{"medium", "xhigh"}) {
+		t.Fatalf("JSON round-trip lost the populated set: %v", pdec.ThinkingLevels)
+	}
+	pyb, err := yaml.Marshal(pop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pydec Capabilities
+	if err := yaml.Unmarshal(pyb, &pydec); err != nil {
+		t.Fatal(err)
+	}
+	if pydec.ThinkingLevels == nil || !slices.Equal(*pydec.ThinkingLevels, []string{"medium", "xhigh"}) {
+		t.Fatalf("YAML round-trip lost the populated set: %v", pydec.ThinkingLevels)
+	}
+}
+
+// A stated-empty set marshals as [] — never null, never omitted — at every
+// canonical producer: the validator (both spellings), Merge's base and
+// override arms, and Clone. A pointer whose slice is nil is still a set
+// value, so it too lands on []: the same no-null invariant hosted_tools
+// pins in request_forms_test.go.
+func TestThinkingLevelsStatedEmptyMarshalsAsEmptyArray(t *testing.T) {
+	explicit := &Capabilities{ThinkingLevels: &[]string{}}
+	if errs := ValidateCapabilityLevels("p", explicit); len(errs) != 0 {
+		t.Fatalf("explicit empty set rejected: %v", errs)
+	}
+	noneOnly := &Capabilities{ThinkingLevels: &[]string{"NONE"}}
+	if errs := ValidateCapabilityLevels("p", noneOnly); len(errs) != 0 {
+		t.Fatalf("none-only set rejected: %v", errs)
+	}
+	var nilSlice []string
+	for name, c := range map[string]*Capabilities{
+		"validator explicit empty": explicit,
+		"validator none-only":      noneOnly,
+		"merge base":               (&Capabilities{ThinkingLevels: &nilSlice}).Merge(nil),
+		"merge override":           (&Capabilities{}).Merge(&Capabilities{ThinkingLevels: &nilSlice}),
+		"clone":                    cloneCapabilities(&Capabilities{ThinkingLevels: &nilSlice}),
+	} {
+		if c.ThinkingLevels == nil || *c.ThinkingLevels == nil {
+			t.Fatalf("%s: stated-empty lost its set value", name)
+		}
+		if b, err := json.Marshal(c); err != nil || string(b) != `{"thinking_levels":[]}` {
+			t.Fatalf("%s: marshals as %s (%v), want {\"thinking_levels\":[]}", name, b, err)
+		}
 	}
 }
 

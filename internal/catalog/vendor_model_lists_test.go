@@ -76,9 +76,9 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 		t.Fatalf("expected unstated structured_outputs to stay nil, got %+v", *textOnly.StructuredOutputs)
 	}
 	// effort.supported=false states the model accepts no thinking levels: a
-	// stated-empty set (pointer to empty), even when a level flag contradicts
-	// it (issue #73).
-	if textOnly.ThinkingLevels == nil || len(*textOnly.ThinkingLevels) != 0 {
+	// stated-empty set (pointer to a non-nil empty slice), even when a level
+	// flag contradicts it (issue #73).
+	if textOnly.ThinkingLevels == nil || *textOnly.ThinkingLevels == nil || len(*textOnly.ThinkingLevels) != 0 {
 		t.Fatalf("gated effort must state an empty level set, got %v", textOnly.ThinkingLevels)
 	}
 
@@ -98,25 +98,35 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 	}
 }
 
-// The Anthropic effort gate maps in both directions (issue #73): supported
-// false states the model accepts no thinking levels (stated-empty: pointer to
-// an empty slice, never nil), supported true with per-level flags states that
-// set, and no effort key states nothing.
+// The Anthropic effort gate maps in all three directions (issue #73):
+// supported false states the model accepts no thinking levels (stated-empty:
+// pointer to a non-nil empty slice, never nil), supported true with per-level
+// flags states that set, supported true with no per-level flags stays unknown
+// (nothing per-level was ever stated), and no effort key states nothing.
 func TestParseModelsResponseAnthropicEffortStatedEmpty(t *testing.T) {
 	models, _, _, err := parseModelsResponse([]byte(`{"data":[
 	  {"id":"stated-none","capabilities":{"effort":{"supported":false,"high":{"supported":true}}}},
 	  {"id":"stated-set","capabilities":{"effort":{"supported":true,"high":{"supported":true}}}},
+	  {"id":"supported-no-levels","capabilities":{"effort":{"supported":true}}},
 	  {"id":"unstated","capabilities":{"image_input":{"supported":true}}}
 	]}`))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if e := models["stated-none"].capabilities; e == nil || e.ThinkingLevels == nil || len(*e.ThinkingLevels) != 0 {
+	if e := models["stated-none"].capabilities; e == nil || e.ThinkingLevels == nil ||
+		*e.ThinkingLevels == nil || len(*e.ThinkingLevels) != 0 {
 		t.Errorf("effort.supported=false must state an empty level set, got %+v", e)
 	}
 	if e := models["stated-set"].capabilities; e == nil || e.ThinkingLevels == nil ||
 		joinedLevels(e.ThinkingLevels) != "high" {
 		t.Errorf("effort.supported=true must state the level set, got %+v", e)
+	}
+	// supported:true alone states nothing per-level: no capabilities block is
+	// produced at all, and the level set stays unknown (nil), never stated-empty.
+	if m, ok := models["supported-no-levels"]; !ok {
+		t.Errorf("supported-no-levels entry missing from the parsed list")
+	} else if c := m.capabilities; c != nil && c.ThinkingLevels != nil {
+		t.Errorf("effort.supported=true with no per-level flags must stay unknown, got %+v", *c.ThinkingLevels)
 	}
 	if e := models["unstated"].capabilities; e == nil || e.ThinkingLevels != nil {
 		t.Errorf("absent effort must leave levels unset, got %+v", e)

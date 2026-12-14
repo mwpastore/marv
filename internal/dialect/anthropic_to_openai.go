@@ -315,9 +315,9 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string, opts *RequestOp
 			out.ReasoningEffort = "medium"
 		}
 		// Constrain the chosen level to what the target actually accepts: its declared
-		// thinking_levels, or {low, medium, high} when undeclared (OpenAI's
-		// reasoning_effort is documented to accept those everywhere). A mismatch maps
-		// to the nearest supported level, ties up.
+		// thinking_levels, or {low, medium, high} when undeclared or stated-empty
+		// (OpenAI's reasoning_effort is documented to accept those everywhere). A
+		// mismatch maps to the nearest supported level, ties up.
 		out.ReasoningEffort = mapThinkingLevel(opts, out.ReasoningEffort, defaultOpenAIReasoningLevels)
 	}
 

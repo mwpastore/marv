@@ -121,7 +121,7 @@ What each source can supply:
 
 ## Thinking levels
 
-Cross-dialect translation maps a requested thinking level the target does not accept to the **nearest supported level, ties rounded up** (`high` on a model supporting `{medium, xhigh}` becomes `xhigh`; `xhigh` on an undeclared model still becomes `high`). `none` is never a mapping source or target. With no declared set, `low`/`medium`/`high` are the guaranteed defaults in both directions. Every mapping is recorded as `thinking_mapping` (`requested->effective`) on the routing decision and in the debug log. Details in [dialects.md](dialects.md#cross-dialect-translation).
+Cross-dialect translation maps a requested thinking level the target does not accept to the **nearest supported level, ties rounded up** (`high` on a model supporting `{medium, xhigh}` becomes `xhigh`; `xhigh` on an undeclared model still becomes `high`). `none` is never a mapping source or target. With no declared set (or a stated-empty set), `low`/`medium`/`high` are the guaranteed defaults in both directions. Every mapping is recorded as `thinking_mapping` (`requested->effective`) on the routing decision and in the debug log. Details in [dialects.md](dialects.md#cross-dialect-translation).
 
 ## Seeing why something was rejected
 
@@ -159,7 +159,7 @@ A value is suggested only from evidence that cannot mislead: a capability shown 
 | `structured_outputs` | the answer conforms to a strict schema (`true`); it does not, or is refused (`false`) | the answer is cut off |
 | `vision` | it answers with the word for a test image's colour (`true`); an image is refused (`false`). Not probed where discovery reads it | any other answer |
 | `reasoning` | a reasoning field or a reasoning-token count comes back (`true`); neither does, by default or at effort `high` (`false`, as served) | a `<think>` or `</think>` tag comes back in the content |
-| `thinking_levels` | the levels accepted, where a made-up level is refused | a made-up level is accepted (nothing is validated), or any level fails other than by refusal |
+| `thinking_levels` | the levels accepted, where a made-up level is refused | a made-up level is accepted (nothing is validated), or any level fails other than by refusal, or every level is refused (the probe never suggests a stated-empty set) |
 | `thinking_form` | on the Anthropic wire: exactly one thinking form is accepted and the other is refused, and it is not the one the name rule picks or the one declared | the endpoint takes both forms, refuses both, the name rule cannot be read, or a request fails other than by refusal |
 | `output_limit_field` | only one field caps a one-token answer, and it is not the one the name rule picks or the one declared | neither does |
 | `sampling_params` | `temperature` and `top_p` are refused (`false`), or accepted where `false` is declared (`true`); on the Anthropic wire, also where the name rule would drop them and the server accepts (`true`), or would send them and the server refuses (`false`) | a request fails other than by refusal |

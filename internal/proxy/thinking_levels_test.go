@@ -319,12 +319,12 @@ virtual_providers:
 	if err != nil {
 		t.Fatalf("config load: %v", err)
 	}
-	// Both spellings decode as stated-empty: a pointer to an empty slice.
+	// Both spellings decode as stated-empty: a pointer to a non-nil empty slice.
 	for _, entry := range []*config.Capabilities{
 		cfg.Providers["anth"].Models["claude-opus-5-5"].Capabilities,
 		cfg.Providers["oai"].Models["qwen3.8-27b"].Capabilities,
 	} {
-		if entry.ThinkingLevels == nil || len(*entry.ThinkingLevels) != 0 {
+		if entry.ThinkingLevels == nil || *entry.ThinkingLevels == nil || len(*entry.ThinkingLevels) != 0 {
 			t.Fatalf("stated-empty must survive config load, got %v", entry.ThinkingLevels)
 		}
 	}
@@ -342,9 +342,11 @@ virtual_providers:
 	srv := httptest.NewServer(New(rt, cat, tel).DataHandler())
 	defer srv.Close()
 
-	// openai -> anthropic: xhigh clamps onto the default {low,medium,high}
-	// set exactly as for an undeclared model (it would pass through
-	// unchanged if the stated-empty set leaked into translation).
+	// openai -> anthropic: this test pins that stated-empty-as-sent still
+	// clamps to the default {low,medium,high} sets in both directions: the
+	// proxy passes the stated-empty set into translation as an empty slice
+	// and the dialect falls back on len==0. Populated-set mapping is covered
+	// by TestThinkingLevelsFromCatalogMappedAndRecorded.
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{
 		"model": "virtual/to_anth_empty",
 		"reasoning_effort": "xhigh",
@@ -402,5 +404,109 @@ virtual_providers:
 	}
 	if oaiSent.ReasoningEffort == nil || *oaiSent.ReasoningEffort != "high" {
 		t.Fatalf("stated-empty anthropic->openai: reasoning_effort = %v, want high (default clamp); body: %s", oaiSent.ReasoningEffort, oaiBody)
+	}
+}
+
+// End-to-end (issue #73): an Anthropic-discovered effort:{"supported":false}
+// entry resolves to a stated-empty set with discovery provenance, and
+// /v1/models publishes "thinking_levels":[] in its marv_capabilities, while
+// a model with no levels stated publishes no thinking_levels key.
+func TestStatedEmptyDiscoveryPublishesEmptyLevelsInModelList(t *testing.T) {
+	anthUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[
+			  {"id":"claude-noeffort","max_input_tokens":200000,"max_tokens":32000,
+			   "capabilities":{"effort":{"supported":false}}},
+			  {"id":"claude-bare","max_input_tokens":200000,"max_tokens":32000}
+			],"has_more":false}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer anthUpstream.Close()
+
+	rawYAML := `
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  anth:
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + anthUpstream.URL + `
+    local: false
+    keys: ["anth-secret"]
+    passthrough: ["claude-noeffort", "claude-bare"]
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("config load: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+
+	// Resolution: effort.supported=false lands as stated-empty with discovery
+	// provenance; the bare model (no effort key) stays unknown.
+	noeffort, ok := cat.Get("anth/claude-noeffort")
+	if !ok || noeffort.Status != catalog.StatusHealthy {
+		t.Fatalf("unexpected claude-noeffort entry: %+v", noeffort)
+	}
+	if noeffort.Capabilities == nil || noeffort.Capabilities.ThinkingLevels == nil ||
+		*noeffort.Capabilities.ThinkingLevels == nil || len(*noeffort.Capabilities.ThinkingLevels) != 0 {
+		t.Fatalf("effort.supported=false must resolve stated-empty, got %+v", noeffort.Capabilities)
+	}
+	if src := noeffort.CapSources.Source("thinking_levels"); src == nil || src.Kind != config.SourceDiscovery {
+		t.Fatalf("thinking_levels provenance = %+v, want discovery", src)
+	}
+	bare, ok := cat.Get("anth/claude-bare")
+	if !ok {
+		t.Fatalf("claude-bare not in catalog")
+	}
+	if bare.Capabilities != nil && bare.Capabilities.ThinkingLevels != nil {
+		t.Fatalf("a model with no effort stated must stay unknown, got %v", *bare.Capabilities.ThinkingLevels)
+	}
+
+	// Wire: the listing publishes the empty set as [] and omits the key for
+	// the unknown model.
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	srv := httptest.NewServer(New(rt, cat, telemetry.New(cfg.Telemetry, nil)).DataHandler())
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/v1/models")
+	if err != nil {
+		t.Fatalf("get models: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", resp.StatusCode, body)
+	}
+	var page struct {
+		Data []struct {
+			ID               string          `json:"id"`
+			MarvCapabilities json.RawMessage `json:"marv_capabilities"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatalf("decode list: %v (%s)", err, body)
+	}
+	byID := map[string]json.RawMessage{}
+	for _, m := range page.Data {
+		byID[m.ID] = m.MarvCapabilities
+	}
+	caps, ok := byID["anth/claude-noeffort"]
+	if !ok {
+		t.Fatalf("claude-noeffort not listed: %s", body)
+	}
+	if !strings.Contains(string(caps), `"thinking_levels":[]`) {
+		t.Fatalf("stated-empty must publish \"thinking_levels\":[], got %s", caps)
+	}
+	if bareCaps, ok := byID["anth/claude-bare"]; ok && strings.Contains(string(bareCaps), "thinking_levels") {
+		t.Fatalf("unknown levels must omit the key, got %s", bareCaps)
 	}
 }
