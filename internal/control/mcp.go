@@ -282,12 +282,12 @@ func (m *Manager) NewMCPHandler() http.Handler {
 
 	// Not a read-only tool: it spends tokens and takes server slots for minutes.
 	type probeIn struct {
-		Model   string `json:"model" jsonschema:"Canonical model ID to probe (e.g. vllm[yoshi]/qwen3.8-27b); its provider's primary dialect must be openai"`
+		Model   string `json:"model" jsonschema:"Canonical model ID to probe (e.g. vllm[yoshi]/qwen3.8-27b); its provider's primary dialect must be openai or anthropic"`
 		Timeout string `json:"timeout,omitempty" jsonschema:"Optional limit on each probe request (default 3m, at most 10m)"`
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "marv_probe_capabilities",
-		Description: "Send a few small real requests to one model's server to find the capabilities discovery cannot read (tools, structured outputs, vision, reasoning, thinking levels, request forms, Responses API, output cap). Returns what each check saw, the per-model capability overrides the evidence supports with what each newly prunes, and a config fragment. Changes nothing; takes minutes; one probe at a time.",
+		Description: "Send a few small real requests to one model's server to find the capabilities discovery cannot read (tools, structured outputs, vision, reasoning, thinking levels, request forms, Responses API, output cap). On a provider whose primary dialect is anthropic the probe observes only the request forms (thinking_form, sampling_params), not the full attribute list. Returns what each check saw, the per-model capability overrides the evidence supports with what each newly prunes, and a config fragment. Changes nothing; takes minutes; one probe at a time.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in probeIn) (*mcp.CallToolResult, ProbeResult, error) {
 		timeout, err := ParseProbeTimeout(in.Timeout)
 		if err != nil {
