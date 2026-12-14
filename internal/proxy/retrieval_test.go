@@ -523,7 +523,8 @@ func TestRetrievalNonRetryableStatuses(t *testing.T) {
 // A 3xx from an upstream is not a valid answer for a retrieval endpoint, and
 // marv relays 3xx with Location stripped by the response-header allow-list,
 // so it is unfollowable: like a missing route it folds into path-not-served —
-// neutral fallback, and the client never sees the redirect.
+// neutral fallback; the 3xx is relayed only when no candidate serves the path,
+// and Location is always absent.
 func TestRetrievalRedirectIsRouteNotServed(t *testing.T) {
 	f := newRetrievalFixture(t)
 

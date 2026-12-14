@@ -304,8 +304,8 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 			rec.NoteUpstreamAttemptResponse(upResp.StatusCode)
 
 			// A server without the endpoint's route (llama.cpp without --embeddings
-			// answers 501; a server without the path 404/405; a 3xx redirect is not a
-			// valid answer and marv relays it unfollowable — Location is stripped) is
+			// answers 501; a server without the path 404/405; 3xx redirects are not
+			// valid answers — held, not followed, see retrievalEndpointMissing) is
 			// diagnostically unable to serve this endpoint, not failing: it is skipped
 			// like any pre-commit failure, and its answer is relayed only if no candidate
 			// serves the path. The breaker is released neutral — the server is healthy,
@@ -513,11 +513,11 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 // retrievalEndpointMissing reports whether a status means the server does not
 // serve this endpoint's path at all (llama.cpp without --embeddings answers 501;
 // a server without the route 404/405), as opposed to rejecting the request.
-// Any 3xx folds in too: a redirect is not a valid answer for these endpoints,
-// and marv relays 3xx with Location stripped by the response-header allow-list
-// (the upstream clients use CheckRedirect: http.ErrUseLastResponse, so marv
-// holds the 3xx itself), so the redirect is unfollowable — treat it as
-// route-not-served rather than relay it.
+// Any 3xx folds in too: marv's upstream clients do not follow redirects
+// (CheckRedirect: http.ErrUseLastResponse) and the response-header allow-list
+// never relays Location, so the 3xx is held and treated as route-not-served —
+// skipped with neutral breaker release, relayed only when no candidate serves
+// the path, with Location stripped.
 func retrievalEndpointMissing(status int) bool {
 	return status >= 300 && status < 400 ||
 		status == http.StatusNotFound ||
