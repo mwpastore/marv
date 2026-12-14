@@ -58,18 +58,19 @@ jobs:
   # branch protection: a skipped *job* still reports a conclusion, a skipped
   # *workflow* reports nothing at all and would block the PR forever.
   #
-  # Fork guard. shire is a self-hosted scale set, and a pull request from a
-  # fork is code nobody here has read. This job is the root of every job that
-  # touches a PR head, so skipping it on a fork PR leaves all of their
-  # `needs.changes.outputs.*` conditions empty and they skip with it; the `ci`
-  # gate carries the same condition because it is `always()`. `fork-pr` below
-  # is what a fork PR gets instead. `head.repo` is null once a fork has been
-  # deleted, which compares unequal and is treated as a fork.
+  # Fork guard. A pull request from a fork gets no CI run at all -- `fork-pr`
+  # below is what it gets instead, and it fails with an explanation. The guard
+  # stays on the hosted runner too: skipping `changes` on a fork PR leaves all
+  # of their `needs.changes.outputs.*` conditions empty and they skip with it;
+  # the `ci` gate carries the same condition because it is `always()`. It also
+  # keeps a fork PR from spending a quota minute on a run whose verdict is
+  # "not run" by design. `head.repo` is null once a fork has been deleted,
+  # which compares unequal and is treated as a fork.
   # ------------------------------------------------------------------------
   changes:
     name: Detect changes
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: shire
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -158,18 +159,18 @@ jobs:
   # failure here leaves a redundant run to finish, which is the status quo,
   # and the job's own red mark on the run already says so.
   #
-  # The one job on a GitHub-hosted runner, on purpose. On `shire` it took the
-  # first slot that freed up, and a PR run can hold both slots at once --
-  # exactly the runs this job exists to cancel -- so it could land only after
-  # one of them finished. Hosted, it lands regardless of slot pressure. Cheap
-  # enough: push-only, one API call, under a minute; every other job stays on
-  # `shire` because a hosted job bills a full minute however short it is.
-  # Pinned to a release, not `ubuntu-latest`, like everything else here.
+  # Hosted on purpose. On `shire` it took the first slot that freed up, and a
+  # PR run can hold both slots at once -- exactly the runs this job exists to
+  # cancel -- so it could land only after one of them finished. Hosted, it
+  # lands regardless of slot pressure. Cheap enough: push-only, one API call,
+  # under a minute. (Since the small-job migration the rest of the suite that
+  # remains on `shire` is only build-test and the container jobs.) Pinned to a
+  # release, not `ubuntu-latest`, like everything else here.
   # ------------------------------------------------------------------------
   cancel-superseded:
     name: Cancel pre-merge runs
     if: github.event_name == 'push' && !github.event.deleted
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -263,7 +264,7 @@ jobs:
     name: Lint workflows
     needs: changes
     if: needs.changes.outputs.workflows == 'true'
-    runs-on: shire
+    runs-on: ubuntu-26.04
     container:
       image: golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
     timeout-minutes: 10
@@ -303,7 +304,8 @@ jobs:
       #     container and by the 3-day Renovate minimumReleaseAge on this
       #     pin, giving upstream time to notice before CI executes it.
       #
-      # Runners and tool installers are amd64-only (see docs/CI.md).
+      # Tool installers are amd64-only (see docs/CI.md); both runner types
+      # here are amd64.
       - name: Install shellcheck
         shell: bash
         env:
@@ -335,11 +337,13 @@ jobs:
           # Metadata FIRST: a wrong tag or a digest-less release fails here,
           # before paying for the tarball download.
           #
-          # Authenticated with the workflow's own GITHUB_TOKEN: an anonymous
-          # api.github.com call shares the 60 req/hr per-IP budget of
-          # everything egressing the shire NAT, and GitHub answers exhausted
-          # with HTTP 403 -- which curl does not retry -- turning lint red
-          # on healthy PRs. The repo token lifts this call to 1000 req/hr.
+          # Authenticated with the workflow's own GITHUB_TOKEN. It used to be
+          # load-bearing on shire: an anonymous api.github.com call shared the
+          # 60 req/hr per-IP budget of everything egressing the scale set's
+          # NAT, and GitHub answers exhausted with HTTP 403 -- which curl does
+          # not retry -- turning lint red on healthy PRs. A hosted runner's
+          # egress is its own, so the budget problem is gone; the token still
+          # lifts this call to 1000 req/hr and costs nothing to keep.
           # No --location: a bearer token must never follow a redirect.
           # Body to a file, stderr kept separate: `2>&1` into the variable
           # would prepend curl's retry warnings (curl prints each recovered
@@ -609,13 +613,13 @@ jobs:
     if: >-
       github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
     steps:
       - name: Explain
         run: |
-          echo "::error::CI does not run for pull requests from forks: the runners are self-hosted. A maintainer has to review the change and push it to a branch in this repository to get a CI result."
+          echo "::error::CI does not run for pull requests from forks: the Go build and container jobs run on self-hosted runners. A maintainer has to review the change and push it to a branch in this repository to get a CI result."
           exit 1
 
   # ------------------------------------------------------------------------
@@ -631,7 +635,7 @@ jobs:
     name: CI
     # always() is correct here: this job must still report on a cancelled run.
     # The second clause is the fork guard (see `changes`): without it always()
-    # would put a fork PR on shire.
+    # would run the gate on fork PRs too.
     if: >-
       always()
       && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -645,7 +649,7 @@ jobs:
       - container-publish
       - chart-publish
       - chart-release-dryrun
-    runs-on: shire
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - name: Check dependency results

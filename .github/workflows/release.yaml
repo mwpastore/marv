@@ -63,7 +63,7 @@ jobs:
   # ------------------------------------------------------------------------
   preflight:
     name: Preflight
-    runs-on: shire
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       push: ${{ steps.decide.outputs.push }}

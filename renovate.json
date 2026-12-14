@@ -40,7 +40,7 @@
     },
     {
       "description": [
-        "`runs-on: ubuntu-24.04` (ci.yaml's `cancel-superseded` job, push-only) is the only GitHub-hosted runner in the suite; everything else runs on the `shire` ARC labels, whose images are mwpastore/homelab's business, not marv's. A new hosted image is a platform choice — and the current candidate is still flagged preview upstream."
+        "The suite's GitHub-hosted jobs all run `runs-on: ubuntu-26.04` (GA since mid-2026, actions/runner-images#14747); the shire ARC labels stay on _build-test.yaml and _container.yaml, whose images are mwpastore/homelab's business, not marv's. Still disabled on purpose: a new hosted image is a platform choice for the owner, not a routine dependency bump — and the label is also declared in .github/actionlint.yaml until the pinned actionlint carries it natively, so an unreviewed flip would desync the two."
       ],
       "matchDepTypes": ["github-runner"],
       "enabled": false

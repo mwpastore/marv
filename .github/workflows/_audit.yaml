@@ -21,7 +21,7 @@ jobs:
     # Literal, not a workflow input: Renovate's github-actions manager extracts
     # runners from jobs.<id>.runs-on only, and never reads workflow_call input
     # defaults, so a label hidden in a default would silently never be bumped.
-    runs-on: shire
+    runs-on: ubuntu-26.04
     # govulncheck builds the program to walk its call graph, so it needs the
     # same toolchain the tests use -- same digest pin as _build-test.yaml.
     container:
@@ -43,8 +43,11 @@ jobs:
 
       - name: Summary
         if: always()
-        # Explicit bash: the default shell inside a container job is dash,
-        # which has no `pipefail` -- see _build-test.yaml.
+        # Explicit bash even though a hosted runner's container-job default
+        # is bash: the repo's rule is never to rely on a runner's default
+        # shell, and this same text ran on `shire` (ARC), whose container-job
+        # default resolves to dash -- see _build-test.yaml for the live
+        # failure.
         shell: bash
         env:
           OUTCOME: ${{ steps.audit.outcome }}
