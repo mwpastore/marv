@@ -1,6 +1,7 @@
 // Package probe finds out what a served chat model can do by asking its server:
 // a few small real requests per capability, sent straight to the upstream on the
-// provider's OpenAI wire, never through routing. It covers the attributes that
+// provider's primary wire — OpenAI chat completions, or the Anthropic Messages
+// API for an Anthropic-dialect provider — never through routing. It covers the attributes that
 // zero-cost discovery cannot read (tools, structured outputs, reasoning as served,
 // accepted thinking levels, request forms, the Responses API and output caps) and
 // turns what it saw into per-model capability overrides.
@@ -48,6 +49,10 @@ var redWord = regexp.MustCompile(`(?i)\bred\b`)
 
 // 8x8 solid red PNG.
 const redPNG = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC"
+
+// anthropicVersion is the protocol version marv sends on the Anthropic wire;
+// the proxy and the catalog's model listing send the same one.
+const anthropicVersion = "2023-06-01"
 
 var (
 	weatherTool = []any{map[string]any{"type": "function", "function": map[string]any{
@@ -142,16 +147,19 @@ func (p *Prober) Close() {
 }
 
 // Probeable reports why a provider cannot be probed, or "" when it can. Probes
-// speak the OpenAI wire, and the request forms they find describe translation
-// into the primary dialect, so that dialect must be OpenAI.
+// speak the provider's primary wire — the OpenAI wire, or the Anthropic Messages
+// wire for an Anthropic-dialect provider — and the request forms they find
+// describe translation into the primary dialect, so that dialect must be one of
+// the two marv can send.
 func Probeable(p *config.ProviderConfig) string {
 	if p == nil {
 		return "unknown provider"
 	}
-	if p.PrimaryDialect() != "openai" {
-		return fmt.Sprintf("primary dialect is %q, not openai", p.PrimaryDialect())
+	switch p.PrimaryDialect() {
+	case "openai", "anthropic":
+		return ""
 	}
-	return ""
+	return fmt.Sprintf("primary dialect is %q; probes speak the openai or anthropic wire", p.PrimaryDialect())
 }
 
 // DefaultTarget reports whether a provider is probed when no model is named: the
@@ -209,8 +217,14 @@ func (p *Prober) Probe(ctx context.Context, e *catalog.ModelEntry) *Report {
 		r.Error = fmt.Sprintf("model is %s: %s", e.Status, e.StatusReason)
 		return r
 	}
-	s := &session{p: p, pc: pc, key: p.cat.SelectKey(e.Provider), base: strings.TrimRight(pc.BaseURLFor("openai"), "/"), model: e.UpstreamID, budget: 2048}
-	obs := s.run(ctx, e)
+	wire := pc.PrimaryDialect()
+	s := &session{p: p, pc: pc, key: p.cat.SelectKey(e.Provider), base: strings.TrimRight(pc.BaseURLFor(wire), "/"), model: e.UpstreamID, budget: 2048, wire: wire}
+	var obs *observations
+	if wire == "anthropic" {
+		obs = s.runAnthropic(ctx, e)
+	} else {
+		obs = s.run(ctx, e)
+	}
 	r.Checks = obs.checks
 	r.Notes = obs.notes
 	if obs.err != "" {
@@ -227,10 +241,12 @@ func (p *Prober) Probe(ctx context.Context, e *catalog.ModelEntry) *Report {
 }
 
 type session struct {
-	p     *Prober
-	pc    *config.ProviderConfig
-	key   string
-	base  string
+	p    *Prober
+	pc   *config.ProviderConfig
+	key  string
+	base string
+	// wire is the primary dialect the session speaks: openai or anthropic.
+	wire  string
 	model string
 	// field is the output-limit field the server takes, and budget the largest
 	// output any request asks for.
@@ -354,12 +370,8 @@ func (s *session) run(ctx context.Context, e *catalog.ModelEntry) *observations 
 	}
 	// The baseline is the rule marv will actually send, which follows the known_as
 	// hint when the entry carries one (mirroring dialect.identityFor).
-	ruleName := s.model
-	if e.KnownAs != "" {
-		ruleName = e.KnownAs
-	}
 	rule := config.OutputLimitMaxTokens
-	if dialect.UsesMaxCompletionTokens(ruleName) {
+	if dialect.UsesMaxCompletionTokens(ruleName(e)) {
 		rule = config.OutputLimitMaxCompletionTokens
 	}
 	cur := ""
@@ -517,6 +529,194 @@ func (s *session) probeResponses(ctx context.Context, o *observations) {
 	}
 }
 
+// ruleName is the model the name-based request-form rules see: the known_as
+// hint when the entry carries one, else the upstream ID (mirroring
+// dialect.identityFor).
+func ruleName(e *catalog.ModelEntry) string {
+	if e.KnownAs != "" {
+		return e.KnownAs
+	}
+	return e.UpstreamID
+}
+
+// runAnthropic probes the two Anthropic-dialect name rules against the live
+// endpoint on the Anthropic wire: the thinking form (usesAdaptiveThinking)
+// and sampling-parameter handling (rejectsSamplingParams). The OpenAI-dialect
+// attributes are not probed here: they belong to the OpenAI wire, which this
+// provider does not serve as its primary.
+func (s *session) runAnthropic(ctx context.Context, e *catalog.ModelEntry) *observations {
+	o := &observations{caps: &config.Capabilities{}}
+
+	// The baseline must answer, so that a refusal below is the capability under
+	// test rather than a wrong model name or a down server.
+	st, body, err := s.messages(ctx, map[string]any{"max_tokens": 64, "messages": okMessages})
+	if st != http.StatusOK {
+		o.err = "baseline messages request failed: " + describe(st, body, err)
+		return o
+	}
+
+	s.probeThinkingForm(ctx, e, o)
+	s.probeSamplingParams(ctx, e, o)
+	return o
+}
+
+// probeThinkingForm observes which thinking form the endpoint takes: the
+// adaptive one the name rule sends for the models it names, or a manual budget
+// for the rest. The two forms discriminate: a server taking only one settles
+// which the rule should send; one taking both, or neither, settles nothing.
+// Each request streams and hangs up, as in probeLevels: validation happens
+// before generation.
+func (s *session) probeThinkingForm(ctx context.Context, e *catalog.ModelEntry, o *observations) {
+	url := s.base + "/v1/messages"
+	adaptive := map[string]any{"max_tokens": 2048, "messages": okMessages,
+		"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "low"}}
+	manual := map[string]any{"max_tokens": 2048, "messages": okMessages, "thinking": map[string]any{"type": "enabled", "budget_tokens": 1024}}
+	stA, bodyA, errA := s.accepts(ctx, url, adaptive)
+	stM, bodyM, errM := s.accepts(ctx, url, manual)
+
+	var observed string
+	switch {
+	case stA == http.StatusOK && isRefusal(stM):
+		observed = config.ThinkingFormAdaptive
+	case stM == http.StatusOK && isRefusal(stA):
+		observed = config.ThinkingFormManual
+	case stA == http.StatusOK && stM == http.StatusOK:
+		o.unknown("thinking_form", "takes an adaptive thinking block and a manual budget, so neither form is ruled out")
+		return
+	default:
+		o.unknown("thinking_form", "adaptive: %s; manual: %s", describe(stA, bodyA, errA), describe(stM, bodyM, errM))
+		return
+	}
+
+	rule := nameRuleThinkingForm(ruleName(e))
+	cur := ""
+	if e.Capabilities != nil {
+		cur = e.Capabilities.ThinkingForm
+	}
+	switch {
+	case rule != "" && observed != rule:
+		o.caps.ThinkingForm = observed
+		o.check("thinking_form", observed, "takes %s thinking and refuses the other; the name rule would send %s", observed, rule)
+	case cur != "" && cur != observed:
+		o.caps.ThinkingForm = observed
+		o.check("thinking_form", observed, "takes %s thinking; %s is declared", observed, cur)
+	case rule == "":
+		// Without a readable name rule the observation settles nothing.
+		o.unknown("thinking_form", "takes %s thinking; the name rule could not be read", observed)
+	default:
+		o.check("thinking_form", observed, "takes %s thinking, as the name rule assumes", observed)
+	}
+}
+
+// probeSamplingParams observes whether the endpoint takes non-default
+// temperature and top_p: the rejectsSamplingParams name rule drops both for
+// the models it names. The requests are full ones, not streamed: a 200 without
+// a completion is not an answer, as on the OpenAI wire. A refusal is the
+// parameter under test; the baseline answered, so the server read the request.
+func (s *session) probeSamplingParams(ctx context.Context, e *catalog.ModelEntry, o *observations) {
+	stT, bodyT, errT := s.messages(ctx, map[string]any{"max_tokens": 16, "messages": okMessages, "temperature": 0.5})
+	var observed bool
+	var refused string
+	switch {
+	case stT == http.StatusOK:
+		stP, bodyP, errP := s.messages(ctx, map[string]any{"max_tokens": 16, "messages": okMessages, "top_p": 0.9})
+		switch {
+		case stP == http.StatusOK:
+			observed = true
+		case isRefusal(stP):
+			refused = "top_p: " + describe(stP, bodyP, errP)
+		default:
+			o.unknown("sampling_params", "top_p: %s", describe(stP, bodyP, errP))
+			return
+		}
+	case isRefusal(stT):
+		refused = "temperature: " + describe(stT, bodyT, errT)
+	default:
+		o.unknown("sampling_params", "temperature: %s", describe(stT, bodyT, errT))
+		return
+	}
+
+	ruleKeeps := nameRuleKeepsSamplingParams(ruleName(e))
+	var declared *bool
+	if e.Capabilities != nil {
+		declared = e.Capabilities.SamplingParams
+	}
+	switch {
+	case observed && declared != nil && !*declared:
+		o.caps.SamplingParams = ptr(true)
+		o.check("sampling_params", true, "accepted temperature and top_p, though declared false")
+	case observed && !ruleKeeps:
+		o.caps.SamplingParams = ptr(true)
+		o.check("sampling_params", true, "accepted temperature and top_p; the name rule would drop them")
+	case observed:
+		o.check("sampling_params", nil, "accepted temperature and top_p")
+	case !observed && ruleKeeps && declared != nil && !*declared:
+		o.caps.SamplingParams = ptr(false)
+		o.check("sampling_params", false, "refused %s; false is declared", refused)
+	case !observed && ruleKeeps:
+		o.caps.SamplingParams = ptr(false)
+		o.check("sampling_params", false, "refused %s; the name rule would send temperature and top_p", refused)
+	case !observed && declared != nil && *declared:
+		o.caps.SamplingParams = ptr(false)
+		o.check("sampling_params", false, "refused %s; true is declared", refused)
+	default:
+		o.check("sampling_params", nil, "refused %s, as the name rule assumes", refused)
+	}
+}
+
+// The two Anthropic-dialect name rules are read through the translator that
+// applies them, so a disagreement is reported against exactly what marv would
+// send, without the probe restating the name patterns.
+const (
+	// A low effort keeps the manual budget (1024) below max_tokens, so a
+	// translated request always carries the form the rule picks.
+	nameRuleThinkingRequest = `{"messages":[{"role":"user","content":"Say ok."}],"max_tokens":2048,"reasoning_effort":"low"}`
+	nameRuleSamplingRequest = `{"messages":[{"role":"user","content":"Say ok."}],"max_tokens":64,"temperature":0.5,"top_p":0.9}`
+)
+
+// nameRuleThinkingForm returns the thinking form the name rule sends for
+// model: config.ThinkingFormAdaptive or config.ThinkingFormManual, or "" when
+// the translated request carries no thinking block.
+func nameRuleThinkingForm(model string) string {
+	body, err := dialect.TranslateRequest(dialect.OpenAI, dialect.Anthropic, []byte(nameRuleThinkingRequest), model, nil)
+	if err != nil {
+		return ""
+	}
+	var out struct {
+		Thinking *struct {
+			Type string `json:"type"`
+		} `json:"thinking"`
+	}
+	if json.Unmarshal(body, &out) != nil || out.Thinking == nil {
+		return ""
+	}
+	switch out.Thinking.Type {
+	case "adaptive":
+		return config.ThinkingFormAdaptive
+	case "enabled":
+		return config.ThinkingFormManual
+	}
+	return ""
+}
+
+// nameRuleKeepsSamplingParams reports whether the name rule keeps temperature
+// and top_p for model: whether they survive translation. A translation that
+// fails keeps them, the pass-through default.
+func nameRuleKeepsSamplingParams(model string) bool {
+	body, err := dialect.TranslateRequest(dialect.OpenAI, dialect.Anthropic, []byte(nameRuleSamplingRequest), model, nil)
+	if err != nil {
+		return true
+	}
+	var out struct {
+		Temperature *float64 `json:"temperature"`
+		TopP        *float64 `json:"top_p"`
+	}
+	if json.Unmarshal(body, &out) != nil {
+		return true
+	}
+	return out.Temperature != nil && out.TopP != nil
+}
+
 // probeOutputCap finds the largest output budget the server accepts. A server
 // that takes any value, or clamps, has no cap; one whose limit is the context
 // window less the prompt is bounded by context, which marv already checks. It
@@ -599,6 +799,17 @@ func (s *session) chat(ctx context.Context, body map[string]any) (int, []byte, e
 	return st, b, err
 }
 
+// messages sends a non-streaming Anthropic Messages request. A 200 without a
+// content array is an error envelope some gateways send with success status, and
+// is not an answer.
+func (s *session) messages(ctx context.Context, body map[string]any) (int, []byte, error) {
+	st, b, err := s.post(ctx, s.base+"/v1/messages", body)
+	if st == http.StatusOK && !hasAnthropicContent(b) {
+		return 0, b, fmt.Errorf("HTTP 200 without a completion: %s", clip(errorMessage(b), 160))
+	}
+	return st, b, err
+}
+
 // respond sends a Responses API request, with the same rule for a 200 with no output.
 func (s *session) respond(ctx context.Context, url string, body map[string]any) (int, []byte, error) {
 	st, b, err := s.post(ctx, url, body)
@@ -655,13 +866,16 @@ func (s *session) send(ctx context.Context, url string, body map[string]any) (*h
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if s.key != "" {
-		style := s.pc.AuthStyleFor("openai")
+		style := s.pc.AuthStyleFor(s.wire)
 		if style == config.AuthStyleXAPIKey || style == config.AuthStyleBoth {
 			req.Header.Set("x-api-key", s.key)
 		}
 		if style == config.AuthStyleBearer || style == config.AuthStyleBoth {
 			req.Header.Set("Authorization", "Bearer "+s.key)
 		}
+	}
+	if s.wire == "anthropic" {
+		req.Header.Set("anthropic-version", anthropicVersion)
 	}
 	resp, err := s.p.client.Do(req)
 	if err != nil {
@@ -775,6 +989,13 @@ func usage(body []byte, field string) int {
 	var n int
 	_ = json.Unmarshal(parseChat(body).Usage[field], &n)
 	return n
+}
+
+func hasAnthropicContent(body []byte) bool {
+	var r struct {
+		Content []json.RawMessage `json:"content"`
+	}
+	return json.Unmarshal(body, &r) == nil && len(r.Content) > 0
 }
 
 func conformsToColor(content string) bool {

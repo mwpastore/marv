@@ -137,11 +137,11 @@ Because unknown means "fail open", gaps cost you pruning accuracy, not correctne
 
 ## Probing for overrides
 
-`marv probe` fills the manual-config-only gaps by asking the servers. It loads the config, runs one discovery sweep, then sends a few small real requests to each model, straight to its server on the provider's OpenAI wire (no routing), and prints what each check saw, the changes it would make with what each newly prunes, and a `providers:` fragment to paste into the config.
+`marv probe` fills the manual-config-only gaps by asking the servers. It loads the config, runs one discovery sweep, then sends a few small real requests to each model, straight to its server on the provider's primary wire — OpenAI chat completions, or the Anthropic Messages API for a provider whose primary dialect is Anthropic (no routing) — and prints what each check saw, the changes it would make with what each newly prunes, and a `providers:` fragment to paste into the config.
 
 ```bash
 marv probe -config marv.yaml                         # every model on a llamacpp or vllm provider
-marv probe -config marv.yaml 'vllm[yoshi]/qwen3.8-27b'   # named models, on any provider whose primary dialect is openai
+marv probe -config marv.yaml 'vllm[yoshi]/qwen3.8-27b'   # named models, on any provider whose primary dialect is openai or anthropic
 marv probe -config marv.yaml -json                   # the full reports
 kubectl -n marv exec deploy/marv -- marv probe -config /etc/marv/marv.yaml   # in the pod, with its keys
 ```
@@ -159,14 +159,17 @@ A value is suggested only from evidence that cannot mislead: a capability shown 
 | `vision` | it answers with the word for a test image's colour (`true`); an image is refused (`false`). Not probed where discovery reads it | any other answer |
 | `reasoning` | a reasoning field or a reasoning-token count comes back (`true`); neither does, by default or at effort `high` (`false`, as served) | a `<think>` or `</think>` tag comes back in the content |
 | `thinking_levels` | the levels accepted, where a made-up level is refused | a made-up level is accepted (nothing is validated), or any level fails other than by refusal |
+| `thinking_form` | on the Anthropic wire: exactly one thinking form is accepted and the other is refused, and it is not the one the name rule picks or the one declared | the endpoint takes both forms, refuses both, the name rule cannot be read, or a request fails other than by refusal |
 | `output_limit_field` | only one field caps a one-token answer, and it is not the one the name rule picks or the one declared | neither does |
-| `sampling_params` | `temperature` and `top_p` are refused (`false`), or accepted where `false` is declared (`true`) | |
+| `sampling_params` | `temperature` and `top_p` are refused (`false`), or accepted where `false` is declared (`true`); on the Anthropic wire, also where the name rule would drop them and the server accepts (`true`), or would send them and the server refuses (`false`) | a request fails other than by refusal |
 | `responses_api` | `/v1/responses` answers (`true`) or is 404/405 (`false`) | |
 | `hosted_tools` | never: the list is closed, so one tool tested says nothing about the others it would admit or prune | always; what `web_search` did is reported |
 | `max_output_tokens` | the largest output budget accepted, when it is below the context window less the prompt | the server accepts or clamps any value, or accepts the context window less the prompt (no cap); or the context window is unknown |
 
 The baseline also settles the output-limit field every request carries (`max_completion_tokens` where `max_tokens` is refused), and the output cap is found next, so that no check asks for more than the server takes. The cap search streams and hangs up once a request is accepted, so it costs no generation.
 
+A provider whose primary dialect is Anthropic is probed on the Anthropic wire instead: small `/v1/messages` requests, with marv's own Anthropic conventions, observe the two Anthropic-dialect name rules — the thinking form (an adaptive block vs. a manual budget, `thinking_form`) and whether non-default `temperature` and `top_p` are taken (`sampling_params`) — and a disagreement with the name rule is reported the same way, as above. Nothing else is probed there, and the on-demand-only rule is unchanged: the Anthropic-wire probe runs only when you ask for it, never automatically and never in CI.
+
 A suggestion never covers a discovered value, which discovery re-reads on every poll: where the probe disagrees, it says so in a note. A value the probe agrees with is left out. A `max_output_tokens` on a model whose other limits come from the embedded table restates them, because the table's limits are dropped as a set. The fragment is keyed by the name marv exposes (the alias, where one applies), and each block is headed by a comment naming what was left unknown.
 
-The exit status is non-zero when any model could not be probed (unhealthy, not on the OpenAI wire, its baseline request failed, or the probe was interrupted); the others are still reported.
+The exit status is non-zero when any model could not be probed (unhealthy, not on a probed wire, its baseline request failed, or the probe was interrupted); the others are still reported.

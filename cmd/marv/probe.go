@@ -19,7 +19,9 @@ Sends a few small real requests to each model's server to find the capabilities
 discovery cannot read, and prints the per-model overrides they support as a
 providers: fragment of the config. With no model named, probes every model on a
 llama.cpp or vLLM provider; a named model may be on any provider whose primary
-dialect is openai. Discovery runs first, as at startup. With several -config
+dialect is openai or anthropic (a provider whose primary dialect is Anthropic
+is probed on the Anthropic wire, observing the thinking-form and sampling-
+parameter rules). Discovery runs first, as at startup. With several -config
 files, probes the merged config, so the fragment leaves out what they already say.
 `
 
