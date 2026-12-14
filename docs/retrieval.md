@@ -53,7 +53,7 @@ curl localhost:8080/v1/rerank \
 - **Retryable upstream failures** (401/402/408/429/5xx/529) fall back to the next candidate with key rotation, exactly as for inference. When every candidate fails retryably, the last upstream answer is relayed (including `Retry-After`); an upstream 401/402 is marv's own credential problem and maps to a generic 502.
 - **A 400 is the caller's problem**: relayed verbatim, no fallback.
 - **A 404/405/501 means the server does not serve the endpoint's route** (llama.cpp without `--embeddings` answers 501). That is diagnostic, not a failure: the candidate is skipped like any pre-commit failure, its breaker slot is released neutral (the server is healthy, it just does not serve this endpoint), and the answer is relayed only when no candidate serves the path.
-- **A 3xx is relayed verbatim**, with one caveat: marv does not follow upstream redirects and the response-header allow-list strips `Location`, so a client cannot follow one. Treating 3xx as route-not-served here (and the allow-list question for inference) is tracked in [#101](https://github.com/mwpastore/marv/issues/101).
+- **A 3xx counts as route-not-served**: a redirect is not a valid answer for these endpoints, and marv does not follow upstream redirects — the response-header allow-list strips `Location`, so a relayed redirect would be unfollowable. A candidate answering 3xx is skipped like a missing route (neutral breaker release, fallback to the next candidate), and the 3xx is relayed only when no candidate serves the path — with `Location` still absent. The inference allow-list/`Location` question is deliberately out of scope.
 - **An open circuit breaker** is a 503 with `Retry-After`, as for inference.
 
 ## Size limits

@@ -63,6 +63,9 @@ func newRetrievalFixture(t *testing.T) *retrievalFixture {
 				return
 			}
 			if s := int(f.embStatus.Load()); s != 0 {
+				if s >= 300 && s < 400 {
+					w.Header().Set("Location", "http://127.0.0.1:1/redirected")
+				}
 				w.WriteHeader(s)
 				fmt.Fprintf(w, `{"error":{"message":"injected %d"}}`, s)
 				return
@@ -97,6 +100,9 @@ func newRetrievalFixture(t *testing.T) *retrievalFixture {
 		case "/v1/embeddings", "/v1/rerank":
 			if s := int(f.cloudStatus.Load()); s != 0 {
 				w.Header().Set("Retry-After", "7")
+				if s >= 300 && s < 400 {
+					w.Header().Set("Location", "http://127.0.0.1:1/redirected")
+				}
 				w.WriteHeader(s)
 				fmt.Fprintf(w, `{"error":{"message":"cloud injected %d"}}`, s)
 				return
@@ -512,6 +518,49 @@ func TestRetrievalNonRetryableStatuses(t *testing.T) {
 		t.Errorf("501 without fallback: status %d, want verbatim 501", resp.StatusCode)
 	}
 	resp.Body.Close()
+}
+
+// A 3xx from an upstream is not a valid answer for a retrieval endpoint, and
+// marv relays 3xx with Location stripped by the response-header allow-list,
+// so it is unfollowable: like a missing route it folds into path-not-served —
+// neutral fallback; the 3xx is relayed only when no candidate serves the path,
+// and Location is always absent.
+func TestRetrievalRedirectIsRouteNotServed(t *testing.T) {
+	f := newRetrievalFixture(t)
+
+	// A 302 on the first candidate: the candidate is skipped and the next one
+	// serves the request; the client gets the answer, not the redirect.
+	f.embStatus.Store(http.StatusFound)
+	resp := f.post(t, "/v1/embeddings", "vk-mike", withModel(embBody, "virtual/emb"))
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("302 with fallback: status %d body %s, want the fallback's 200", resp.StatusCode, b)
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		t.Errorf("302 leaked Location %q to the client", loc)
+	}
+	resp.Body.Close()
+	if f.cloudHits.Load() != 1 {
+		t.Errorf("302 fallback: cloud hits = %d, want 1", f.cloudHits.Load())
+	}
+
+	// Every candidate redirecting: the last 3xx is relayed per the missing-route
+	// semantics, and Location must be absent — the relayed redirect is unfollowable
+	// either way, so relaying it must not smuggle the target past the allow-list.
+	f.cloudStatus.Store(http.StatusFound)
+	resp = f.post(t, "/v1/embeddings", "vk-mike", withModel(embBody, "virtual/emb"))
+	if resp.StatusCode != http.StatusFound {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("all-3xx: status %d body %s, want the relayed 302", resp.StatusCode, b)
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		t.Errorf("relayed 302 must strip Location, got %q", loc)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(b), "cloud injected 302") {
+		t.Errorf("expected the last (cloud) 302 relayed, got %s", b)
+	}
 }
 
 // Every candidate retryable: the last upstream answer is relayed, Retry-After
