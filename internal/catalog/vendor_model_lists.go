@@ -331,7 +331,9 @@ type openRouterReasoning struct {
 //     batches (issue #34 note);
 //   - Anthropic capabilities.image_input / structured_outputs / thinking
 //     .supported -> Vision / StructuredOutputs / Reasoning; capabilities.effort
-//     per-level flags (gated on effort.supported) -> ThinkingLevels;
+//     per-level flags (gated on effort.supported) -> ThinkingLevels, with
+//     effort.supported stated false mapping to a stated-empty set (no levels
+//     accepted, issue #73);
 //     capabilities.thinking.types.adaptive / .enabled -> ThinkingForm (see
 //     anthropicThinkingStates.form);
 //   - Mistral max_context_length / DeepSeek context_window -> ContextWindow
@@ -465,24 +467,33 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 				}
 			}
 			var effort anthropicEffortStates
-			if tryDecodeLenient(wire.Effort, &effort) && effort.Supported != nil && *effort.Supported {
-				var candidates []string
-				for _, lvl := range []struct {
-					name string
-					src  *capabilitySupport
-				}{
-					{"low", effort.Low},
-					{"medium", effort.Medium},
-					{"high", effort.High},
-					{"xhigh", effort.XHigh},
-					{"max", effort.Max},
-				} {
-					if lvl.src != nil && lvl.src.Supported != nil && *lvl.src.Supported {
-						candidates = append(candidates, lvl.name)
+			if tryDecodeLenient(wire.Effort, &effort) && effort.Supported != nil {
+				if *effort.Supported {
+					var candidates []string
+					for _, lvl := range []struct {
+						name string
+						src  *capabilitySupport
+					}{
+						{"low", effort.Low},
+						{"medium", effort.Medium},
+						{"high", effort.High},
+						{"xhigh", effort.XHigh},
+						{"max", effort.Max},
+					} {
+						if lvl.src != nil && lvl.src.Supported != nil && *lvl.src.Supported {
+							candidates = append(candidates, lvl.name)
+						}
 					}
-				}
-				if levels := canonicalThinkingLevels(candidates); len(levels) > 0 {
-					caps.ThinkingLevels = levels
+					if levels := canonicalThinkingLevels(candidates); len(levels) > 0 {
+						caps.ThinkingLevels = &levels
+						stated = true
+					}
+				} else {
+					// effort.supported stated false: the model states it accepts no
+					// thinking levels. That is vendor knowledge, so it maps as a
+					// stated-empty set (pointer to empty), never as unknown.
+					empty := []string{}
+					caps.ThinkingLevels = &empty
 					stated = true
 				}
 			}
@@ -520,7 +531,7 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 			var levels []string
 			if tryDecodeLenient(xai.ReasoningEffort, &levels) {
 				if canonical := canonicalThinkingLevels(levels); len(canonical) > 0 {
-					caps.ThinkingLevels = canonical
+					caps.ThinkingLevels = &canonical
 					stated = true
 				}
 			}
@@ -547,7 +558,7 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 			var levels []string
 			if tryDecodeLenient(effort.SupportedLevels, &levels) {
 				if canonical := canonicalThinkingLevels(levels); len(canonical) > 0 {
-					caps.ThinkingLevels = canonical
+					caps.ThinkingLevels = &canonical
 					stated = true
 				}
 			}
@@ -615,7 +626,7 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 					v := true
 					caps.Reasoning = &v
 				}
-				caps.ThinkingLevels = levels
+				caps.ThinkingLevels = &levels
 				stated = true
 			}
 		}

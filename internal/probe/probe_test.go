@@ -242,7 +242,8 @@ func TestProbeFindsWhatDiscoveryCannot(t *testing.T) {
 	if s.Vision == nil || *s.Vision {
 		t.Errorf("vision = %v, want false from the refusal", s.Vision)
 	}
-	if s.Reasoning == nil || !*s.Reasoning || !slices.Equal(s.ThinkingLevels, []string{"low", "medium", "high"}) {
+	if s.Reasoning == nil || !*s.Reasoning || s.ThinkingLevels == nil ||
+		!slices.Equal(*s.ThinkingLevels, []string{"low", "medium", "high"}) {
 		t.Errorf("reasoning/levels = %v/%v", s.Reasoning, s.ThinkingLevels)
 	}
 	if s.MaxOutputTokens == nil || *s.MaxOutputTokens != 8192 {
@@ -323,7 +324,7 @@ func TestUnvalidatedLevelsStayUnknown(t *testing.T) {
 	f := &fakeServer{ctx: 32768, promptTokens: 10, anyEffort: true}
 	p, _ := setup(t, f, "")
 	r := probeOne(t, p)
-	if c := checkOf(r, "thinking_levels"); !c.Unknown || len(suggested(r).ThinkingLevels) > 0 {
+	if c := checkOf(r, "thinking_levels"); !c.Unknown || suggested(r).ThinkingLevels != nil {
 		t.Fatalf("thinking_levels = %+v from a server that accepts a made-up level", c)
 	}
 }
@@ -331,8 +332,49 @@ func TestUnvalidatedLevelsStayUnknown(t *testing.T) {
 func TestTransientLevelFailureLeavesLevelsUnknown(t *testing.T) {
 	p, _ := setup(t, &fakeServer{ctx: 32768, promptTokens: 10, failLevel: "high"}, "")
 	r := probeOne(t, p)
-	if c := checkOf(r, "thinking_levels"); !c.Unknown || len(suggested(r).ThinkingLevels) > 0 {
+	if c := checkOf(r, "thinking_levels"); !c.Unknown || suggested(r).ThinkingLevels != nil {
 		t.Fatalf("thinking_levels = %+v; a 503 on high must not shrink the set", c)
+	}
+}
+
+// A stated-empty set survives the probe's value/pick seams as a set value,
+// never degrading to unknown: value() renders a declared stated-empty set —
+// the typed-nil slice spelling included — as an empty slice, and the suggestion
+// fragment carries it through as stated-empty (issue #73, matching the
+// SetFields/pick invariant).
+func TestStatedEmptyCarriedThroughProbeValueAndPick(t *testing.T) {
+	// A declared stated-empty set (pointer to empty, as config validation and
+	// discovery produce it) reads as an empty set value, never as unset.
+	if declared := value(&config.Capabilities{ThinkingLevels: &[]string{}}, "thinking_levels"); declared == nil {
+		t.Fatal("value() on a declared stated-empty set = nil, want an empty set")
+	}
+
+	// The typed-nil slice behind a set pointer normalizes the same way: the
+	// diff still sees a set value, records the empty set as the change, and
+	// pick() carries stated-empty into the suggestion fragment alongside the
+	// other observed fields (here, vision).
+	var nilSlice []string
+	vis := true
+	observed := &config.Capabilities{Vision: &vis, ThinkingLevels: &nilSlice}
+	notes := &[]string{}
+	changes, sug := diff(&catalog.ModelEntry{Capabilities: &config.Capabilities{}}, observed, notes)
+	if sug == nil {
+		t.Fatalf("no suggestion produced (changes=%+v, notes=%v)", changes, *notes)
+	}
+	if sug.ThinkingLevels == nil || *sug.ThinkingLevels == nil || len(*sug.ThinkingLevels) != 0 {
+		t.Fatalf("suggestion must carry the stated-empty set, got %v", sug.ThinkingLevels)
+	}
+	var levelChange *Change
+	for i := range changes {
+		if changes[i].Field == "thinking_levels" {
+			levelChange = &changes[i]
+		}
+	}
+	if levelChange == nil {
+		t.Fatalf("thinking_levels change missing: %+v", changes)
+	}
+	if levels, ok := levelChange.Value.([]string); !ok || levels == nil || len(levels) != 0 {
+		t.Fatalf("thinking_levels change value = %#v, want an empty set", levelChange.Value)
 	}
 }
 

@@ -109,10 +109,17 @@ func value(c *config.Capabilities, field string) any {
 	case "reasoning":
 		return b(c.Reasoning)
 	case "thinking_levels":
-		if len(c.ThinkingLevels) == 0 {
+		if c.ThinkingLevels == nil {
 			return nil
 		}
-		return slices.Clone(c.ThinkingLevels)
+		v := slices.Clone(*c.ThinkingLevels)
+		if v == nil {
+			// A pointer to a nil slice is still a stated set value (the
+			// typed-nil spelling of stated-empty): normalize to [] so the
+			// diff treats it like SetFields/pick do, never as an unset field.
+			v = []string{}
+		}
+		return v
 	case "context_window":
 		return i(c.ContextWindow)
 	case "max_input_tokens":
@@ -158,7 +165,13 @@ func pick(observed, resolved *config.Capabilities, fields []string) *config.Capa
 		case "reasoning":
 			out.Reasoning = c.Reasoning
 		case "thinking_levels":
-			out.ThinkingLevels = slices.Clone(c.ThinkingLevels)
+			if c.ThinkingLevels != nil {
+				v := slices.Clone(*c.ThinkingLevels)
+				if v == nil {
+					v = []string{}
+				}
+				out.ThinkingLevels = &v
+			}
 		case "context_window":
 			out.ContextWindow = c.ContextWindow
 		case "max_input_tokens":

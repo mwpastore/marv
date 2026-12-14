@@ -17,8 +17,9 @@ providers:
       structured_outputs: <bool>
       reasoning: <bool>            # "supports thinking at all"; false drops reasoning_effort from Anthropic→OpenAI translated requests
       thinking_levels: [<none|minimal|low|medium|high|xhigh|max>, ...]
-                                   # non-empty, with at least one level other than none;
-                                   # unset: translation assumes low, medium, high
+                                   # [] (or [none]) = stated: the model accepts no levels;
+                                   # unset = unknown. Translation assumes low, medium, high
+                                   # for both stated-empty and unknown
       context_window: <tokens>
       max_input_tokens: <tokens>
       max_output_tokens: <tokens>
@@ -66,7 +67,7 @@ Declared per model under `providers.<p>.models.<id>.capabilities`, or for the wh
 | Field | Meaning |
 |---|---|
 | `vision`, `tools`, `structured_outputs`, `reasoning` | Booleans |
-| `thinking_levels` | Ordered subset of `none < minimal < low < medium < high < xhigh < max` that the model accepts on the wire it speaks |
+| `thinking_levels` | Ordered subset of `none < minimal < low < medium < high < xhigh < max` that the model accepts on the wire it speaks; `[]` (or `[none]`) states the model accepts no thinking levels |
 | `context_window`, `max_input_tokens`, `max_output_tokens` | Token limits |
 | `thinking_form` | `adaptive`, `manual` or `none`: how translated requests ask an Anthropic upstream to think |
 | `sampling_params` | `false` drops `temperature` and `top_p` from translated requests |
@@ -85,7 +86,7 @@ providers:
           max_output_tokens: 147456
 ```
 
-`reasoning: true` is the "supports thinking at all" gate; `thinking_levels` is never a routing reject signal, only a translation input. A configured set must include at least one level other than `none`. `reasoning: false` states the upstream accepts no reasoning at all: Anthropic→OpenAI translation then drops `reasoning_effort` from the request, silently and without a `thinking_mapping` record.
+`reasoning: true` is the "supports thinking at all" gate; `thinking_levels` is never a routing reject signal, only a translation input. An explicit `[]` (or a `none`-only set, which normalizes onto it) states the model accepts no thinking levels; like an unset set, translation then falls back to its per-direction defaults. `reasoning: false` states the upstream accepts no reasoning at all: Anthropic→OpenAI translation then drops `reasoning_effort` from the request, silently and without a `thinking_mapping` record.
 
 ## Where values come from
 
@@ -99,7 +100,7 @@ What each source can supply:
 
 - **llama.cpp:** `/props` for runtime `n_ctx`, vision modalities and `total_slots`.
 - **vLLM:** `max_model_len` from `/v1/models`.
-- **Anthropic:** `max_input_tokens` and `max_tokens` from `/v1/models` (cursor pagination followed), plus its `capabilities` object: `image_input`, `structured_outputs`, `thinking` and the thinking `types` it accepts, and `effort` levels. `thinking_form` is derived from those types (`adaptive` when accepted, otherwise `manual` when `enabled` is accepted, `none` when both are stated unsupported).
+- **Anthropic:** `max_input_tokens` and `max_tokens` from `/v1/models` (cursor pagination followed), plus its `capabilities` object: `image_input`, `structured_outputs`, `thinking` and the thinking `types` it accepts, and `effort` levels (`effort.supported` stated false states the model accepts no thinking levels, recorded as a stated-empty set). `thinking_form` is derived from those types (`adaptive` when accepted, otherwise `manual` when `enabled` is accepted, `none` when both are stated unsupported).
 - **OpenRouter:** the model-wide `context_length` (deliberately not `top_provider.max_completion_tokens`, which is endpoint-scoped and often synthesized), input modalities, supported parameters and `reasoning.supported_efforts`.
 - **Mistral:** serves its model list as a bare JSON array (no `data` envelope); `max_context_length` maps to the context window, and its `capabilities` object's plain stated booleans `vision`, `function_calling` and `reasoning` map to Vision / Tools / Reasoning (a stated `false` is vendor knowledge and maps, like any exhaustive enumeration; Mistral publishes no structured_outputs capability marv maps, so that stays unknown). The list's envelope shape is sniffed per response; field interpretation still happens per entry.
 - **DeepSeek:** `context_window` and `max_output_tokens` from `/v1/models`, plus its top-level `input_modalities` (contains `image` → Vision, enumerated without it → Vision false, the same exhaustive-enumeration rule as OpenRouter) and `effort.supported_levels` → thinking levels via the canonical scale (`effort.default_level` is not a marv concept).
@@ -120,7 +121,7 @@ What each source can supply:
 
 ## Thinking levels
 
-Cross-dialect translation maps a requested thinking level the target does not accept to the **nearest supported level, ties rounded up** (`high` on a model supporting `{medium, xhigh}` becomes `xhigh`; `xhigh` on an undeclared model still becomes `high`). `none` is never a mapping source or target. With no declared set, `low`/`medium`/`high` are the guaranteed defaults in both directions. Every mapping is recorded as `thinking_mapping` (`requested->effective`) on the routing decision and in the debug log. Details in [dialects.md](dialects.md#cross-dialect-translation).
+Cross-dialect translation maps a requested thinking level the target does not accept to the **nearest supported level, ties rounded up** (`high` on a model supporting `{medium, xhigh}` becomes `xhigh`; `xhigh` on an undeclared model still becomes `high`). `none` is never a mapping source or target. With no declared set (or a stated-empty set), `low`/`medium`/`high` are the guaranteed defaults in both directions. Every mapping is recorded as `thinking_mapping` (`requested->effective`) on the routing decision and in the debug log. Details in [dialects.md](dialects.md#cross-dialect-translation).
 
 ## Seeing why something was rejected
 
@@ -158,7 +159,7 @@ A value is suggested only from evidence that cannot mislead: a capability shown 
 | `structured_outputs` | the answer conforms to a strict schema (`true`); it does not, or is refused (`false`) | the answer is cut off |
 | `vision` | it answers with the word for a test image's colour (`true`); an image is refused (`false`). Not probed where discovery reads it | any other answer |
 | `reasoning` | a reasoning field or a reasoning-token count comes back (`true`); neither does, by default or at effort `high` (`false`, as served) | a `<think>` or `</think>` tag comes back in the content |
-| `thinking_levels` | the levels accepted, where a made-up level is refused | a made-up level is accepted (nothing is validated), or any level fails other than by refusal |
+| `thinking_levels` | the levels accepted, where a made-up level is refused | a made-up level is accepted (nothing is validated), or any level fails other than by refusal, or every level is refused (the probe never suggests a stated-empty set) |
 | `thinking_form` | on the Anthropic wire: exactly one thinking form is accepted and the other is refused, and it is not the one the name rule picks or the one declared | the endpoint takes both forms, refuses both, the name rule cannot be read, or a request fails other than by refusal |
 | `output_limit_field` | only one field caps a one-token answer, and it is not the one the name rule picks or the one declared | neither does |
 | `sampling_params` | `temperature` and `top_p` are refused (`false`), or accepted where `false` is declared (`true`); on the Anthropic wire, also where the name rule would drop them and the server accepts (`true`), or would send them and the server refuses (`false`) | a request fails other than by refusal |

@@ -33,7 +33,8 @@ providers:
       sampling_params: <bool>              # unset: from the model name (Anthropic), else sent
       output_limit_field: max_tokens | max_completion_tokens   # unset: from the model name
       thinking_levels: [<none|minimal|low|medium|high|xhigh|max>, ...]
-                                           # unset: low, medium, high assumed
+                                           # [] = stated: no levels (same assumption as
+                                           # unset); unset: low, medium, high assumed
 
 virtual_providers:
   <ns>:

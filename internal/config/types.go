@@ -292,12 +292,15 @@ type Capabilities struct {
 	// ThinkingLevels is the set of thinking levels the model accepts, named as
 	// the upstream accepts them on the wire it speaks (canonical scale names:
 	// none, minimal, low, medium, high, xhigh, max). Reasoning stays the
-	// "supports thinking at all" gate; an empty set means the level set is
-	// unknown and cross-dialect translation uses its per-direction defaults.
-	ThinkingLevels  []string `yaml:"thinking_levels,omitempty" json:"thinking_levels,omitempty"`
-	ContextWindow   *int     `yaml:"context_window,omitempty" json:"context_window,omitempty"`
-	MaxInputTokens  *int     `yaml:"max_input_tokens,omitempty" json:"max_input_tokens,omitempty"`
-	MaxOutputTokens *int     `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+	// "supports thinking at all" gate. Nil means unknown and cross-dialect
+	// translation uses its per-direction defaults; an explicit empty list
+	// states the model accepts no thinking levels, which is why this is a
+	// pointer (the same pattern as HostedTools). Stated-empty is reporting-only:
+	// translation treats it exactly like unknown.
+	ThinkingLevels  *[]string `yaml:"thinking_levels,omitempty" json:"thinking_levels,omitempty"`
+	ContextWindow   *int      `yaml:"context_window,omitempty" json:"context_window,omitempty"`
+	MaxInputTokens  *int      `yaml:"max_input_tokens,omitempty" json:"max_input_tokens,omitempty"`
+	MaxOutputTokens *int      `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
 
 	// The three request-form fields below say how the upstream model wants a
 	// translated request spelled. Each overrides the rule cross-dialect
@@ -366,29 +369,23 @@ func cloneStringsPtr(p *[]string) *[]string {
 	if p == nil {
 		return nil
 	}
-	// Always a non-nil slice: a set-but-empty hosted_tools must marshal as []
-	// (none supported), never as null.
+	// Always a non-nil slice: a set-but-empty hosted_tools or thinking_levels
+	// must marshal as [] (none supported / no levels accepted), never as null.
 	v := make([]string, len(*p))
 	copy(v, *p)
 	return &v
 }
 
 // Merge returns a new Capabilities where non-nil fields in override take precedence over base.
-// Slice fields are always deep-copied, and an empty-but-non-nil slice counts as
-// unset so callers cannot alias the base's backing array or record provenance
-// for a field whose merged value is nil. (Config validation rejects explicit
-// empty thinking_levels lists, so this cannot swallow an operator's intent.)
-// HostedTools is the exception: it is a pointer, and a non-nil pointer to an
-// empty list is a set value ("none supported") that overrides like any other.
+// Pointer-to-slice fields are always deep-copied so callers cannot alias the
+// base's backing array. ThinkingLevels and HostedTools are pointers: a non-nil
+// pointer to an empty list is a set value ("no levels accepted" / "no tools
+// supported") that overrides like any other, and nil stays unknown.
 func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	out := &Capabilities{}
 	if c != nil {
 		*out = *c
-		if len(c.ThinkingLevels) > 0 {
-			out.ThinkingLevels = append([]string(nil), c.ThinkingLevels...)
-		} else {
-			out.ThinkingLevels = nil
-		}
+		out.ThinkingLevels = cloneStringsPtr(c.ThinkingLevels)
 		out.SamplingParams = cloneBoolPtr(c.SamplingParams)
 		out.ResponsesAPI = cloneBoolPtr(c.ResponsesAPI)
 		out.HostedTools = cloneStringsPtr(c.HostedTools)
@@ -412,8 +409,8 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 		v := *override.Reasoning
 		out.Reasoning = &v
 	}
-	if len(override.ThinkingLevels) > 0 {
-		out.ThinkingLevels = append([]string(nil), override.ThinkingLevels...)
+	if override.ThinkingLevels != nil {
+		out.ThinkingLevels = cloneStringsPtr(override.ThinkingLevels)
 	}
 	if override.ContextWindow != nil {
 		v := *override.ContextWindow

@@ -979,6 +979,30 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 		}
 	})
 
+	// A stated-empty thinking_levels set (pointer to empty) is not a gap: the
+	// vendor stated the model accepts no levels, which is knowledge, not
+	// missing metadata (issue #73).
+	t.Run("missingCapabilities treats stated-empty thinking_levels as set", func(t *testing.T) {
+		yes := true
+		statedEmpty := missingCapabilities(nil, false, &config.Capabilities{Reasoning: &yes, ThinkingLevels: &[]string{}})
+		for _, g := range statedEmpty {
+			if g.Name == "thinking_levels" {
+				t.Fatalf("stated-empty levels must not report a gap: %+v", statedEmpty)
+			}
+		}
+		// The same caps with levels nil (unknown) still reports the gap.
+		unknown := missingCapabilities(nil, false, &config.Capabilities{Reasoning: &yes})
+		found := false
+		for _, g := range unknown {
+			if g.Name == "thinking_levels" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("nil levels must report the gap: %+v", unknown)
+		}
+	})
+
 	t.Run("0-hit failing alias stays visible and enters Health.Models", func(t *testing.T) {
 		// The listed model states vision, so the provider's observed union is
 		// non-empty; the 0-hit alias must STILL show every gap manual because

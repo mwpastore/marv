@@ -5,7 +5,7 @@ import (
 )
 
 // Per-direction fallback level sets used when the target model declares no
-// thinking_levels. They preserve marv's pre-table behavior:
+// thinking_levels, or a stated-empty set. They preserve marv's pre-table behavior:
 //
 //   - Anthropic adaptive thinking (output_config.effort) is only guaranteed
 //     low/medium/high; not every adaptive-thinking model accepts xhigh, so

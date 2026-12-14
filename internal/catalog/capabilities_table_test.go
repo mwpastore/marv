@@ -471,16 +471,21 @@ func TestParseEmbeddedCapabilitiesValidatesThinkingLevels(t *testing.T) {
 		!strings.Contains(err.Error(), "unknown thinking level") {
 		t.Fatalf("want unknown-level error from table parse, got: %v", err)
 	}
-	if _, err := parseEmbeddedCapabilities(row("      thinking_levels: []\n")); err == nil ||
-		!strings.Contains(err.Error(), "must not be empty") {
-		t.Fatalf("want empty-list rejection from table parse, got: %v", err)
+	// An explicit empty list states the model accepts no thinking levels
+	// (stated-empty, issue #73): legal in the table like in config.
+	emptyRules, err := parseEmbeddedCapabilities(row("      thinking_levels: []\n"))
+	if err != nil {
+		t.Fatalf("explicit empty thinking_levels rejected by table parse: %v", err)
+	}
+	if got := emptyRules[0].Capabilities.ThinkingLevels; got == nil || len(*got) != 0 {
+		t.Fatalf("explicit empty levels must stay stated-empty, got %v", got)
 	}
 	rules, err := parseEmbeddedCapabilities(row("      thinking_levels: [XHIGH, low]\n"))
 	if err != nil {
 		t.Fatalf("valid levels rejected: %v", err)
 	}
 	got := rules[0].Capabilities.ThinkingLevels
-	if len(got) != 2 || got[0] != "low" || got[1] != "xhigh" {
+	if got == nil || len(*got) != 2 || (*got)[0] != "low" || (*got)[1] != "xhigh" {
 		t.Fatalf("table levels not normalized: %q", got)
 	}
 }

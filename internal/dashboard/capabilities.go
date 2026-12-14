@@ -16,7 +16,8 @@ import "github.com/mwpastore/marv/internal/config"
 func missingCapabilities(discoverable map[string]bool, listed bool, caps *config.Capabilities) []AttrGap {
 	// A model known to have no reasoning support cannot declare thinking levels,
 	// so a gap there would be un-clearable noise: only flag it when reasoning is
-	// unknown or true.
+	// unknown or true. A stated-empty thinking_levels set (pointer to empty) is
+	// not a gap: the vendor stated the model accepts no levels.
 	reasoningOff := caps != nil && caps.Reasoning != nil && !*caps.Reasoning
 	checks := []struct {
 		name    string
@@ -26,7 +27,7 @@ func missingCapabilities(discoverable map[string]bool, listed bool, caps *config
 		{"tools", caps == nil || caps.Tools == nil},
 		{"structured_outputs", caps == nil || caps.StructuredOutputs == nil},
 		{"reasoning", caps == nil || caps.Reasoning == nil},
-		{"thinking_levels", !reasoningOff && (caps == nil || len(caps.ThinkingLevels) == 0)},
+		{"thinking_levels", !reasoningOff && (caps == nil || caps.ThinkingLevels == nil)},
 		{"context_window", caps == nil || caps.ContextWindow == nil},
 		{"max_input_tokens", caps == nil || caps.MaxInputTokens == nil},
 		{"max_output_tokens", caps == nil || caps.MaxOutputTokens == nil},
