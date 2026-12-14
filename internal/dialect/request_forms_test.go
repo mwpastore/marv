@@ -172,11 +172,16 @@ func TestDeclaredReasoningFalseDropsReasoningEffort(t *testing.T) {
 			t.Fatalf("declared reasoning: false (%s) must not send reasoning_effort, got %q", name, got)
 		}
 	}
-	// A dropped field must not be observable as a level adjustment.
-	adjusted := false
-	effort(effortBody, &RequestOptions{Reasoning: &no, OnThinkingAdjustment: func(requested, effective string) { adjusted = true }})
-	if adjusted {
-		t.Fatal("dropped reasoning_effort must not trigger OnThinkingAdjustment")
+	// A dropped field must not be observable as a level adjustment. The default
+	// {low, medium, high} set maps xhigh to high, so this input WOULD fire
+	// OnThinkingAdjustment without the guard: the false arm discriminates.
+	xhighBody := `{"model":"x","max_tokens":64,"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"q"}]}`
+	adjusted := ""
+	if got, ok := effort(xhighBody, &RequestOptions{Reasoning: &no, OnThinkingAdjustment: func(requested, effective string) { adjusted = requested + "->" + effective }}); ok {
+		t.Fatalf("declared reasoning: false, effort xhigh: must not send reasoning_effort, got %q", got)
+	}
+	if adjusted != "" {
+		t.Fatalf("dropped reasoning_effort must not trigger OnThinkingAdjustment, got %q", adjusted)
 	}
 	// nil (unknown) and true keep today's mapping.
 	for _, opts := range []*RequestOptions{nil, {Reasoning: &yes}} {
@@ -185,6 +190,18 @@ func TestDeclaredReasoningFalseDropsReasoningEffort(t *testing.T) {
 		}
 		if got, ok := effort(thinkingBody, opts); !ok || got != "medium" {
 			t.Fatalf("reasoning nil/true, budget 5000: reasoning_effort = %q (present %v), want medium", got, ok)
+		}
+	}
+	// And the same xhigh input in the nil/true arms DOES map (and fire the hook),
+	// so the false arm above proves the guard, not an inert input.
+	for _, declared := range []*bool{nil, &yes} {
+		fired := ""
+		hook := &RequestOptions{Reasoning: declared, OnThinkingAdjustment: func(requested, effective string) { fired = requested + "->" + effective }}
+		if got, ok := effort(xhighBody, hook); !ok || got != "high" {
+			t.Fatalf("reasoning nil/true, effort xhigh: reasoning_effort = %q (present %v), want high", got, ok)
+		}
+		if fired != "xhigh->high" {
+			t.Fatalf("reasoning nil/true, effort xhigh must fire OnThinkingAdjustment xhigh->high, got %q", fired)
 		}
 	}
 }

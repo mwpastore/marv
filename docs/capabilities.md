@@ -15,7 +15,7 @@ providers:
       vision: <bool>
       tools: <bool>
       structured_outputs: <bool>
-      reasoning: <bool>            # "supports thinking at all"; false drops reasoning_effort from translated requests
+      reasoning: <bool>            # "supports thinking at all"; false drops reasoning_effort from Anthropic→OpenAI translated requests
       thinking_levels: [<none|minimal|low|medium|high|xhigh|max>, ...]
                                    # non-empty, with at least one level other than none;
                                    # unset: translation assumes low, medium, high
