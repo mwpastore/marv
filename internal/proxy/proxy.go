@@ -1412,7 +1412,11 @@ func (s *Server) requestOptionsFor(canonicalID string) *dialect.RequestOptions {
 		opts.KnownAs = e.KnownAs
 		if e.Capabilities != nil {
 			c := e.Capabilities
-			opts.ThinkingLevels = c.ThinkingLevels
+			// Stated-empty arrives as an empty slice, which translation treats
+			// exactly like unknown: its per-direction default sets (issue #73).
+			if c.ThinkingLevels != nil {
+				opts.ThinkingLevels = *c.ThinkingLevels
+			}
 			opts.ThinkingForm = c.ThinkingForm
 			opts.SamplingParams = c.SamplingParams
 			opts.OutputLimitField = c.OutputLimitField

@@ -106,7 +106,7 @@ providers:
 		t.Errorf("context_window: 0 in the later file must beat 8192, got %v", dc.ContextWindow)
 	}
 	// ...and a key the later file leaves out keeps the earlier value.
-	if !reflect.DeepEqual(dc.ThinkingLevels, []string{"low", "medium", "high"}) {
+	if dc.ThinkingLevels == nil || !reflect.DeepEqual(*dc.ThinkingLevels, []string{"low", "medium", "high"}) {
 		t.Errorf("default thinking_levels changed: %v", dc.ThinkingLevels)
 	}
 
@@ -115,7 +115,7 @@ providers:
 		t.Errorf("passthrough = %v, want [o]", p.Passthrough)
 	}
 	mc := p.Models["m"].Capabilities
-	if !reflect.DeepEqual(mc.ThinkingLevels, []string{"xhigh"}) {
+	if mc.ThinkingLevels == nil || !reflect.DeepEqual(*mc.ThinkingLevels, []string{"xhigh"}) {
 		t.Errorf("model thinking_levels = %v, want [xhigh]", mc.ThinkingLevels)
 	}
 	// The alias in the first file was resolved there: the model got a copy of the
@@ -304,7 +304,7 @@ providers:
 	if mc.Vision == nil || *mc.Vision {
 		t.Errorf("a key beside << must beat the merged one: vision=%v", mc.Vision)
 	}
-	if mc.ContextWindow == nil || *mc.ContextWindow != 8192 || len(mc.ThinkingLevels) != 3 {
+	if mc.ContextWindow == nil || *mc.ContextWindow != 8192 || mc.ThinkingLevels == nil || len(*mc.ThinkingLevels) != 3 {
 		t.Errorf("merged keys missing: %+v", mc)
 	}
 	if mc.Tools == nil || !*mc.Tools {

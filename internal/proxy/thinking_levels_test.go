@@ -78,7 +78,7 @@ virtual_providers:
 	}
 	cat.RefreshAll(context.Background())
 	if entry, ok := cat.Get("anth/claude-opus-5-5"); !ok || entry.Capabilities == nil ||
-		len(entry.Capabilities.ThinkingLevels) != 2 {
+		entry.Capabilities.ThinkingLevels == nil || len(*entry.Capabilities.ThinkingLevels) != 2 {
 		t.Fatalf("catalog entry lacks declared thinking_levels: %+v", entry)
 	}
 	rt, err := router.New(cfg, cat, nil)
@@ -225,5 +225,182 @@ virtual_providers:
 	}
 	if recs[0].Translated || recs[0].ThinkingMapping != "" {
 		t.Fatalf("stale mapping/dialect leaked from the failed translated candidate: %+v", recs[0])
+	}
+}
+
+// A stated-empty thinking_levels model (explicit [] or [none], issue #73) is
+// reporting-only: translation must treat it exactly like an unknown model,
+// clamping effort onto the per-direction default sets in both directions.
+func TestStatedEmptyThinkingLevelsFallBackToDefaultClamp(t *testing.T) {
+	var mu sync.Mutex
+	var lastAnthBody, lastOAIBody string
+
+	anthUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"claude-opus-5-5"}]}`))
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		lastAnthBody = string(b)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{
+			"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+			"content": [{"type": "text", "text": "ok"}],
+			"stop_reason": "end_turn",
+			"usage": {"input_tokens": 5, "output_tokens": 1}
+		}`))
+	}))
+	defer anthUpstream.Close()
+
+	oaiUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"qwen3.8-27b"}]}`))
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		lastOAIBody = string(b)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{
+			"id": "chatcmpl_1", "object": "chat.completion", "created": 1700000000,
+			"model": "qwen3.8-27b",
+			"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+			"usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+		}`))
+	}))
+	defer oaiUpstream.Close()
+
+	rawYAML := `
+version: 2
+server:
+  allow_anonymous: true
+  response_model_mode: requested
+providers:
+  anth:
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + anthUpstream.URL + `
+    local: false
+    keys: ["anth-secret"]
+    passthrough: ["claude-opus-5-5"]
+    models:
+      claude-opus-5-5:
+        capabilities:
+          reasoning: true
+          thinking_levels: []
+  oai:
+    endpoint:
+      dialects: [openai]
+      base_url: ` + oaiUpstream.URL + `
+    local: true
+    keys: ["oai-secret"]
+    passthrough: ["qwen3.8-27b"]
+    models:
+      qwen3.8-27b:
+        capabilities:
+          reasoning: true
+          thinking_levels: [none]
+virtual_providers:
+  virtual:
+    models:
+      to_anth_empty:
+        type: simple
+        route:
+          target: anth/claude-opus-5-5
+      to_oai_empty:
+        type: simple
+        route:
+          target: oai/qwen3.8-27b
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("config load: %v", err)
+	}
+	// Both spellings decode as stated-empty: a pointer to an empty slice.
+	for _, entry := range []*config.Capabilities{
+		cfg.Providers["anth"].Models["claude-opus-5-5"].Capabilities,
+		cfg.Providers["oai"].Models["qwen3.8-27b"].Capabilities,
+	} {
+		if entry.ThinkingLevels == nil || len(*entry.ThinkingLevels) != 0 {
+			t.Fatalf("stated-empty must survive config load, got %v", entry.ThinkingLevels)
+		}
+	}
+
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	tel := telemetry.New(cfg.Telemetry, nil)
+	srv := httptest.NewServer(New(rt, cat, tel).DataHandler())
+	defer srv.Close()
+
+	// openai -> anthropic: xhigh clamps onto the default {low,medium,high}
+	// set exactly as for an undeclared model (it would pass through
+	// unchanged if the stated-empty set leaked into translation).
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{
+		"model": "virtual/to_anth_empty",
+		"reasoning_effort": "xhigh",
+		"messages": [{"role": "user", "content": "Hi"}]
+	}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", resp.StatusCode, body)
+	}
+	mu.Lock()
+	anthBody := lastAnthBody
+	mu.Unlock()
+	var anthSent struct {
+		OutputConfig struct {
+			Effort string `json:"effort"`
+		} `json:"output_config"`
+	}
+	if err := json.Unmarshal([]byte(anthBody), &anthSent); err != nil {
+		t.Fatalf("decode anthropic upstream body: %v (%s)", err, anthBody)
+	}
+	if anthSent.OutputConfig.Effort != "high" {
+		t.Fatalf("stated-empty openai->anthropic: effort = %q, want high (default clamp); body: %s", anthSent.OutputConfig.Effort, anthBody)
+	}
+
+	// anthropic -> openai: xhigh clamps onto the default set as well.
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/messages", strings.NewReader(`{
+		"model": "virtual/to_oai_empty",
+		"max_tokens": 64,
+		"output_config": {"effort": "xhigh"},
+		"messages": [{"role": "user", "content": "Hi"}]
+	}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	aresp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post messages: %v", err)
+	}
+	abody, _ := io.ReadAll(aresp.Body)
+	aresp.Body.Close()
+	if aresp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", aresp.StatusCode, abody)
+	}
+	mu.Lock()
+	oaiBody := lastOAIBody
+	mu.Unlock()
+	var oaiSent struct {
+		ReasoningEffort *string `json:"reasoning_effort"`
+	}
+	if err := json.Unmarshal([]byte(oaiBody), &oaiSent); err != nil {
+		t.Fatalf("decode openai upstream body: %v (%s)", err, oaiBody)
+	}
+	if oaiSent.ReasoningEffort == nil || *oaiSent.ReasoningEffort != "high" {
+		t.Fatalf("stated-empty anthropic->openai: reasoning_effort = %v, want high (default clamp); body: %s", oaiSent.ReasoningEffort, oaiBody)
 	}
 }

@@ -422,33 +422,41 @@ func knownAsHasGlobChars(s string) bool {
 
 // ValidateCapabilityLevels validates the configured thinking_levels set:
 // every entry must name a canonical thinking level (see internal/thinking for
-// the scale), the list may not be empty (omit it to leave the set unknown), and
-// it must carry at least one level other than "none" — a none-only set declares
-// no usable level, yet suppresses translation's default clamp. Valid sets are
-// normalized in place (case-folded, deduplicated, trimmed, sorted on the scale)
-// so everything downstream — /v1/models marv_capabilities included — sees the
-// clean ordered set rather than the raw YAML text.
+// the scale). An explicit empty list, or one carrying only "none", is a
+// stated empty set — legal, and normalized in place to a non-nil empty slice
+// so it marshals as [] and stays distinct from unknown (nil). Any other valid
+// set is normalized in place (case-folded, deduplicated, trimmed, sorted on
+// the scale) so everything downstream — /v1/models marv_capabilities included
+// — sees the clean ordered set rather than the raw YAML text.
 func ValidateCapabilityLevels(path string, caps *Capabilities) []error {
 	if caps == nil || caps.ThinkingLevels == nil {
 		return nil
 	}
-	normalized, err := thinking.Normalize(caps.ThinkingLevels)
+	normalized, err := thinking.Normalize(*caps.ThinkingLevels)
 	if err != nil {
 		return []error{fmt.Errorf("%s: %w", path, err)}
 	}
-	// Side-effect free on every failure path: caps keeps its original slice so a
+	// Side-effect free on every failure path: caps keeps its original pointer so a
 	// rejected struct stays byte-for-byte rejected (and re-validating it reproduces
 	// the same errors). Only an accepted set replaces the raw YAML text.
-	if len(normalized) == 0 {
-		return []error{fmt.Errorf("%s: thinking_levels must not be empty (omit it to leave the level set unknown)", path)}
-	}
-	for _, l := range normalized {
-		if l != "none" {
-			caps.ThinkingLevels = normalized
-			return nil
+	statedEmpty := len(normalized) == 0
+	if !statedEmpty {
+		allNone := true
+		for _, l := range normalized {
+			if l != "none" {
+				allNone = false
+				break
+			}
 		}
+		statedEmpty = allNone
 	}
-	return []error{fmt.Errorf("%s: thinking_levels must include at least one level other than \"none\" (a none-only set declares no usable level)", path)}
+	if statedEmpty {
+		// A none-only set states no usable level; fold it onto the explicit-empty
+		// form (owner decision) so both spellings land on one value.
+		normalized = []string{}
+	}
+	caps.ThinkingLevels = &normalized
+	return nil
 }
 
 // ValidateCapabilities validates one capabilities block: thinking_levels (see

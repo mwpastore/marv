@@ -316,21 +316,32 @@ virtual_providers:
 		t.Fatalf("unexpected error: %v", err)
 	}
 	vm := cfg.VirtualProviders["virtual"].Models["s"]
-	if got := vm.Capabilities.ThinkingLevels; !reflect.DeepEqual(got, []string{"low", "high"}) {
+	if got := vm.Capabilities.ThinkingLevels; got == nil || !reflect.DeepEqual(*got, []string{"low", "high"}) {
 		t.Fatalf("ThinkingLevels = %v, want [low high]", got)
 	}
 
-	// Invalid thinking_levels (none-only) fail idempotently without mutating the slice.
+	// An invalid thinking_levels (unknown level) fails idempotently without
+	// mutating the set.
 	badCfg := cfg.Clone()
-	badCfg.VirtualProviders["virtual"].Models["s"].Capabilities.ThinkingLevels = []string{"NONE"}
+	badCfg.VirtualProviders["virtual"].Models["s"].Capabilities.ThinkingLevels = thinkingLevelsPtr("ULTRA")
 	if err := Validate(badCfg); err == nil {
-		t.Fatalf("expected error for none-only thinking_levels")
+		t.Fatalf("expected error for unknown thinking_levels")
 	}
-	if got := badCfg.VirtualProviders["virtual"].Models["s"].Capabilities.ThinkingLevels; !reflect.DeepEqual(got, []string{"NONE"}) {
+	if got := badCfg.VirtualProviders["virtual"].Models["s"].Capabilities.ThinkingLevels; !reflect.DeepEqual(*got, []string{"ULTRA"}) {
 		t.Fatalf("failed validation mutated slice to %v", got)
 	}
 	if err := Validate(badCfg); err == nil {
 		t.Fatalf("re-validating failed config must still fail")
+	}
+
+	// A none-only set is accepted and normalizes to stated-empty (issue #73).
+	noneCfg := cfg.Clone()
+	noneCfg.VirtualProviders["virtual"].Models["s"].Capabilities.ThinkingLevels = thinkingLevelsPtr("NONE")
+	if err := Validate(noneCfg); err != nil {
+		t.Fatalf("none-only thinking_levels rejected: %v", err)
+	}
+	if got := noneCfg.VirtualProviders["virtual"].Models["s"].Capabilities.ThinkingLevels; got == nil || len(*got) != 0 {
+		t.Fatalf("none-only set must become stated-empty, got %v", got)
 	}
 }
 
@@ -420,11 +431,11 @@ virtual_providers:
 		t.Fatalf("CapabilitiesFrom not cloned: %q", cloneVM.CapabilitiesFrom)
 	}
 	*cloneVM.Capabilities.ContextWindow = 999
-	cloneVM.Capabilities.ThinkingLevels[0] = "medium"
+	(*cloneVM.Capabilities.ThinkingLevels)[0] = "medium"
 	if *origVM.Capabilities.ContextWindow != 65536 {
 		t.Fatalf("mutating cloned ContextWindow mutated original: %d", *origVM.Capabilities.ContextWindow)
 	}
-	if origVM.Capabilities.ThinkingLevels[0] != "low" {
+	if (*origVM.Capabilities.ThinkingLevels)[0] != "low" {
 		t.Fatalf("mutating cloned ThinkingLevels mutated original: %v", origVM.Capabilities.ThinkingLevels)
 	}
 }

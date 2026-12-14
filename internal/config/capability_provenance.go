@@ -84,7 +84,7 @@ func (c *Capabilities) SetFields() []string {
 		c.Tools != nil,
 		c.StructuredOutputs != nil,
 		c.Reasoning != nil,
-		len(c.ThinkingLevels) > 0,
+		c.ThinkingLevels != nil,
 		c.ContextWindow != nil,
 		c.MaxInputTokens != nil,
 		c.MaxOutputTokens != nil,

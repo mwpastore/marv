@@ -493,7 +493,7 @@ func (s *session) probeLevels(ctx context.Context, o *observations) {
 		o.unknown("thinking_levels", "refused every level")
 		return
 	}
-	o.caps.ThinkingLevels = accepted
+	o.caps.ThinkingLevels = &accepted
 	o.check("thinking_levels", accepted, "accepted %s; refused a made-up level", strings.Join(accepted, ","))
 }
 

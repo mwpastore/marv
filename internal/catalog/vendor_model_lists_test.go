@@ -12,6 +12,16 @@ import (
 
 func ptr[T any](v T) *T { return &v }
 
+// joinedLevels renders a Capabilities.ThinkingLevels pointer for comparison:
+// an unset (nil) set joins to the empty string, so a missing set fails any
+// non-empty expectation without a nil dereference.
+func joinedLevels(levels *[]string) string {
+	if levels == nil {
+		return ""
+	}
+	return strings.Join(*levels, ",")
+}
+
 func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 	body := []byte(`{"data":[
 	  {"id":"claude-opus-5-5","type":"model","max_input_tokens":1000000,"max_tokens":128000,
@@ -48,7 +58,7 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 		full.Reasoning == nil || !*full.Reasoning {
 		t.Fatalf("unexpected flags for full model: %+v", full)
 	}
-	if got := strings.Join(full.ThinkingLevels, ","); got != "low,medium,high" {
+	if got := joinedLevels(full.ThinkingLevels); got != "low,medium,high" {
 		t.Errorf("effort levels = %q, want low,medium,high (xhigh null and max unsupported excluded)", got)
 	}
 
@@ -65,10 +75,11 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 	if textOnly.StructuredOutputs != nil {
 		t.Fatalf("expected unstated structured_outputs to stay nil, got %+v", *textOnly.StructuredOutputs)
 	}
-	// effort.supported=false gates the whole level set even when a level flag
-	// contradicts it.
-	if textOnly.ThinkingLevels != nil {
-		t.Fatalf("gated effort must not yield levels, got %v", textOnly.ThinkingLevels)
+	// effort.supported=false states the model accepts no thinking levels: a
+	// stated-empty set (pointer to empty), even when a level flag contradicts
+	// it (issue #73).
+	if textOnly.ThinkingLevels == nil || len(*textOnly.ThinkingLevels) != 0 {
+		t.Fatalf("gated effort must state an empty level set, got %v", textOnly.ThinkingLevels)
 	}
 
 	// An object present WITHOUT a verdict ({}, {"supported":null}) states
@@ -84,6 +95,31 @@ func TestParseModelsResponseAnthropicVendorFields(t *testing.T) {
 	// A bare ID with nothing stated yields no capabilities at all.
 	if models["claude-plain"].capabilities != nil {
 		t.Fatalf("expected nil capabilities for bare model, got %+v", models["claude-plain"].capabilities)
+	}
+}
+
+// The Anthropic effort gate maps in both directions (issue #73): supported
+// false states the model accepts no thinking levels (stated-empty: pointer to
+// an empty slice, never nil), supported true with per-level flags states that
+// set, and no effort key states nothing.
+func TestParseModelsResponseAnthropicEffortStatedEmpty(t *testing.T) {
+	models, _, _, err := parseModelsResponse([]byte(`{"data":[
+	  {"id":"stated-none","capabilities":{"effort":{"supported":false,"high":{"supported":true}}}},
+	  {"id":"stated-set","capabilities":{"effort":{"supported":true,"high":{"supported":true}}}},
+	  {"id":"unstated","capabilities":{"image_input":{"supported":true}}}
+	]}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if e := models["stated-none"].capabilities; e == nil || e.ThinkingLevels == nil || len(*e.ThinkingLevels) != 0 {
+		t.Errorf("effort.supported=false must state an empty level set, got %+v", e)
+	}
+	if e := models["stated-set"].capabilities; e == nil || e.ThinkingLevels == nil ||
+		joinedLevels(e.ThinkingLevels) != "high" {
+		t.Errorf("effort.supported=true must state the level set, got %+v", e)
+	}
+	if e := models["unstated"].capabilities; e == nil || e.ThinkingLevels != nil {
+		t.Errorf("absent effort must leave levels unset, got %+v", e)
 	}
 }
 
@@ -201,7 +237,7 @@ func TestParseOpenRouterModelsResponseMapping(t *testing.T) {
 	}
 	// Canonical scale order, "none" dropped (request-level decision), unknown
 	// names like "ultra" ignored.
-	if got := strings.Join(rich.ThinkingLevels, ","); got != "low,high,xhigh" {
+	if got := joinedLevels(rich.ThinkingLevels); got != "low,high,xhigh" {
 		t.Errorf("supported_efforts mapped to %q, want low,high,xhigh", got)
 	}
 
@@ -262,7 +298,7 @@ func TestReasoningObjectAloneDoesNotAssertSupport(t *testing.T) {
 	if caps == nil || caps.Reasoning == nil || !*caps.Reasoning {
 		t.Fatalf("supported_efforts must imply reasoning, got %+v", caps)
 	}
-	if got := strings.Join(caps.ThinkingLevels, ","); got != "medium,high" {
+	if got := joinedLevels(caps.ThinkingLevels); got != "medium,high" {
 		t.Errorf("levels = %q, want medium,high", got)
 	}
 }
@@ -441,7 +477,7 @@ virtual_keys:
 	if src := opus.CapSources.Source("context_window"); src == nil || src.Kind != config.SourceDiscovery {
 		t.Fatalf("context_window provenance = %+v, want discovery", src)
 	}
-	if got := strings.Join(opus.Capabilities.ThinkingLevels, ","); got != "low,medium,high" {
+	if got := joinedLevels(opus.Capabilities.ThinkingLevels); got != "low,medium,high" {
 		t.Errorf("discovered effort levels = %q, want low,medium,high", got)
 	}
 	if src := opus.CapSources.Source("thinking_levels"); src == nil || src.Kind != config.SourceDiscovery {
@@ -608,7 +644,7 @@ func TestParseModelsResponseAnthropicCapabilitiesNotCrossMapped(t *testing.T) {
 		caps.Reasoning == nil || !*caps.Reasoning {
 		t.Fatalf("Anthropic-shaped capabilities regressed: %+v", caps)
 	}
-	if got := strings.Join(caps.ThinkingLevels, ","); got != "high" {
+	if got := joinedLevels(caps.ThinkingLevels); got != "high" {
 		t.Errorf("effort levels = %q, want high (Anthropic effort wire only)", got)
 	}
 	// The Mistral/xAI decoders must not read anything out of an Anthropic
@@ -653,7 +689,7 @@ func TestParseModelsResponseDeepSeekCapabilityFields(t *testing.T) {
 	}
 	// canonicalThinkingLevels re-orders onto the canonical scale: high < max.
 	if e := models["effort-shuffled"].capabilities; e == nil ||
-		strings.Join(e.ThinkingLevels, ",") != "high,max" {
+		joinedLevels(e.ThinkingLevels) != "high,max" {
 		t.Errorf("supported_levels must map in canonical scale order, got %+v", e)
 	}
 	// Foreign values degrade the field only: a non-array supported_levels and
@@ -721,7 +757,7 @@ func TestParseModelsResponseEffortKeyCollisionLastWriterWins(t *testing.T) {
 	}
 	// Anthropic's capabilities.effort would state ["max"]; the top-level
 	// DeepSeek effort block runs later and overwrites with ["high"].
-	if got := strings.Join(caps.ThinkingLevels, ","); got != "high" {
+	if got := joinedLevels(caps.ThinkingLevels); got != "high" {
 		t.Errorf("ThinkingLevels = %q, want high (top-level effort is the last writer)", got)
 	}
 }
@@ -764,7 +800,7 @@ func TestParseModelsResponseXAICapabilities(t *testing.T) {
 	}
 	// Canonical scale order: low < medium < high < xhigh, whatever order the
 	// vendor listed them in.
-	if got := strings.Join(r.ThinkingLevels, ","); got != "low,medium,high,xhigh" {
+	if got := joinedLevels(r.ThinkingLevels); got != "low,medium,high,xhigh" {
 		t.Errorf("reasoning_effort levels = %q, want low,medium,high,xhigh", got)
 	}
 	// default_reasoning_effort is a default, not a stated set.
@@ -980,7 +1016,7 @@ func TestParseModelsResponseDeepSeekShape(t *testing.T) {
 	if chat.Vision == nil || *chat.Vision {
 		t.Errorf("input_modalities [\"text\"] must state vision=false, got %+v", chat.Vision)
 	}
-	if got := strings.Join(chat.ThinkingLevels, ","); got != "high,max" {
+	if got := joinedLevels(chat.ThinkingLevels); got != "high,max" {
 		t.Errorf("supported_levels = %q, want high,max", got)
 	}
 	if reasoner := models["deepseek-reasoner"].capabilities; reasoner == nil ||
