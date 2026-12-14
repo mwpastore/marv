@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"strings"
 )
 
 // geminiDroppedRequestFields are the OpenAI Chat Completions request fields the
@@ -84,11 +86,22 @@ func GeminiToolCallFingerprint(name, arguments string) string {
 // insignificant whitespace and key order do not change the fingerprint. The
 // input is returned unchanged when it does not parse or re-marshal.
 func canonicalGeminiArguments(arguments string) string {
-	var v any
-	if json.Unmarshal([]byte(arguments), &v) != nil {
+	// UseNumber keeps integer literals exact: the default any-decode rounds
+	// every JSON number through float64, which would collide distinct values
+	// beyond 2^53 (e.g. snowflake IDs) and defeat the fingerprint.
+	dec := json.NewDecoder(strings.NewReader(arguments))
+	dec.UseNumber()
+	var val any
+	if dec.Decode(&val) != nil {
 		return arguments
 	}
-	out, err := marshalNoEscapeHTML(v)
+	// Trailing content after the first value means this is not a single JSON
+	// document; keep the raw-string fallback rather than canonicalizing a
+	// prefix of something else.
+	if _, err := dec.Token(); err != io.EOF {
+		return arguments
+	}
+	out, err := marshalNoEscapeHTML(val)
 	if err != nil {
 		return arguments
 	}

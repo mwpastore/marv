@@ -306,4 +306,21 @@ func TestGeminiToolCallFingerprintCanonicalizesArguments(t *testing.T) {
 	if GeminiToolCallFingerprint("f", `not json`) == GeminiToolCallFingerprint("f", `not json!`) {
 		t.Fatal("different unparseable arguments must not collide")
 	}
+	// Integer literals beyond float64 precision must not collapse onto each
+	// other (json.Unmarshal into any would round both to the same float64).
+	if GeminiToolCallFingerprint("f", `{"id":9007199254740993}`) == GeminiToolCallFingerprint("f", `{"id":9007199254740992}`) {
+		t.Fatal("distinct large integers must not fingerprint identically")
+	}
+	// Number literals keep their exact value across whitespace and key order.
+	if GeminiToolCallFingerprint("f", `{"id":9007199254740993}`) != GeminiToolCallFingerprint("f", `{ "id": 9007199254740993 }`) {
+		t.Fatal("large integers must survive canonicalization")
+	}
+	// Trailing content after a JSON value is not canonicalized: it hashes raw,
+	// so only byte-identical inputs match.
+	if GeminiToolCallFingerprint("f", `{"a":2} trailing`) != GeminiToolCallFingerprint("f", `{"a":2} trailing`) {
+		t.Fatal("identical trailing-content inputs must match")
+	}
+	if GeminiToolCallFingerprint("f", `{"a":2} trailing`) == GeminiToolCallFingerprint("f", `{"a":2}trailing`) {
+		t.Fatal("trailing content must fall back to the raw string, not be canonicalized")
+	}
 }

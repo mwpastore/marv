@@ -295,7 +295,7 @@ providers:
 // Issue #105: Gemini may split a tool call's ID, function and signature across
 // SSE deltas (measured Gemini puts the ID and signature on the same first
 // delta, but a split must not lose the signature). The recorder pairs a
-// signature-only delta with the last-seen tool-call ID of the stream and stores
+// signature-only delta with the pending call at the delta's index and stores
 // the pair once the stream reports its finish_reason (or ends with [DONE]),
 // fingerprinted by the accumulated function name and arguments.
 func TestGeminiSignatureRecorderPairsSplitDeltas(t *testing.T) {
@@ -365,8 +365,11 @@ func TestGeminiSignatureRecorderInterleavedParallelToolCalls(t *testing.T) {
 	r := &geminiSignatureRecorder{store: st, providerID: "google", virtualKeyID: "vk-open"}
 	// Call 0 opens with ID, name, an arguments prefix and its signature…
 	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read","arguments":"{\"p\":"},"extra_content":{"google":{"thought_signature":"SIG-A"}}}]}}]}`))
-	// …call 1 interleaves on its own index, with its own signature…
-	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"list","arguments":"{\"d\":"},"extra_content":{"google":{"thought_signature":"SIG-B"}}}]}}]}`))
+	// …call 1 interleaves on its own index, ID and function first…
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"list","arguments":"{\"d\":"}}]}}]}`))
+	// …call 1's signature then arrives in a standalone delta on the same index,
+	// after another call's ID delta — it must attach to call 1, not call 0.
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"extra_content":{"google":{"thought_signature":"SIG-B"}}}]}}]}`))
 	// …then each call's arguments complete on its own index.
 	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.go\"}"}}]}}]}`))
 	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"/tmp\"}"}}]}}]}`))
