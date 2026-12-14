@@ -141,7 +141,8 @@ type ModelView struct {
 
 	// CapabilitySources says which layer set each known capability: the
 	// embedded table (with its rule and source URL), provider
-	// default_capabilities, discovery, or per-model config.
+	// default_capabilities, discovery, per-model config, or learned
+	// (request-time proof).
 	CapabilitySources config.CapabilityProvenance `json:"capability_sources,omitempty"`
 	// CapabilitiesFrom is virtual-model only: the canonical target from which
 	// this virtual model inherits capabilities.

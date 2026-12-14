@@ -2,11 +2,14 @@ package proxy
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mwpastore/marv/internal/config"
 )
 
 // responseOutput decodes a Response object and returns its text and function calls.
@@ -132,16 +135,109 @@ func TestResponsesMissingEndpointRetriedAsChatCompletions(t *testing.T) {
 		t.Fatalf("the fallback was used although the primary can serve the request (%d hits)", n)
 	}
 
-	// A request that needs the Responses API itself is never sent in another form, and
-	// still asks for the route whatever is remembered: it moves on to a candidate that
-	// serves it.
-	post(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"web_search"}]}`, "good/m", responsesPath)
-	post(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"custom","name":"c"}]}`, "good/m", responsesPath)
-	post(`{"model":"virtual/nores-first","input":"hi","store":true}`, "good/m", responsesPath)
+	// A request that needs the Responses API itself is never sent in another form:
+	// while the learned negative is live the target is pruned before dispatch (the
+	// route is never asked) and the request moves on to a candidate that serves it.
+	post(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"web_search"}]}`, "good/m")
+	post(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"custom","name":"c"}]}`, "good/m")
+	post(`{"model":"virtual/nores-first","input":"hi","store":true}`, "good/m")
 
-	// Once the memory lapses the route is asked for again, so an upgraded server is noticed.
-	h.server.responsesMissing.Store("nores/m", time.Now().Add(-time.Second))
+	// Once the memory lapses the route is asked for again in both directions, so an
+	// upgraded server is noticed: a translatable request retries the route, and a
+	// route-needing request is no longer pruned.
+	h.server.catalog.NoteResponsesMissingForTest("nores", "m", time.Now().Add(-time.Second))
 	post(`{"model":"nores/m","input":"hi"}`, "nores/m", responsesPath, "/v1/chat/completions")
+	// That request proved the route missing again and re-learned the negative, so
+	// lapse the memory once more before checking the route-needing direction.
+	h.server.catalog.NoteResponsesMissingForTest("nores", "m", time.Now().Add(-time.Second))
+	h.nores.resetPaths()
+	status, hdr, resp := h.post(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"web_search"}]}`)
+	if status != http.StatusOK || hdr.Get("X-Marv-Model") != "good/m" {
+		t.Fatalf("expired: status=%d model=%q body=%s", status, hdr.Get("X-Marv-Model"), resp)
+	}
+	if got := h.nores.pathsSeen(); !slices.Equal(got, []string{responsesPath}) {
+		t.Fatalf("expired: a route-needing request must ask the route again, upstream paths = %v", got)
+	}
+}
+
+// A live learned negative prunes a request that needs the Responses API before
+// dispatch: the target is never asked for the route, the decision record's
+// capability_rejections names the `learned` source, and the learned value is
+// dashboard-visible through the catalog but absent from the client-facing
+// /v1/models capabilities.
+func TestLearnedResponsesNegativePrunesAndStaysOffModelsList(t *testing.T) {
+	h := newResponsesHarness(t)
+	h.nores.serveChat.Store(true)
+	// Establish the learned negative on the existing proof: 404 on the route,
+	// then the same request served as Chat Completions.
+	if status, hdr, _ := h.post(`{"model":"virtual/nores-first","input":"hi"}`); status != http.StatusOK || hdr.Get("X-Marv-Model") != "nores/m" {
+		t.Fatalf("proof request: status=%d model=%q", status, hdr.Get("X-Marv-Model"))
+	}
+
+	// The catalog (and through it the dashboard accessors) reads the learned
+	// negative with `learned` provenance.
+	e, ok := h.server.catalog.Get("nores/m")
+	if !ok || e.Capabilities == nil || e.Capabilities.ResponsesAPI == nil || *e.Capabilities.ResponsesAPI {
+		t.Fatalf("catalog must read the learned negative for nores/m, got %+v", e)
+	}
+	if s := e.CapSources.Source("responses_api"); s == nil || s.Kind != config.SourceLearned || s.Note == "" {
+		t.Fatalf("learned provenance must carry the learned kind and an operator-facing note, got %+v", s)
+	}
+
+	// A request that needs the Responses API is pruned from nores/m before
+	// dispatch and lands on the fallback that serves the route.
+	h.nores.resetPaths()
+	h.good.resetPaths()
+	status, hdr, body := h.post(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"web_search"}]}`)
+	if status != http.StatusOK || hdr.Get("X-Marv-Model") != "good/m" {
+		t.Fatalf("status=%d model=%q body=%s", status, hdr.Get("X-Marv-Model"), body)
+	}
+	if got := h.nores.pathsSeen(); len(got) != 0 {
+		t.Fatalf("a learned negative must prune the target pre-dispatch, nores upstream paths = %v", got)
+	}
+	rec := h.lastRecord()
+	found := false
+	for _, cr := range rec.CapabilityRejections {
+		if cr.Target == "nores/m" && cr.Field == "responses_api" {
+			if cr.Source == nil || cr.Source.Kind != config.SourceLearned {
+				t.Fatalf("capability_rejections entry must name the learned source, got %+v", cr.Source)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("decision record must carry the learned rejection, got %+v", rec.CapabilityRejections)
+	}
+
+	// The client-facing listing never shows the learned value: nores/m is listed,
+	// and because the learned overlay was its only capability, marv_capabilities
+	// is omitted entirely rather than published as an empty object.
+	resp, err := http.Get(h.url + "/v1/models")
+	if err != nil {
+		t.Fatalf("get /v1/models: %v", err)
+	}
+	defer resp.Body.Close()
+	var listing struct {
+		Data []map[string]any `json:"data"`
+	}
+	b, _ := io.ReadAll(resp.Body)
+	if err := json.Unmarshal(b, &listing); err != nil {
+		t.Fatalf("decode /v1/models: %v (%s)", err, b)
+	}
+	listed := false
+	for _, m := range listing.Data {
+		id, _ := m["id"].(string)
+		if id != "nores/m" {
+			continue
+		}
+		listed = true
+		if caps, ok := m["marv_capabilities"]; ok {
+			t.Fatalf("a learned-only responses_api must omit marv_capabilities entirely, got %v", caps)
+		}
+	}
+	if !listed {
+		t.Fatalf("nores/m must still be listed, /v1/models = %s", b)
+	}
 }
 
 // When the Chat Completions retry fails too, nothing is learned and its answer is

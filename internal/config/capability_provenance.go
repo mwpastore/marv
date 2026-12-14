@@ -16,6 +16,12 @@ const (
 	SourceDiscovery CapabilitySourceKind = "discovery"
 	// SourceModelConfig is providers.<id>.models.<model>.capabilities.
 	SourceModelConfig CapabilitySourceKind = "model_config"
+	// SourceLearned is knowledge learned at request time from a live server
+	// (today only the negative responses_api: a 404/405 from /v1/responses
+	// followed by the same request served as Chat Completions). It is held by
+	// the catalog as a read-time overlay with a 10-minute TTL, never written
+	// into config or discovery state, and is never published in /v1/models.
+	SourceLearned CapabilitySourceKind = "learned"
 )
 
 // CapabilitySource records where one capability value came from. A later
@@ -31,6 +37,10 @@ type CapabilitySource struct {
 	// upstream ID: the embedded table looked up a `known_as` hint rather than
 	// the deployment's own name (the Kind stays SourceEmbeddedTable).
 	Via string `json:"via,omitempty"`
+	// Note is an operator-facing explanation of the value (the dashboard and
+	// decision record show it; it is never sent to clients). The learned kind
+	// uses it; it never names the provider or upstream model.
+	Note string `json:"note,omitempty"`
 }
 
 // CapabilityProvenance maps a capability field name (its YAML key, e.g.

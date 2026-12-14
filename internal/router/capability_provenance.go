@@ -13,8 +13,8 @@ const maxCapabilityRejections = 32
 
 // CapabilityRejection is one target a capability check dropped while routing a
 // request, with where the failing value came from. Operator-facing only (the
-// decision record): Source can name an embedded-table rule, which for an
-// aliased model reveals the upstream model ID.
+// decision record): Source can name an embedded-table rule or carry a learned
+// note, which for an aliased model can reveal the upstream model ID.
 type CapabilityRejection struct {
 	Target string                   `json:"target"`
 	Field  string                   `json:"field"`

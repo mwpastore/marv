@@ -40,6 +40,11 @@ func clientSourceNote(field string, src *config.CapabilitySource) string {
 		return fmt.Sprintf(" (%s is set in marv's config)", field)
 	case config.SourceDiscovery:
 		return fmt.Sprintf(" (%s was discovered from the upstream server)", field)
+	case config.SourceLearned:
+		// Fixed client-facing suffix, like the table's: the full Source.Note (the
+		// proof description) stays on Source for operator surfaces (dashboard,
+		// decision record) and is never echoed to clients.
+		return fmt.Sprintf(" (%s was learned at request time; marv will ask the route again)", field)
 	default:
 		return ""
 	}
