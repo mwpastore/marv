@@ -2,6 +2,8 @@ package dialect
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 )
 
@@ -59,6 +61,20 @@ func ScrubGeminiRequestFields(body []byte) ([]byte, []string) {
 	return out, dropped
 }
 
+// GeminiToolCallFingerprint returns a stable fingerprint of a tool call's
+// function name and arguments. The thought-signature store keeps it with each
+// signature it records (issue #105): a restore whose call carries a different
+// fingerprint — a client that reused the tool-call ID for a different call
+// within the TTL — is a miss and takes the placeholder, so a signature is never
+// attached to a call Gemini did not issue it for. It hashes the two strings as
+// they appear on the wire, so a client that re-serializes the arguments
+// differently also gets a miss — which falls back to the placeholder exactly as
+// an unknown call does, never a new failure mode.
+func GeminiToolCallFingerprint(name, arguments string) string {
+	sum := sha256.Sum256([]byte(name + "\x1e" + arguments))
+	return hex.EncodeToString(sum[:])
+}
+
 // GeminiSkipThoughtSignature is the placeholder Gemini documents for a function
 // call whose real thought signature is not available (history written by
 // another model, or by a client that dropped the field). Gemini accepts it in
@@ -89,15 +105,18 @@ func (s GeminiThoughtSignatureStats) Total() int { return s.Restored + s.Placeho
 // routed here from another model never had one. When lookup returns a real
 // signature for the message's first tool-call ID — one the proxy recorded from
 // an earlier Gemini answer — that signature is written instead; otherwise the
-// placeholder GeminiSkipThoughtSignature is added. A nil lookup always takes
-// the placeholder. A signature the client did send is left alone.
+// placeholder GeminiSkipThoughtSignature is added. lookup receives the call's
+// ID and the fingerprint of its function name and arguments
+// (GeminiToolCallFingerprint), so an implementation can reject a recorded
+// signature whose call no longer matches. A nil lookup always takes the
+// placeholder. A signature the client did send is left alone.
 //
 // It returns the body to send and how many messages were signed, split into
 // restored and placeholdered. The body is returned unchanged (the same slice)
 // when nothing was signed or when it is not a request this function
 // understands. Every value it does not touch is kept byte for byte; only the
 // key order of the objects it rewrites changes.
-func EnsureGeminiThoughtSignatures(body []byte, lookup func(toolCallID string) (string, bool)) ([]byte, GeminiThoughtSignatureStats) {
+func EnsureGeminiThoughtSignatures(body []byte, lookup func(toolCallID, fingerprint string) (string, bool)) ([]byte, GeminiThoughtSignatureStats) {
 	var top map[string]json.RawMessage
 	if json.Unmarshal(body, &top) != nil {
 		return body, GeminiThoughtSignatureStats{}
@@ -146,7 +165,7 @@ const (
 // when it has one, else the placeholder — or geminiSigNone when the message is
 // not an assistant message with tool calls, already carries a signature there,
 // or is not shaped as expected.
-func geminiSignFirstToolCall(raw json.RawMessage, lookup func(toolCallID string) (string, bool)) (json.RawMessage, int) {
+func geminiSignFirstToolCall(raw json.RawMessage, lookup func(toolCallID, fingerprint string) (string, bool)) (json.RawMessage, int) {
 	var msg map[string]json.RawMessage
 	if json.Unmarshal(raw, &msg) != nil {
 		return nil, geminiSigNone
@@ -182,13 +201,22 @@ func geminiSignFirstToolCall(raw json.RawMessage, lookup func(toolCallID string)
 	}
 	// A real signature recorded from an earlier Gemini answer wins over the
 	// placeholder; only the FIRST tool call's ID is looked up, which is the one
-	// Gemini validates (the signature rides on the first call of a turn).
+	// Gemini validates (the signature rides on the first call of a turn). The
+	// call's function name and arguments travel with the ID as a fingerprint, so
+	// a stored signature for a different call under the same ID is a miss.
 	source := geminiSigPlaceholder
 	sig = GeminiSkipThoughtSignature
 	if lookup != nil {
 		var id string
 		if rawID, present := call["id"]; present && json.Unmarshal(rawID, &id) == nil && id != "" {
-			if real, ok := lookup(id); ok && real != "" {
+			var fn struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			}
+			if rawFn, present := call["function"]; present {
+				_ = json.Unmarshal(rawFn, &fn)
+			}
+			if real, ok := lookup(id, GeminiToolCallFingerprint(fn.Name, fn.Arguments)); ok && real != "" {
 				sig, source = real, geminiSigRestored
 			}
 		}

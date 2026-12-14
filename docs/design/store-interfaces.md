@@ -4,7 +4,7 @@
 
 ## 1. What the code does today
 
-`internal/store` holds four memory-only interfaces. Its package comment says the interfaces are shaped so "a persistent or shared backend could be slotted in later without touching their call sites". Reading the call sites shows that is not true for three of the four.
+`internal/store` holds five memory-only interfaces. Its package comment says the interfaces are shaped so "a persistent or shared backend could be slotted in later without touching their call sites". Reading the call sites shows that is not true for four of the five (`ThoughtSignatureStore` was added after this review; its Get runs on the request path like the sessions and Responses-state stores).
 
 | Store | Callers | How it is called | Problem for a network backend |
 |---|---|---|---|

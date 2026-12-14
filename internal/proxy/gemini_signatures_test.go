@@ -14,6 +14,7 @@ import (
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/dialect"
 	"github.com/mwpastore/marv/internal/router"
+	"github.com/mwpastore/marv/internal/store"
 	"github.com/mwpastore/marv/internal/telemetry"
 )
 
@@ -80,7 +81,10 @@ func (g *geminiSigServer) handle(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		// The signature rides on the FIRST tool_calls delta of the turn; later
 		// deltas carry no signature (measured Gemini behaviour, issue #105).
-		fmt.Fprintf(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"index\":0,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"},\"extra_content\":{\"google\":{\"thought_signature\":%q}}}]},\"finish_reason\":\"tool_calls\"}]}\n\n", callID, sig)
+		// The arguments match toolTurn below: the recorded entry is fingerprinted
+		// by the call's function name and arguments, and a later turn restores it
+		// only for the same call.
+		fmt.Fprintf(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"index\":0,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},\"extra_content\":{\"google\":{\"thought_signature\":%q}}}]},\"finish_reason\":\"tool_calls\"}]}\n\n", callID, sig)
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	default:
 		w.Header().Set("Content-Type", "application/json")
@@ -255,5 +259,110 @@ providers:
 	post("/v1/chat/completions", toolTurn("google/gemini-4-neon", "call_unknown"), "vk-open")
 	if got := g1.sent(); !strings.Contains(got, placeholder) {
 		t.Fatalf("an unknown tool call must fall back to the placeholder, got %s", got)
+	}
+
+	// A client that reuses a tool-call ID within the TTL for a DIFFERENT call
+	// (different function arguments here) gets the placeholder: the recorded
+	// fingerprint must match the call being restored.
+	g1.set("tool", "call_fp", "SIG-FP")
+	post("/v1/chat/completions", fmt.Sprintf(userTurn, "google/gemini-4-neon"), "vk-open")
+	g1.set("text", "", "vk-open")
+	post("/v1/chat/completions", `{"model":"google/gemini-4-neon","messages":[
+		{"role":"user","content":"weather in Paris?"},
+		{"role":"assistant","tool_calls":[{"id":"call_fp","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Rome\"}"}}]},
+		{"role":"tool","tool_call_id":"call_fp","content":"18C"}]}`, "vk-open")
+	if got := g1.sent(); !strings.Contains(got, placeholder) || strings.Contains(got, "SIG-FP") {
+		t.Fatalf("a reused tool-call ID with different arguments must fall back to the placeholder, got %s", got)
+	}
+
+	// A non-gemini upstream neither records nor restores: the signature on the
+	// plain provider's answer is not stored, and a tool-call ID recorded under
+	// the google provider is neither restored as a signature nor signed with the
+	// placeholder on a plain request.
+	before := rt.ThoughtSignatures().Len()
+	plain.set("tool", "call_plain", "SIG-PLAIN")
+	post("/v1/chat/completions", fmt.Sprintf(userTurn, "plain/plain-model"), "vk-open")
+	if after := rt.ThoughtSignatures().Len(); after != before {
+		t.Fatalf("a non-gemini upstream must not record signatures: Len %d -> %d", before, after)
+	}
+	plain.set("text", "", "vk-open")
+	post("/v1/chat/completions", toolTurn("plain/plain-model", "call_real"), "vk-open")
+	if got := plain.sent(); strings.Contains(got, "SIG-REAL-1") || strings.Contains(got, placeholder) {
+		t.Fatalf("a plain upstream must see neither the google signature nor the placeholder, got %s", got)
+	}
+}
+
+// Issue #105: Gemini may split a tool call's ID, function and signature across
+// SSE deltas (measured Gemini puts the ID and signature on the same first
+// delta, but a split must not lose the signature). The recorder pairs a
+// signature-only delta with the last-seen tool-call ID of the stream and stores
+// the pair once the stream reports its finish_reason (or ends with [DONE]),
+// fingerprinted by the accumulated function name and arguments.
+func TestGeminiSignatureRecorderPairsSplitDeltas(t *testing.T) {
+	st := store.NewMemoryThoughtSignatures(0, 0)
+	r := &geminiSignatureRecorder{store: st, providerID: "google", virtualKeyID: "vk-open"}
+
+	// First delta: ID and function, no signature yet.
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_split","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}}]}`))
+	if st.Len() != 0 {
+		t.Fatalf("nothing may be recorded before the signature arrives, Len=%d", st.Len())
+	}
+	// Later delta: the signature, with neither ID nor function.
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"extra_content":{"google":{"thought_signature":"SIG-SPLIT"}}}]}}]}`))
+	if st.Len() != 0 {
+		t.Fatalf("nothing may be recorded before the stream finishes, Len=%d", st.Len())
+	}
+	// The finish chunk completes the pair.
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`))
+	sig, ok := r.lookup("call_split", dialect.GeminiToolCallFingerprint("get_weather", `{"city":"Paris"}`))
+	if !ok || sig != "SIG-SPLIT" {
+		t.Fatalf("split deltas must pair the ID with the signature: %q, %v", sig, ok)
+	}
+	// A client that reuses the ID for a different call is a miss (placeholder).
+	if _, ok := r.lookup("call_split", dialect.GeminiToolCallFingerprint("get_weather", `{"city":"Rome"}`)); ok {
+		t.Fatal("a reused tool-call ID with different arguments must be a miss")
+	}
+
+	// [DONE] also completes the pair, via the raw-line passthrough entry point.
+	r2 := &geminiSignatureRecorder{store: st, providerID: "google", virtualKeyID: "vk-open"}
+	r2.sseData([]byte(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_done","function":{"name":"f","arguments":"{}"},"extra_content":{"google":{"thought_signature":"SIG-DONE"}}}]}}]}`))
+	r2.sseLine([]byte("data: [DONE]\n\n"))
+	if sig, ok := r2.lookup("call_done", dialect.GeminiToolCallFingerprint("f", "{}")); !ok || sig != "SIG-DONE" {
+		t.Fatalf("[DONE] must complete the pending pair: %q, %v", sig, ok)
+	}
+}
+
+// Issue #105: a nil recorder is safe on every method — it records and answers
+// nothing — so the non-gemini path (which never builds one) needs no guards.
+func TestNilGeminiSignatureRecorderRecordsAndAnswersNothing(t *testing.T) {
+	var r *geminiSignatureRecorder
+	if sig, ok := r.lookup("call_1", "fp"); sig != "" || ok {
+		t.Fatalf("nil recorder lookup: %q, %v", sig, ok)
+	}
+	r.body([]byte(`{"choices":[{"message":{"tool_calls":[{"id":"c","function":{"name":"f","arguments":"{}"},"extra_content":{"google":{"thought_signature":"S"}}}]}}]}`))
+	r.sseData([]byte(`{"choices":[{"delta":{"tool_calls":[{"id":"c","extra_content":{"google":{"thought_signature":"S"}}}]}}]}`))
+	r.sseLine([]byte("data: [DONE]\n\n"))
+}
+
+// Issue #105: a recorder is built only for a gemini-engine target on the OpenAI
+// Chat Completions path, and only when the router holds a thought-signature
+// store; every other resolved target gets nil, which records and restores
+// nothing.
+func TestNewGeminiSignatureRecorderNil(t *testing.T) {
+	s := &Server{} // no router: ThoughtSignatures() is nil
+	gemini := router.ResolvedTarget{
+		ProviderID:  "google",
+		ProviderCfg: &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Engine: config.EngineGemini}},
+	}
+	openaiPath := dialect.EndpointPath(dialect.OpenAI)
+	if rec := s.newGeminiSignatureRecorder(gemini, openaiPath, "vk-open"); rec != nil {
+		t.Fatalf("a router with no thought-signature store must yield nil, got %+v", rec)
+	}
+	other := router.ResolvedTarget{ProviderID: "openai", ProviderCfg: &config.ProviderConfig{}}
+	if rec := s.newGeminiSignatureRecorder(other, openaiPath, "vk-open"); rec != nil {
+		t.Fatalf("a non-gemini-engine target must yield nil, got %+v", rec)
+	}
+	if rec := s.newGeminiSignatureRecorder(gemini, "/v1/responses", "vk-open"); rec != nil {
+		t.Fatalf("a non-OpenAI path must yield nil, got %+v", rec)
 	}
 }

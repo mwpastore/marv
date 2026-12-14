@@ -16,6 +16,16 @@ type ThoughtSignatureKey struct {
 	ToolCallID   string
 }
 
+// ThoughtSignatureValue is what one store entry holds: the thought signature
+// Gemini issued for a tool call, plus a fingerprint of that call's function
+// name and arguments. Within the TTL a client could reuse a tool-call ID for a
+// different call; a lookup whose fingerprint differs is then a miss, so a
+// stale signature is never attached to a call Gemini did not issue it for.
+type ThoughtSignatureValue struct {
+	Signature   string
+	Fingerprint string
+}
+
 // ThoughtSignatureStore maps a tool-call ID to the thought signature the
 // Gemini-engine upstream issued for it, so a later turn of the same conversation
 // can echo the real signature back instead of the
@@ -25,8 +35,8 @@ type ThoughtSignatureKey struct {
 // from the Set: Get never returns an expired entry, and an entry that is gone
 // is not an error for the caller — the request falls back to the placeholder.
 type ThoughtSignatureStore interface {
-	Get(key ThoughtSignatureKey) (string, bool)
-	Set(key ThoughtSignatureKey, signature string)
+	Get(key ThoughtSignatureKey) (ThoughtSignatureValue, bool)
+	Set(key ThoughtSignatureKey, val ThoughtSignatureValue)
 	Len() int
 }
 
@@ -40,7 +50,7 @@ const (
 
 type thoughtSignatureEntry struct {
 	key ThoughtSignatureKey
-	sig string
+	val ThoughtSignatureValue
 	at  time.Time
 }
 
@@ -74,36 +84,36 @@ func NewMemoryThoughtSignatures(maxEntries int, ttl time.Duration) *MemoryThough
 	}
 }
 
-func (s *MemoryThoughtSignatures) Get(key ThoughtSignatureKey) (string, bool) {
+func (s *MemoryThoughtSignatures) Get(key ThoughtSignatureKey) (ThoughtSignatureValue, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	elem, ok := s.items[key]
 	if !ok {
-		return "", false
+		return ThoughtSignatureValue{}, false
 	}
 	ent := elem.Value.(*thoughtSignatureEntry)
 	if s.now().Sub(ent.at) > s.ttl {
 		s.ll.Remove(elem)
 		delete(s.items, key)
-		return "", false
+		return ThoughtSignatureValue{}, false
 	}
 	s.ll.MoveToFront(elem)
-	return ent.sig, true
+	return ent.val, true
 }
 
-func (s *MemoryThoughtSignatures) Set(key ThoughtSignatureKey, signature string) {
+func (s *MemoryThoughtSignatures) Set(key ThoughtSignatureKey, val ThoughtSignatureValue) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if elem, ok := s.items[key]; ok {
 		ent := elem.Value.(*thoughtSignatureEntry)
-		ent.sig = signature
+		ent.val = val
 		ent.at = s.now()
 		s.ll.MoveToFront(elem)
 		return
 	}
-	s.items[key] = s.ll.PushFront(&thoughtSignatureEntry{key: key, sig: signature, at: s.now()})
+	s.items[key] = s.ll.PushFront(&thoughtSignatureEntry{key: key, val: val, at: s.now()})
 	for s.ll.Len() > s.maxEntries {
 		oldest := s.ll.Back()
 		if oldest == nil {

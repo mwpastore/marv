@@ -130,9 +130,14 @@ func TestEnsureGeminiThoughtSignaturesRestoresRealSignature(t *testing.T) {
 		{"role":"tool","tool_call_id":"call_1","content":"ok"}]}`)
 
 	// Hit: the real signature replaces the placeholder on the first call only.
+	// The lookup also receives the fingerprint of the first call's function name
+	// and arguments, so a stored signature for a different call under the same
+	// ID can be rejected.
 	var asked []string
-	lookup := func(id string) (string, bool) {
+	var askedFP []string
+	lookup := func(id, fp string) (string, bool) {
 		asked = append(asked, id)
+		askedFP = append(askedFP, fp)
 		if id == "call_1" {
 			return "REALSIG", true
 		}
@@ -145,13 +150,16 @@ func TestEnsureGeminiThoughtSignaturesRestoresRealSignature(t *testing.T) {
 	if len(asked) != 1 || asked[0] != "call_1" {
 		t.Fatalf("only the first tool call's ID may be looked up, got %v", asked)
 	}
+	if len(askedFP) != 1 || askedFP[0] != GeminiToolCallFingerprint("f", "{}") {
+		t.Fatalf("the lookup must receive the first call's function fingerprint, got %v", askedFP)
+	}
 	sigs := geminiToolCallSignatures(t, out)
 	if len(sigs) != 1 || sigs[0][0] != "REALSIG" || sigs[0][1] != "" {
 		t.Fatalf("first call must carry the real signature and the second none, got %v", sigs)
 	}
 
 	// Miss: the placeholder is added, unchanged from the no-lookup behaviour.
-	out, stats = EnsureGeminiThoughtSignatures(body, func(string) (string, bool) { return "", false })
+	out, stats = EnsureGeminiThoughtSignatures(body, func(string, string) (string, bool) { return "", false })
 	if stats.Restored != 0 || stats.Placeholder != 1 {
 		t.Fatalf("expected 1 placeholder on a miss, got %+v", stats)
 	}
@@ -161,14 +169,14 @@ func TestEnsureGeminiThoughtSignaturesRestoresRealSignature(t *testing.T) {
 	}
 
 	// A hit whose signature is empty counts as a miss.
-	_, stats = EnsureGeminiThoughtSignatures(body, func(string) (string, bool) { return "", true })
+	_, stats = EnsureGeminiThoughtSignatures(body, func(string, string) (string, bool) { return "", true })
 	if stats.Restored != 0 || stats.Placeholder != 1 {
 		t.Fatalf("an empty signature must fall back to the placeholder, got %+v", stats)
 	}
 
 	// A signature needing JSON escaping is written as valid, un-HTML-escaped JSON.
 	raw := `a"b<c>&d`
-	out, stats = EnsureGeminiThoughtSignatures(body, func(string) (string, bool) { return raw, true })
+	out, stats = EnsureGeminiThoughtSignatures(body, func(string, string) (string, bool) { return raw, true })
 	if stats.Restored != 1 {
 		t.Fatalf("expected 1 restored, got %+v", stats)
 	}
@@ -184,7 +192,7 @@ func TestEnsureGeminiThoughtSignaturesRestoresRealSignature(t *testing.T) {
 	idless := []byte(`{"model":"m","messages":[{"role":"assistant","tool_calls":[
 		{"type":"function","function":{"name":"f","arguments":"{}"}}]}]}`)
 	called := false
-	_, stats = EnsureGeminiThoughtSignatures(idless, func(string) (string, bool) { called = true; return "X", true })
+	_, stats = EnsureGeminiThoughtSignatures(idless, func(string, string) (string, bool) { called = true; return "X", true })
 	if called || stats.Restored != 0 || stats.Placeholder != 1 {
 		t.Fatalf("an ID-less tool call must take the placeholder without a lookup, called=%v stats=%+v", called, stats)
 	}

@@ -604,7 +604,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					"request_id", reqID, "model", cand.CanonicalID, "fields", strings.Join(dropped, ","))
 			}
 			sigRec = s.newGeminiSignatureRecorder(cand, upstreamPath, auth.VirtualKeyID)
-			var lookup func(toolCallID string) (string, bool)
+			var lookup func(toolCallID, fingerprint string) (string, bool)
 			if sigRec != nil {
 				lookup = sigRec.lookup
 			}
