@@ -68,6 +68,12 @@ providers:
       - "claude-*-5-5"
     models:
       claude-opus-5-5:
+        # Identity hint: the embedded table and the dialect name rules run
+        # under this model ID (here the same name; typically a private
+        # deployment name pointing at a real model). Explicit capabilities
+        # below still win, and on a local provider the hint never supplies
+        # token limits (they are dropped as a set, by design).
+        known_as: claude-opus-5-5
         capabilities:
           vision: true
           tools: true

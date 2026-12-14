@@ -83,6 +83,7 @@ func (c *Config) Clone() *Config {
 					}
 					pc.Models[mk] = &ModelOverrideCfg{
 						Capabilities: cloneCapabilities(mv.Capabilities),
+						KnownAs:      mv.KnownAs,
 					}
 				}
 			}

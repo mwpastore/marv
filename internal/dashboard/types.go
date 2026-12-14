@@ -256,11 +256,13 @@ type ModelCapabilityGap struct {
 }
 
 // TableAttr is a capability attribute whose value came from the embedded
-// capability table, with the rule that matched and its source URL.
+// capability table, with the rule that matched, its source URL and (when the
+// lookup ran under a known_as hint instead of the upstream ID) that hint.
 type TableAttr struct {
 	Name string `json:"name"`
 	Rule string `json:"rule"`
 	URL  string `json:"url,omitempty"`
+	Via  string `json:"via,omitempty"`
 }
 
 // ModelMetrics aggregates live Prometheus counters/histograms for one upstream model.

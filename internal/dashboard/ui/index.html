@@ -205,6 +205,7 @@ const SOURCE_LABELS = {
 function sourceTitle(s) {
   if (!s) return "source not recorded";
   let t = "from " + (SOURCE_LABELS[s.source] || s.source);
+  if (s.via) t += " via known_as " + s.via;
   if (s.rule) t += " (rule " + s.rule + ")";
   if (s.url) t += " — " + s.url;
   return t;
@@ -513,10 +514,10 @@ function renderGaps() {
     html += "</td><td>";
     const ta = m.table_attrs || [];
     for (const a of ta) {
-      html += '<span class="badge meta" title="' + esc("embedded table rule " + a.rule + (a.url ? " — " + a.url : "")) + '">' +
-        esc(a.name) + " from table</span> ";
+      html += '<span class="badge meta" title="' + esc("embedded table rule " + a.rule + (a.via ? " via known_as " + a.via : "") + (a.url ? " — " + a.url : "")) + '">' +
+        esc(a.name) + (a.via ? " from table via known_as" : " from table") + "</span> ";
     }
-    if (ta.length) html += '<div class="reason">rule <code>' + esc(ta[0].rule) + "</code>" + sourceLink(ta[0].url) + "</div>";
+    if (ta.length) html += '<div class="reason">rule <code>' + esc(ta[0].rule) + "</code>" + (ta[0].via ? " via known_as <code>" + esc(ta[0].via) + "</code>" : "") + sourceLink(ta[0].url) + "</div>";
     html += "</td></tr>";
   }
   html += "</table>";

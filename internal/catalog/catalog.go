@@ -63,6 +63,13 @@ type ModelEntry struct {
 	// resolveCaps). Operator-facing only: never serialize it to clients.
 	CapSources config.CapabilityProvenance `json:"capability_sources,omitempty"`
 
+	// KnownAs is the known_as identity hint this entry resolved under (the
+	// model name the config declares this deployment really is; empty when the
+	// entry's config names carry no hint). It drives the embedded-table lookup
+	// and the dialect name rules. Operator-facing only: never serialize it to
+	// clients (/v1/models goes through the modelObject whitelist).
+	KnownAs string `json:"known_as,omitempty"`
+
 	// CapabilitiesFrom is the canonical `<provider>/<model>` target from which a
 	// virtual model inherits capabilities (empty for real models). Operator-facing
 	// only: never serialize it to /v1/models clients.
@@ -149,11 +156,12 @@ type Catalog struct {
 	logger    *slog.Logger
 	providers map[string]*providerRuntime
 
-	rebuildMu sync.Mutex // serializes rebuildEntries so overlapping polls cannot publish a stale table
-	mu        sync.RWMutex
-	models    map[string]*ModelEntry // canonical `<provider>/<model>` -> entry
-	ready     bool
-	capWarned sync.Map // deduplicates warnings when a VM capabilities override exceeds an inherited token limit
+	rebuildMu     sync.Mutex // serializes rebuildEntries so overlapping polls cannot publish a stale table
+	mu            sync.RWMutex
+	models        map[string]*ModelEntry // canonical `<provider>/<model>` -> entry
+	ready         bool
+	capWarned     sync.Map // deduplicates warnings when a VM capabilities override exceeds an inherited token limit
+	knownAsWarned sync.Map // deduplicates warnings when a known_as hint matches no embedded-table rule
 }
 
 // New initializes a Catalog from a validated Config.
@@ -1545,6 +1553,8 @@ func (c *Catalog) rebuildEntries() {
 			_, referenced := refModels[uid]
 			if exposed || referenced {
 				caps, capSrc := resolveCaps(pr.cfg, uid, uid, dm.capabilities)
+				knownAs := knownAsFor(pr.cfg, uid)
+				c.warnKnownAsNoRule(id, uid, knownAs, pr.cfg)
 				canon := id + "/" + uid
 				next[canon] = &ModelEntry{
 					ID:           canon,
@@ -1556,6 +1566,7 @@ func (c *Catalog) rebuildEntries() {
 					StatusReason: pReason,
 					Capabilities: caps,
 					CapSources:   capSrc,
+					KnownAs:      knownAs,
 					LastChecked:  pChecked,
 				}
 			}
@@ -1580,6 +1591,8 @@ func (c *Catalog) rebuildEntries() {
 			switch len(hits) {
 			case 0:
 				caps, capSrc := resolveCaps(pr.cfg, a.as, "", nil)
+				knownAs := knownAsFor(pr.cfg, a.as)
+				c.warnKnownAsNoRule(id, a.as, knownAs, pr.cfg)
 				status := StatusUnhealthy
 				reason := fmt.Sprintf("no upstream model matched alias %q", a.raw)
 				if pStatus == StatusUnknown {
@@ -1599,11 +1612,14 @@ func (c *Catalog) rebuildEntries() {
 					StatusReason: reason,
 					Capabilities: caps,
 					CapSources:   capSrc,
+					KnownAs:      knownAs,
 					LastChecked:  pChecked,
 				}
 			case 1:
 				dm := hits[0]
 				caps, capSrc := resolveCaps(pr.cfg, a.as, dm.upstreamID, dm.capabilities)
+				knownAs := knownAsFor(pr.cfg, a.as)
+				c.warnKnownAsNoRule(id, a.as, knownAs, pr.cfg)
 				next[canon] = &ModelEntry{
 					ID:           canon,
 					Provider:     id,
@@ -1614,6 +1630,7 @@ func (c *Catalog) rebuildEntries() {
 					StatusReason: pReason,
 					Capabilities: caps,
 					CapSources:   capSrc,
+					KnownAs:      knownAs,
 					LastChecked:  pChecked,
 				}
 			default:
@@ -1622,6 +1639,8 @@ func (c *Catalog) rebuildEntries() {
 					names[i] = h.upstreamID
 				}
 				caps, capSrc := resolveCaps(pr.cfg, a.as, hits[0].upstreamID, hits[0].capabilities)
+				knownAs := knownAsFor(pr.cfg, a.as)
+				c.warnKnownAsNoRule(id, a.as, knownAs, pr.cfg)
 				next[canon] = &ModelEntry{
 					ID:           canon,
 					Provider:     id,
@@ -1632,6 +1651,7 @@ func (c *Catalog) rebuildEntries() {
 					StatusReason: fmt.Sprintf("alias %q collided across multiple models: %s", a.raw, strings.Join(names, ", ")),
 					Capabilities: caps,
 					CapSources:   capSrc,
+					KnownAs:      knownAs,
 					LastChecked:  pChecked,
 				}
 			}
@@ -1654,6 +1674,8 @@ func (c *Catalog) rebuildEntries() {
 				reason = fmt.Sprintf("model %q not listed in provider /v1/models", modelName)
 			}
 			caps, capSrc := resolveCaps(pr.cfg, modelName, modelName, nil)
+			knownAs := knownAsFor(pr.cfg, modelName)
+			c.warnKnownAsNoRule(id, modelName, knownAs, pr.cfg)
 			next[canon] = &ModelEntry{
 				ID:           canon,
 				Provider:     id,
@@ -1664,6 +1686,7 @@ func (c *Catalog) rebuildEntries() {
 				StatusReason: reason,
 				Capabilities: caps,
 				CapSources:   capSrc,
+				KnownAs:      knownAs,
 				LastChecked:  pChecked,
 			}
 		}
@@ -1839,12 +1862,15 @@ func (c *Catalog) resolveCapsOnlyRealTarget(canonicalID string) *ModelEntry {
 	}
 	pr.mu.RUnlock()
 	caps, prov := resolveCaps(pr.cfg, ref.Model, ref.Model, discovered)
+	knownAs := knownAsFor(pr.cfg, ref.Model)
+	c.warnKnownAsNoRule(ref.Provider, ref.Model, knownAs, pr.cfg)
 	return &ModelEntry{
 		ID:           canonicalID,
 		Provider:     ref.Provider,
 		UpstreamID:   ref.Model,
 		Capabilities: caps,
 		CapSources:   prov,
+		KnownAs:      knownAs,
 	}
 }
 
@@ -1877,6 +1903,28 @@ func (c *Catalog) warnVirtualCapOverrides(vmID, targetID string, inherited, over
 	checkLimit("context_window", override.ContextWindow, inherited.ContextWindow)
 	checkLimit("max_input_tokens", override.MaxInputTokens, inherited.MaxInputTokens)
 	checkLimit("max_output_tokens", override.MaxOutputTokens, inherited.MaxOutputTokens)
+}
+
+// warnKnownAsNoRule logs at most once per (provider, model name, hint) when a
+// known_as hint matches no embedded-table rule, so a typo'd hint does not
+// silently disable the table for that model (capability checks then just fail
+// open on the unknown fields). A typo'd `models.<name>` KEY is inert without
+// warning — same as an explicit capabilities block today, out of scope.
+func (c *Catalog) warnKnownAsNoRule(providerID, modelName, hint string, pCfg *config.ProviderConfig) {
+	if c.logger == nil || hint == "" || pCfg == nil || !pCfg.UseEmbeddedCapabilities() {
+		return
+	}
+	if _, src := lookupEmbeddedCapabilities(hint); src.Kind == config.SourceEmbeddedTable {
+		return
+	}
+	key := providerID + "|" + modelName + "|" + hint
+	if _, loaded := c.knownAsWarned.LoadOrStore(key, struct{}{}); !loaded {
+		c.logger.Warn("known_as hint matches no embedded capability table rule; table lookup skipped for this model (fail-open on unknown fields)",
+			"provider", providerID,
+			"model", modelName,
+			"known_as", hint,
+		)
+	}
 }
 
 // resolveVirtualCaps merges a virtual model's inherited target capabilities with
@@ -2013,10 +2061,39 @@ func mergedVariantOverrides(pCfg *config.ProviderConfig, modelName string) *conf
 	return out
 }
 
+// knownAsFor resolves the known_as identity hint for modelName, mirroring
+// mergedVariantOverrides' chain walk (outermost variant base down to modelName)
+// so a hint set on the base is inherited by its variants and an inner (more
+// specific) entry's hint overrides it. Entries absent or without a hint
+// contribute nothing; the innermost non-empty hint wins, and "" means no hint.
+func knownAsFor(pCfg *config.ProviderConfig, modelName string) string {
+	if pCfg == nil || pCfg.Models == nil {
+		return ""
+	}
+	var chain []string
+	for cur := modelName; ; {
+		chain = append(chain, cur)
+		base, ok := splitVariantSuffix(cur)
+		if !ok {
+			break
+		}
+		cur = base
+	}
+	var hint string
+	for i := len(chain) - 1; i >= 0; i-- {
+		if m, ok := pCfg.Models[chain[i]]; ok && m != nil && m.KnownAs != "" {
+			hint = m.KnownAs
+		}
+	}
+	return hint
+}
+
 // resolveCaps merges a model's capabilities (lowest -> highest): the embedded
 // table, provider default_capabilities, runtime discovery, per-model overrides.
 //
-// The embedded table is looked up by upstreamID only. modelName is the name the
+// The embedded table is looked up by upstreamID only, unless modelName's config
+// chain declares a known_as hint: the hint then REPLACES the lookup key (no
+// fallback to upstreamID on a table miss). modelName is the name the
 // model is exposed as, which for an alias is an arbitrary operator-chosen label
 // (often a familiar model name pointed at a different local model), so it says
 // nothing about what the model is; pass "" when the upstream is not known.
@@ -2036,8 +2113,16 @@ func resolveCaps(pCfg *config.ProviderConfig, modelName, upstreamID string, disc
 
 	var embedded *config.Capabilities
 	var tableSrc config.CapabilitySource
-	if upstreamID != "" && pCfg.UseEmbeddedCapabilities() {
-		embedded, tableSrc = lookupEmbeddedCapabilities(upstreamID)
+	tableID := upstreamID
+	hint := knownAsFor(pCfg, modelName)
+	if hint != "" {
+		tableID = hint
+	}
+	if tableID != "" && pCfg.UseEmbeddedCapabilities() {
+		embedded, tableSrc = lookupEmbeddedCapabilities(tableID)
+		if hint != "" && tableSrc.Kind == config.SourceEmbeddedTable {
+			tableSrc.Via = hint
+		}
 	}
 	if embedded != nil && (pCfg.Local || hasTokenLimit(pCfg.DefaultCapabilities) || hasTokenLimit(discovered) || hasTokenLimit(override)) {
 		embedded.ContextWindow, embedded.MaxInputTokens, embedded.MaxOutputTokens = nil, nil, nil

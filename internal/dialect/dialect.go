@@ -114,6 +114,13 @@ type RequestOptions struct {
 	// OutputLimitField is "max_tokens" or "max_completion_tokens" for an
 	// OpenAI upstream.
 	OutputLimitField string
+	// KnownAs is the model the target really is, from the catalog entry's
+	// known_as config hint (a deployment whose upstream ID carries no model
+	// name). The three name-based request-form rules run against it instead of
+	// the raw upstream ID; the outgoing model field, telemetry and any
+	// model-field rewrite still carry the real deployment ID. Empty means
+	// unknown: the name rules see the model as given.
+	KnownAs string
 	// StructuredOutputs says whether the upstream model enforces a JSON schema on
 	// its answer. Only a translated TypeSafe request reads it: true sends the
 	// schema; false and nil (unknown) leave it out and rely on the prompt.
@@ -137,6 +144,17 @@ const (
 	outputLimitMaxCompletionTokens = "max_completion_tokens"
 )
 
+// identityFor returns the model name the name-based request-form rules should
+// see: the known_as hint when the config declares one, otherwise the model as
+// given. It only redirects those rules; callers must never send it upstream as
+// the model field.
+func (o *RequestOptions) identityFor(model string) string {
+	if o.KnownAs != "" {
+		return o.KnownAs
+	}
+	return model
+}
+
 // thinkingFormFor resolves the thinking form for an Anthropic upstream model:
 // the declared form when there is one, otherwise the model-name rule.
 func (o *RequestOptions) thinkingFormFor(model string) string {
@@ -144,7 +162,7 @@ func (o *RequestOptions) thinkingFormFor(model string) string {
 	case thinkingFormAdaptive, thinkingFormManual, thinkingFormNone:
 		return o.ThinkingForm
 	}
-	if usesAdaptiveThinking(model) {
+	if usesAdaptiveThinking(o.identityFor(model)) {
 		return thinkingFormAdaptive
 	}
 	return thinkingFormManual
@@ -156,7 +174,7 @@ func (o *RequestOptions) dropsSamplingParams(model string) bool {
 	if o.SamplingParams != nil {
 		return !*o.SamplingParams
 	}
-	return rejectsSamplingParams(model)
+	return rejectsSamplingParams(o.identityFor(model))
 }
 
 // takesMaxCompletionTokens reports whether an OpenAI upstream model takes
@@ -168,7 +186,7 @@ func (o *RequestOptions) takesMaxCompletionTokens(model string) bool {
 	case outputLimitMaxTokens:
 		return false
 	}
-	return UsesMaxCompletionTokens(model)
+	return UsesMaxCompletionTokens(o.identityFor(model))
 }
 
 func (o *RequestOptions) orEmpty() *RequestOptions {

@@ -18,7 +18,7 @@ func capabilityRejectionsBytes(crs []CapabilityRejection) int {
 	for _, cr := range crs {
 		n += len(cr.Target) + len(cr.Field) + len(cr.Detail) + 64
 		if cr.Source != nil {
-			n += len(cr.Source.Kind) + len(cr.Source.Rule) + len(cr.Source.URL) + 32
+			n += len(cr.Source.Kind) + len(cr.Source.Rule) + len(cr.Source.URL) + len(cr.Source.Via) + 32
 		}
 	}
 	return n

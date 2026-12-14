@@ -88,6 +88,9 @@ func Validate(cfg *Config) error {
 				continue
 			}
 			errs = append(errs, ValidateCapabilities(fmt.Sprintf("provider %q: models.%s.capabilities", id, m), mv.Capabilities)...)
+			if knownAsHasGlobChars(mv.KnownAs) {
+				errs = append(errs, fmt.Errorf("provider %q: models.%s: known_as %q must be a literal model id, not a glob (no * ? [ ] { } characters)", id, m, mv.KnownAs))
+			}
 		}
 		ep := p.Endpoint
 		if ep.Engine != "" && ep.Engine != EngineLlamaCpp && ep.Engine != EngineVLLM && ep.Engine != EngineOllaya && ep.Engine != EngineGemini {
@@ -407,6 +410,15 @@ const (
 	// MaxDashboardSessionTTL is the longest permitted dashboard.session_ttl (7d).
 	MaxDashboardSessionTTL = 7 * 24 * time.Hour
 )
+
+// knownAsHasGlobChars reports whether s carries glob metacharacters. known_as
+// is a literal model id, never a pattern (passthrough entries and alias matches
+// are the glob-bearing config fields), so a metacharacter is a typo worth
+// rejecting. The character set matches catalog.isGlobPattern, which config must
+// not import; keep the two in sync.
+func knownAsHasGlobChars(s string) bool {
+	return strings.ContainsAny(s, "*?[]{}")
+}
 
 // ValidateCapabilityLevels validates the configured thinking_levels set:
 // every entry must name a canonical thinking level (see internal/thinking for

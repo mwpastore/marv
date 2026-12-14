@@ -19,3 +19,23 @@ func TestRingBufferAccountsForCapabilityRejections(t *testing.T) {
 		t.Fatalf("capability rejections not counted: %d vs %d", estimateRecordBytes(with), estimateRecordBytes(base))
 	}
 }
+
+// The ring-buffer byte estimate must count a provenance source's Via field
+// (the known_as hint), not just Kind/Rule/URL: two otherwise-identical
+// rejections differing only in Via must size differently.
+func TestRingBufferCountsCapabilitySourceVia(t *testing.T) {
+	base := DecisionRecord{RequestID: "req"}
+	rejection := func(via string) CapabilityRejection {
+		return CapabilityRejection{
+			Target: "oai/m", Field: "vision", Detail: "d",
+			Source: &config.CapabilitySource{Kind: config.SourceEmbeddedTable, Rule: "m", Via: via},
+		}
+	}
+	noVia := base
+	noVia.CapabilityRejections = []CapabilityRejection{rejection("")}
+	withVia := base
+	withVia.CapabilityRejections = []CapabilityRejection{rejection(strings.Repeat("v", 100))}
+	if estimateRecordBytes(withVia) <= estimateRecordBytes(noVia) {
+		t.Fatalf("Via not counted in size estimate: %d vs %d", estimateRecordBytes(withVia), estimateRecordBytes(noVia))
+	}
+}
