@@ -268,6 +268,14 @@ type AliasRule struct {
 
 type ModelOverrideCfg struct {
 	Capabilities *Capabilities `yaml:"capabilities"`
+	// KnownAs names the model a deployment really is, for deployments whose
+	// upstream ID carries no model name (an Azure deployment, a gateway alias,
+	// a privately named fine-tune). It drives the embedded capability table
+	// lookup and the dialect name-based request-form rules; explicit
+	// declarations (capabilities, or default_capabilities) still win, and it
+	// never replaces the outgoing model name or is serialized to clients.
+	// Empty (the default) means unset: the upstream ID is used as-is.
+	KnownAs string `yaml:"known_as,omitempty" json:"known_as,omitempty"`
 }
 
 // Capabilities uses pointer fields so unknown (nil) is distinct from false/0,

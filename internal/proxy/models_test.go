@@ -652,7 +652,8 @@ virtual_providers:
 			t.Errorf("%s: marv_capabilities present=%v, want %v (body=%s)", id, hasCaps, wantHasCaps, body)
 		}
 		// Never leak operator-only provenance or backing target IDs to /v1/models clients.
-		for _, forbidden := range []string{"capabilities_from", "marv_capabilities_from", "capability_sources"} {
+		// (No "via": it only appears nested inside provenance objects, never top-level.)
+		for _, forbidden := range []string{"capabilities_from", "marv_capabilities_from", "capability_sources", "known_as"} {
 			if _, leaked := m[forbidden]; leaked {
 				t.Errorf("%s: leaked operator field %q in /v1/models response", id, forbidden)
 			}

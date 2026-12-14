@@ -352,8 +352,14 @@ func (s *session) run(ctx context.Context, e *catalog.ModelEntry) *observations 
 		st, body, _ = s.chat(ctx, map[string]any{f: 1, "messages": []any{map[string]any{"role": "user", "content": "Count to ten."}}})
 		honoured[f] = st == http.StatusOK && usage(body, "completion_tokens") == 1
 	}
+	// The baseline is the rule marv will actually send, which follows the known_as
+	// hint when the entry carries one (mirroring dialect.identityFor).
+	ruleName := s.model
+	if e.KnownAs != "" {
+		ruleName = e.KnownAs
+	}
 	rule := config.OutputLimitMaxTokens
-	if dialect.UsesMaxCompletionTokens(s.model) {
+	if dialect.UsesMaxCompletionTokens(ruleName) {
 		rule = config.OutputLimitMaxCompletionTokens
 	}
 	cur := ""

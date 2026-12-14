@@ -1400,13 +1400,16 @@ func copySafeResponseHeaders(dst, src http.Header) {
 // upstream's.
 func (s *Server) requestOptionsFor(canonicalID string) *dialect.RequestOptions {
 	opts := &dialect.RequestOptions{}
-	if e, ok := s.catalog.Get(canonicalID); ok && e != nil && e.Capabilities != nil {
-		c := e.Capabilities
-		opts.ThinkingLevels = c.ThinkingLevels
-		opts.ThinkingForm = c.ThinkingForm
-		opts.SamplingParams = c.SamplingParams
-		opts.OutputLimitField = c.OutputLimitField
-		opts.StructuredOutputs = c.StructuredOutputs
+	if e, ok := s.catalog.Get(canonicalID); ok && e != nil {
+		opts.KnownAs = e.KnownAs
+		if e.Capabilities != nil {
+			c := e.Capabilities
+			opts.ThinkingLevels = c.ThinkingLevels
+			opts.ThinkingForm = c.ThinkingForm
+			opts.SamplingParams = c.SamplingParams
+			opts.OutputLimitField = c.OutputLimitField
+			opts.StructuredOutputs = c.StructuredOutputs
+		}
 	}
 	return opts
 }

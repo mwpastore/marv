@@ -7,9 +7,10 @@ import "github.com/mwpastore/marv/internal/config"
 // manual-config-only. A nil caps pointer reports all 8 attributes as missing.
 // The request-form fields (thinking_form, sampling_params, output_limit_field)
 // and the Responses API fields (responses_api, hosted_tools) are never gaps:
-// the former fall back to a model-name rule, and the latter only matter to
-// providers that serve /v1/responses, where unknown is found out at request
-// time.
+// the former have two fallbacks — the model-name rule, run against the
+// known_as identity hint when the deployment declares one — and the latter
+// only matter to providers that serve /v1/responses, where unknown is found
+// out at request time.
 func missingCapabilities(engine string, caps *config.Capabilities) []AttrGap {
 	// A model known to have no reasoning support cannot declare thinking levels,
 	// so a gap there would be un-clearable noise: only flag it when reasoning is
@@ -61,7 +62,7 @@ func tableFilledCapabilities(src config.CapabilityProvenance) []TableAttr {
 	var out []TableAttr
 	for _, name := range config.CapabilityFields {
 		if s, ok := src[name]; ok && s.Kind == config.SourceEmbeddedTable {
-			out = append(out, TableAttr{Name: name, Rule: s.Rule, URL: s.URL})
+			out = append(out, TableAttr{Name: name, Rule: s.Rule, URL: s.URL, Via: s.Via})
 		}
 	}
 	return out

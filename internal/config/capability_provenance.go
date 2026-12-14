@@ -27,6 +27,10 @@ type CapabilitySource struct {
 	Rule string `json:"rule,omitempty"`
 	// URL is the citation for the value (the table rule's `source:`).
 	URL string `json:"url,omitempty"`
+	// Via names a model whose identity the lookup ran under instead of the
+	// upstream ID: the embedded table looked up a `known_as` hint rather than
+	// the deployment's own name (the Kind stays SourceEmbeddedTable).
+	Via string `json:"via,omitempty"`
 }
 
 // CapabilityProvenance maps a capability field name (its YAML key, e.g.
