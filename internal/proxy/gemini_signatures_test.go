@@ -1,0 +1,259 @@
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/mwpastore/marv/internal/catalog"
+	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/dialect"
+	"github.com/mwpastore/marv/internal/router"
+	"github.com/mwpastore/marv/internal/telemetry"
+)
+
+// geminiSigServer is a fake gemini-engine OpenAI-compat upstream whose answer
+// the test switches between a plain text completion, a non-streaming tool call
+// and a streaming tool-call SSE, each tool call carrying a thought signature.
+type geminiSigServer struct {
+	srv  *httptest.Server
+	mu   sync.Mutex
+	last string // the last chat-completions request marv sent, as "path body"
+	mode string // "text" (default), "tool" or "sse"
+	id   string // tool-call ID the mode's answer carries
+	sig  string // thought signature the mode's answer carries
+}
+
+func newGeminiSigServer(t *testing.T) *geminiSigServer {
+	g := &geminiSigServer{}
+	g.srv = httptest.NewServer(http.HandlerFunc(g.handle))
+	t.Cleanup(g.srv.Close)
+	return g
+}
+
+func (g *geminiSigServer) set(mode, callID, sig string) {
+	g.mu.Lock()
+	g.mode, g.id, g.sig = mode, callID, sig
+	g.mu.Unlock()
+}
+
+func (g *geminiSigServer) sent() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.last
+}
+
+func (g *geminiSigServer) handle(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.URL.Path, "/v1/models") {
+		w.Write([]byte(`{"data":[{"id":"models/gemini-4-neon"},{"id":"plain-model"}]}`))
+		return
+	}
+	if r.URL.Path == "/v1beta/models" {
+		w.Write([]byte(`{"models":[]}`))
+		return
+	}
+	if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+		// Like Gemini, no Responses API: marv retries as Chat Completions.
+		http.NotFound(w, r)
+		return
+	}
+	b, _ := io.ReadAll(r.Body)
+	g.mu.Lock()
+	g.last = r.URL.Path + " " + string(b)
+	mode, callID, sig := g.mode, g.id, g.sig
+	g.mu.Unlock()
+	switch mode {
+	case "tool":
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"c","object":"chat.completion","created":1,"model":"m",
+			"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
+				{"id":%q,"type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"},
+				 "extra_content":{"google":{"thought_signature":%q}}}]},
+			 "finish_reason":"tool_calls"}],
+			"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`, callID, sig)
+	case "sse":
+		w.Header().Set("Content-Type", "text/event-stream")
+		// The signature rides on the FIRST tool_calls delta of the turn; later
+		// deltas carry no signature (measured Gemini behaviour, issue #105).
+		fmt.Fprintf(w, "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"index\":0,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"},\"extra_content\":{\"google\":{\"thought_signature\":%q}}}]},\"finish_reason\":\"tool_calls\"}]}\n\n", callID, sig)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"c","object":"chat.completion","created":1,"model":"m",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"18C and sunny."},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+	}
+}
+
+// Issue #105: marv remembers the real thought signature a gemini-engine
+// upstream returns with a tool call — on a non-streaming body, a passthrough
+// SSE stream and a translated SSE stream alike — and restores it on a later
+// turn instead of the placeholder. Signatures are scoped per (provider,
+// virtual key): one provider's or one tenant's signature is never attached to
+// another's request, and a miss falls back to the placeholder.
+func TestGeminiThoughtSignaturePreservation(t *testing.T) {
+	g1, g2, plain := newGeminiSigServer(t), newGeminiSigServer(t), newGeminiSigServer(t)
+
+	cfg, err := config.Load([]byte(`
+version: 2
+server:
+  allow_anonymous: true
+virtual_keys:
+  open:
+    name: Open
+    key: vk-open
+  narrow:
+    name: Narrow
+    key: vk-narrow
+providers:
+  google:
+    endpoint:
+      engine: gemini
+      base_url: `+g1.srv.URL+`/v1beta/openai
+    keys: ["g-key"]
+    passthrough: ["gemini-4-neon"]
+  google2:
+    endpoint:
+      engine: gemini
+      base_url: `+g2.srv.URL+`/v1beta/openai
+    keys: ["g2-key"]
+    passthrough: ["gemini-4-neon"]
+  plain:
+    endpoint:
+      base_url: `+plain.srv.URL+`
+    keys: ["p-key"]
+    passthrough: ["plain-model"]
+`), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("config load: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	srv := httptest.NewServer(New(rt, cat, telemetry.New(cfg.Telemetry, nil)).DataHandler())
+	defer srv.Close()
+
+	post := func(path, body, bearer string) string {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("build %s: %v", path, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("post %s: %v", path, err)
+		}
+		out, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d: %s", path, resp.StatusCode, out)
+		}
+		return string(out)
+	}
+	placeholder := `"thought_signature":"` + dialect.GeminiSkipThoughtSignature + `"`
+	restored := func(sig string) func(string) {
+		return func(got string) {
+			t.Helper()
+			if !strings.Contains(got, `"thought_signature":"`+sig+`"`) {
+				t.Fatalf("expected the real signature %q, got %s", sig, got)
+			}
+			if strings.Contains(got, placeholder) {
+				t.Fatalf("a real signature must replace the placeholder, got %s", got)
+			}
+		}
+	}
+	userTurn := `{"model":"%s","messages":[{"role":"user","content":"weather in Paris?"}]}`
+	toolTurn := func(model, callID string) string {
+		return `{"model":"` + model + `","messages":[
+			{"role":"user","content":"weather in Paris?"},
+			{"role":"assistant","tool_calls":[{"id":"` + callID + `","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+			{"role":"tool","tool_call_id":"` + callID + `","content":"18C"}]}`
+	}
+
+	// Non-streaming passthrough: the signature on the answer's tool call is
+	// recorded and restored on the next turn.
+	g1.set("tool", "call_real", "SIG-REAL-1")
+	post("/v1/chat/completions", fmt.Sprintf(userTurn, "google/gemini-4-neon"), "vk-open")
+	g1.set("text", "", "vk-open")
+	post("/v1/chat/completions", toolTurn("google/gemini-4-neon", "call_real"), "vk-open")
+	restored("SIG-REAL-1")(g1.sent())
+
+	// Passthrough SSE: the signature on the first tool_calls delta is recorded.
+	g1.set("sse", "call_stream", "SIG-STREAM-1")
+	post("/v1/chat/completions", `{"model":"google/gemini-4-neon","stream":true,"messages":[{"role":"user","content":"weather in Paris?"}]}`, "vk-open")
+	g1.set("text", "", "vk-open")
+	post("/v1/chat/completions", toolTurn("google/gemini-4-neon", "call_stream"), "vk-open")
+	restored("SIG-STREAM-1")(g1.sent())
+
+	// Translated SSE (Anthropic client): recorded from the upstream OpenAI
+	// chunks before translation, restored on the next translated turn.
+	g1.set("sse", "call_anth", "SIG-ANTH-1")
+	post("/v1/messages", `{"model":"google/gemini-4-neon","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"weather in Paris?"}]}`, "vk-open")
+	g1.set("text", "", "vk-open")
+	post("/v1/messages", `{"model":"google/gemini-4-neon","max_tokens":100,
+		"tools":[{"name":"get_weather","input_schema":{"type":"object"}}],
+		"messages":[{"role":"user","content":"weather in Paris?"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"call_anth","name":"get_weather","input":{"city":"Paris"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_anth","content":"18C"}]}]}`, "vk-open")
+	restored("SIG-ANTH-1")(g1.sent())
+
+	// Translated non-streaming (Anthropic client) records too.
+	g1.set("tool", "call_x", "SIG-X")
+	post("/v1/messages", `{"model":"google/gemini-4-neon","max_tokens":100,"messages":[{"role":"user","content":"weather in Paris?"}]}`, "vk-open")
+	g1.set("text", "", "vk-open")
+	post("/v1/messages", `{"model":"google/gemini-4-neon","max_tokens":100,
+		"tools":[{"name":"get_weather","input_schema":{"type":"object"}}],
+		"messages":[{"role":"user","content":"weather in Paris?"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"call_x","name":"get_weather","input":{"city":"Paris"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_x","content":"18C"}]}]}`, "vk-open")
+	restored("SIG-X")(g1.sent())
+
+	// Cross-provider scoping: a signature recorded for google2 is never attached
+	// to a google request, even for the same tool-call ID; google falls back to
+	// the placeholder.
+	g2.set("tool", "shared-id", "SIG-G2")
+	post("/v1/chat/completions", fmt.Sprintf(userTurn, "google2/gemini-4-neon"), "vk-open")
+	g1.set("text", "", "vk-open")
+	post("/v1/chat/completions", toolTurn("google/gemini-4-neon", "shared-id"), "vk-open")
+	if got := g1.sent(); !strings.Contains(got, placeholder) || strings.Contains(got, "SIG-G2") {
+		t.Fatalf("another provider's signature must not be restored, got %s", got)
+	}
+	// The recording provider still restores its own.
+	g2.set("text", "", "vk-open")
+	post("/v1/chat/completions", toolTurn("google2/gemini-4-neon", "shared-id"), "vk-open")
+	restored("SIG-G2")(g2.sent())
+
+	// Cross-virtual-key scoping: a signature recorded under one virtual key is
+	// never attached to a request made under another, on the same provider.
+	g1.set("tool", "vk-id", "SIG-VK1")
+	post("/v1/chat/completions", fmt.Sprintf(userTurn, "google/gemini-4-neon"), "vk-open")
+	g1.set("text", "", "vk-open")
+	post("/v1/chat/completions", toolTurn("google/gemini-4-neon", "vk-id"), "vk-narrow")
+	if got := g1.sent(); !strings.Contains(got, placeholder) || strings.Contains(got, "SIG-VK1") {
+		t.Fatalf("another virtual key's signature must not be restored, got %s", got)
+	}
+	post("/v1/chat/completions", toolTurn("google/gemini-4-neon", "vk-id"), "vk-open")
+	restored("SIG-VK1")(g1.sent())
+
+	// A tool call ID marv never saw takes the placeholder, as before.
+	g1.set("text", "", "vk-open")
+	post("/v1/chat/completions", toolTurn("google/gemini-4-neon", "call_unknown"), "vk-open")
+	if got := g1.sent(); !strings.Contains(got, placeholder) {
+		t.Fatalf("an unknown tool call must fall back to the placeholder, got %s", got)
+	}
+}

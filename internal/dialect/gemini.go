@@ -65,6 +65,19 @@ func ScrubGeminiRequestFields(body []byte) ([]byte, []string) {
 // place of a signature and skips validation for that call.
 const GeminiSkipThoughtSignature = "skip_thought_signature_validator"
 
+// GeminiThoughtSignatureStats counts the assistant messages whose first tool
+// call EnsureGeminiThoughtSignatures signed.
+type GeminiThoughtSignatureStats struct {
+	// Restored counts messages signed with a real signature the lookup returned.
+	Restored int
+	// Placeholder counts messages signed with GeminiSkipThoughtSignature because
+	// the lookup had no signature for the tool call.
+	Placeholder int
+}
+
+// Total is the number of messages signed, restored or placeholdered.
+func (s GeminiThoughtSignatureStats) Total() int { return s.Restored + s.Placeholder }
+
 // EnsureGeminiThoughtSignatures makes an OpenAI Chat Completions request
 // acceptable to the Gemini API's OpenAI-compatibility layer, which rejects a
 // conversation with 400 when the first tool call of an assistant message has
@@ -73,103 +86,135 @@ const GeminiSkipThoughtSignature = "skip_thought_signature_validator"
 // Gemini returns that signature with the tool call, but it survives only if
 // the client echoes extra_content back. Cross-dialect translation has nowhere
 // to carry it, many OpenAI clients drop unknown fields, and a conversation
-// routed here from another model never had one. For each such message the
-// placeholder GeminiSkipThoughtSignature is added; a signature the client did
-// send is left alone.
+// routed here from another model never had one. When lookup returns a real
+// signature for the message's first tool-call ID — one the proxy recorded from
+// an earlier Gemini answer — that signature is written instead; otherwise the
+// placeholder GeminiSkipThoughtSignature is added. A nil lookup always takes
+// the placeholder. A signature the client did send is left alone.
 //
-// It returns the body to send and how many placeholders were added. The body
-// is returned unchanged (the same slice) when nothing was added or when it is
-// not a request this function understands. Every value it does not touch is
-// kept byte for byte; only the key order of the objects it rewrites changes.
-func EnsureGeminiThoughtSignatures(body []byte) ([]byte, int) {
+// It returns the body to send and how many messages were signed, split into
+// restored and placeholdered. The body is returned unchanged (the same slice)
+// when nothing was signed or when it is not a request this function
+// understands. Every value it does not touch is kept byte for byte; only the
+// key order of the objects it rewrites changes.
+func EnsureGeminiThoughtSignatures(body []byte, lookup func(toolCallID string) (string, bool)) ([]byte, GeminiThoughtSignatureStats) {
 	var top map[string]json.RawMessage
 	if json.Unmarshal(body, &top) != nil {
-		return body, 0
+		return body, GeminiThoughtSignatureStats{}
 	}
 	var messages []json.RawMessage
 	if json.Unmarshal(top["messages"], &messages) != nil {
-		return body, 0
+		return body, GeminiThoughtSignatureStats{}
 	}
-	added := 0
+	var stats GeminiThoughtSignatureStats
 	for i, raw := range messages {
-		patched, ok := geminiSignFirstToolCall(raw)
-		if !ok {
+		patched, source := geminiSignFirstToolCall(raw, lookup)
+		if source == geminiSigNone {
 			continue
 		}
 		messages[i] = patched
-		added++
+		if source == geminiSigRestored {
+			stats.Restored++
+		} else {
+			stats.Placeholder++
+		}
 	}
-	if added == 0 {
-		return body, 0
+	if stats.Total() == 0 {
+		return body, GeminiThoughtSignatureStats{}
 	}
 	var err error
 	if top["messages"], err = marshalNoEscapeHTML(messages); err != nil {
-		return body, 0
+		return body, GeminiThoughtSignatureStats{}
 	}
 	out, err := marshalNoEscapeHTML(top)
 	if err != nil {
-		return body, 0
+		return body, GeminiThoughtSignatureStats{}
 	}
-	return out, added
+	return out, stats
 }
 
-// geminiSignFirstToolCall returns the assistant message with the placeholder
-// signature on its first tool call, or ok=false when the message is not an
-// assistant message with tool calls, already carries a signature there, or is
-// not shaped as expected.
-func geminiSignFirstToolCall(raw json.RawMessage) (json.RawMessage, bool) {
+// How geminiSignFirstToolCall signed a message: nothing, a restored real
+// signature, or the placeholder.
+const (
+	geminiSigNone = iota
+	geminiSigRestored
+	geminiSigPlaceholder
+)
+
+// geminiSignFirstToolCall returns the assistant message with a thought
+// signature on its first tool call — the one lookup returned for the call's ID
+// when it has one, else the placeholder — or geminiSigNone when the message is
+// not an assistant message with tool calls, already carries a signature there,
+// or is not shaped as expected.
+func geminiSignFirstToolCall(raw json.RawMessage, lookup func(toolCallID string) (string, bool)) (json.RawMessage, int) {
 	var msg map[string]json.RawMessage
 	if json.Unmarshal(raw, &msg) != nil {
-		return nil, false
+		return nil, geminiSigNone
 	}
 	var role string
 	if json.Unmarshal(msg["role"], &role) != nil || role != "assistant" {
-		return nil, false
+		return nil, geminiSigNone
 	}
 	var calls []json.RawMessage
 	if json.Unmarshal(msg["tool_calls"], &calls) != nil || len(calls) == 0 {
-		return nil, false
+		return nil, geminiSigNone
 	}
 	var call map[string]json.RawMessage
 	if json.Unmarshal(calls[0], &call) != nil || call == nil {
-		return nil, false
+		return nil, geminiSigNone
 	}
 	// extra_content and extra_content.google may hold other fields: keep them.
 	extra := map[string]json.RawMessage{}
 	if rawExtra, present := call["extra_content"]; present && !isJSONNull(rawExtra) {
 		if json.Unmarshal(rawExtra, &extra) != nil {
-			return nil, false
+			return nil, geminiSigNone
 		}
 	}
 	google := map[string]json.RawMessage{}
 	if rawGoogle, present := extra["google"]; present && !isJSONNull(rawGoogle) {
 		if json.Unmarshal(rawGoogle, &google) != nil {
-			return nil, false
+			return nil, geminiSigNone
 		}
 	}
 	var sig string
 	if rawSig, present := google["thought_signature"]; present && json.Unmarshal(rawSig, &sig) == nil && sig != "" {
-		return nil, false
+		return nil, geminiSigNone
 	}
-	google["thought_signature"] = json.RawMessage(`"` + GeminiSkipThoughtSignature + `"`)
-	var err error
+	// A real signature recorded from an earlier Gemini answer wins over the
+	// placeholder; only the FIRST tool call's ID is looked up, which is the one
+	// Gemini validates (the signature rides on the first call of a turn).
+	source := geminiSigPlaceholder
+	sig = GeminiSkipThoughtSignature
+	if lookup != nil {
+		var id string
+		if rawID, present := call["id"]; present && json.Unmarshal(rawID, &id) == nil && id != "" {
+			if real, ok := lookup(id); ok && real != "" {
+				sig, source = real, geminiSigRestored
+			}
+		}
+	}
+	rawSig, err := marshalNoEscapeHTML(sig)
+	if err != nil {
+		return nil, geminiSigNone
+	}
+	google["thought_signature"] = rawSig
 	if extra["google"], err = marshalNoEscapeHTML(google); err != nil {
-		return nil, false
+		return nil, geminiSigNone
 	}
 	if call["extra_content"], err = marshalNoEscapeHTML(extra); err != nil {
-		return nil, false
+		return nil, geminiSigNone
 	}
 	if calls[0], err = marshalNoEscapeHTML(call); err != nil {
-		return nil, false
+		return nil, geminiSigNone
 	}
 	if msg["tool_calls"], err = marshalNoEscapeHTML(calls); err != nil {
-		return nil, false
+		return nil, geminiSigNone
 	}
 	out, err := marshalNoEscapeHTML(msg)
 	if err != nil {
-		return nil, false
+		return nil, geminiSigNone
 	}
-	return out, true
+	return out, source
 }
 
 func isJSONNull(raw json.RawMessage) bool {

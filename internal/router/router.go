@@ -358,6 +358,16 @@ func (r *Router) ResponseStates() store.ResponseStateStore {
 	return r.store.ResponseStates
 }
 
+// ThoughtSignatures returns the store that remembers the Gemini thought
+// signatures upstreams issued for tool calls, scoped per provider and virtual
+// key (issue #105), or nil when the router has no store.
+func (r *Router) ThoughtSignatures() store.ThoughtSignatureStore {
+	if r == nil || r.store == nil {
+		return nil
+	}
+	return r.store.ThoughtSignatures
+}
+
 // Store returns the runtime state store shared with the control plane.
 func (r *Router) Store() *store.Store {
 	return r.store
