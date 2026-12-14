@@ -12,8 +12,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-vuln_version="${VULN_VERSION:-v1.10.0}"
-tools_version="${TOOLS_VERSION:-v0.53.0}"
+vuln_version="${VULN_VERSION:-v1.11.0}"
+tools_version="${TOOLS_VERSION:-v0.54.0}"
 
 # WHY a scratch build instead of `go install ...@version`:
 # govulncheck v1.1.4 (the newest release) pins golang.org/x/tools v0.29.0,

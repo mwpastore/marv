@@ -74,7 +74,7 @@ on:
           exact version.
         type: string
         required: false
-        default: 4.3.2
+        default: 4.3.3
 
 jobs:
   chart:
