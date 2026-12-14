@@ -589,7 +589,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		// Gemini rejects a tool-call history without thought signatures. Translation
 		// cannot carry them and many clients drop them, so this applies to passthrough
 		// too: one of the two cases where a same-dialect request body is changed
-		// beyond `model` (the other is the field scrub below).
+		// beyond `model` (the other is the field scrub below). sigRec also remembers
+		// the real signatures this candidate's future answers carry (issue #105); it
+		// is nil for every non-gemini-engine candidate, which then neither records
+		// nor restores signatures.
+		var sigRec *geminiSignatureRecorder
 		if cand.ProviderCfg.Endpoint.Engine == config.EngineGemini && upstreamPath == dialect.EndpointPath(dialect.OpenAI) {
 			// Gemini's compat layer 400s on unknown top-level fields, so fields it
 			// rejects outright are dropped here for every gemini-bound chat body
@@ -599,10 +603,16 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				s.logger.Debug(geminiScrubDropLogMsg,
 					"request_id", reqID, "model", cand.CanonicalID, "fields", strings.Join(dropped, ","))
 			}
-			var added int
-			if rewritten, added = dialect.EnsureGeminiThoughtSignatures(rewritten); added > 0 {
-				s.logger.Debug("added placeholder gemini thought signatures",
-					"request_id", reqID, "model", cand.CanonicalID, "tool_call_messages", added)
+			sigRec = s.newGeminiSignatureRecorder(cand, upstreamPath, auth.VirtualKeyID)
+			var lookup func(toolCallID, fingerprint string) (string, bool)
+			if sigRec != nil {
+				lookup = sigRec.lookup
+			}
+			var sigStats dialect.GeminiThoughtSignatureStats
+			if rewritten, sigStats = dialect.EnsureGeminiThoughtSignatures(rewritten, lookup); sigStats.Total() > 0 {
+				s.logger.Debug("gemini thought signatures on request",
+					"request_id", reqID, "model", cand.CanonicalID,
+					"restored", sigStats.Restored, "placeholder", sigStats.Placeholder)
 			}
 		}
 
@@ -850,7 +860,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 						break
 					}
 					sseReader := dialect.NewSSEReader(reader, 2*1024*1024)
-					initialFrames, firstDataTTFT, firstContentTTFT, preErr := readInitialTranslatedSSE(sseReader, tr, attemptStart)
+					initialFrames, firstDataTTFT, firstContentTTFT, preErr := readInitialTranslatedSSE(sseReader, tr, sigRec, attemptStart)
 					ttftFired := stopTTFTTimer()
 					if preErr == nil && ttftFired {
 						preErr = errTTFTTimeout
@@ -906,7 +916,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					w.Header().Set("X-Accel-Buffering", "no")
 					w.WriteHeader(upResp.StatusCode)
 
-					finalTTFT, streamErr := s.streamTranslatedSSE(r.Context(), attemptCancel, attemptStart, w, sseReader, tr, clientDialect, initialFrames, firstDataTTFT, firstContentTTFT)
+					finalTTFT, streamErr := s.streamTranslatedSSE(r.Context(), attemptCancel, attemptStart, w, sseReader, tr, sigRec, clientDialect, initialFrames, firstDataTTFT, firstContentTTFT)
 					upResp.Body.Close()
 					attemptCancel()
 					rec.Usage = translatorTokenUsage(tr)
@@ -996,7 +1006,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				if upstreamPath == responsesPath {
 					usage.state = &responsesStateObserver{}
 				}
-				finalTTFT, streamErr := s.streamSSE(r.Context(), attemptCancel, attemptStart, w, reader, initialLines, firstDataTTFT, firstContentTTFT, rewriteModel, clientDialect, usage)
+				finalTTFT, streamErr := s.streamSSE(r.Context(), attemptCancel, attemptStart, w, reader, initialLines, firstDataTTFT, firstContentTTFT, rewriteModel, clientDialect, usage, sigRec)
 				upResp.Body.Close()
 				attemptCancel()
 				rec.Usage = usage.result()
@@ -1170,6 +1180,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					obs.noteBody(respBody)
 					s.rememberResponsesState(auth.VirtualKeyID, ins, obs, cand, upKey)
 				}
+				// Remember the real thought signatures this gemini answer carries with
+				// its tool calls, for a later turn of the conversation (issue #105).
+				sigRec.body(upstreamBody)
 			}
 			rec.UpstreamProvider = cand.ProviderID
 			rec.UpstreamModel = cand.UpstreamModel
@@ -1605,9 +1618,12 @@ func (d *ttftDeadline) Stop() bool {
 // readInitialTranslatedSSE reads upstream SSE events and feeds them through tr until
 // at least one downstream SSE frame is produced (before HTTP 200 is committed), enabling
 // pre-commit fallback on TTFT timeouts or empty/broken streams while ignoring keepalives.
+// sigRec, when set, best-effort records Gemini thought signatures from the upstream
+// chunks before they are translated (nil records nothing).
 func readInitialTranslatedSSE(
 	sseReader *dialect.SSEReader,
 	tr dialect.StreamTranslator,
+	sigRec *geminiSignatureRecorder,
 	attemptStart time.Time,
 ) (initialFrames [][]byte, firstDataTTFT time.Duration, firstContentTTFT time.Duration, err error) {
 	for {
@@ -1618,6 +1634,7 @@ func readInitialTranslatedSSE(
 			}
 			return nil, 0, 0, rErr
 		}
+		sigRec.sseData(data)
 		frames, hasContent, fErr := tr.Feed(evName, data)
 		if fErr != nil {
 			return nil, 0, 0, fErr
@@ -1638,6 +1655,8 @@ func readInitialTranslatedSSE(
 
 // streamTranslatedSSE writes buffered initial translated frames, then incrementally translates
 // and flushes the rest of the upstream SSE stream under stream_idle while measuring content TTFT.
+// sigRec, when set, best-effort records Gemini thought signatures from the upstream chunks
+// (nil records nothing).
 func (s *Server) streamTranslatedSSE(
 	ctx context.Context,
 	cancelAttempt context.CancelFunc,
@@ -1645,6 +1664,7 @@ func (s *Server) streamTranslatedSSE(
 	w http.ResponseWriter,
 	sseReader *dialect.SSEReader,
 	tr dialect.StreamTranslator,
+	sigRec *geminiSignatureRecorder,
 	clientDialect string,
 	initialFrames [][]byte,
 	firstDataTTFT time.Duration,
@@ -1731,6 +1751,7 @@ func (s *Server) streamTranslatedSSE(
 		if idleTimer != nil {
 			idleTimer.Reset(s.streamIdleTTL)
 		}
+		sigRec.sseData(data)
 		frames, hasContent, fErr := tr.Feed(evName, data)
 		if fErr != nil {
 			// An in-band upstream error comes with client-dialect error frames: deliver them
@@ -1885,6 +1906,8 @@ func isContentBearingSSEData(trimmedLine []byte, dialect string) bool {
 // streamSSE forwards buffered initial SSE lines followed by the rest of the upstream
 // SSE stream, enforcing stream_idle timeouts ONLY (never post-commit TTFT), flushing on
 // SSE event boundaries, measuring content-bearing TTFT, and optionally rewriting `model`.
+// sigRec, when set, best-effort records Gemini thought signatures from the upstream
+// `data:` lines (nil records nothing).
 func (s *Server) streamSSE(
 	ctx context.Context,
 	cancelAttempt context.CancelFunc,
@@ -1897,6 +1920,7 @@ func (s *Server) streamSSE(
 	rewriteModel string,
 	dialect string,
 	usage *sseUsageTracker,
+	sigRec *geminiSignatureRecorder,
 ) (time.Duration, error) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{}) // disable write deadline for long-running SSE streams
@@ -1932,6 +1956,7 @@ func (s *Server) streamSSE(
 	for _, line := range initialLines {
 		noteFailure(line)
 		usage.note(line)
+		sigRec.sseLine(line)
 		if rewriteModel != "" {
 			line = rewriteSSEDataLineModel(line, rewriteModel, dialect)
 		}
@@ -1979,6 +2004,7 @@ func (s *Server) streamSSE(
 				noteFailure(line)
 			}
 			usage.note(line)
+			sigRec.sseLine(line)
 			if firstContentTTFT == 0 {
 				trimmed := bytes.TrimSpace(line)
 				if bytes.HasPrefix(trimmed, []byte("data:")) && isContentBearingSSEData(trimmed, dialect) {

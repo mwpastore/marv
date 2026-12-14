@@ -1,6 +1,7 @@
 // Package store holds marv's mutable runtime state behind small interfaces:
-// sticky-session pins, control-plane route overrides, target drains, and where
-// Responses API state lives.
+// sticky-session pins, control-plane route overrides, target drains, where
+// Responses API state lives, and the Gemini thought signatures upstreams issued
+// for tool calls.
 //
 // v1 ships only the in-memory implementations here (spec §4: single replica,
 // state resets on restart). The interfaces are shaped by how internal/router
@@ -26,16 +27,20 @@ type Store struct {
 	// ResponseStates maps OpenAI Responses API state (stored responses, conversations)
 	// to the target and key that hold it.
 	ResponseStates ResponseStateStore
+	// ThoughtSignatures maps Gemini tool-call IDs to the real thought signatures
+	// the upstream issued for them, so later turns echo the real signature back.
+	ThoughtSignatures ThoughtSignatureStore
 }
 
 // NewMemory returns the default pure in-memory store. maxSessions and
 // sessionTTL bound the session pins (defaults apply when <= 0).
 func NewMemory(maxSessions int, sessionTTL time.Duration) *Store {
 	return &Store{
-		Sessions:       NewMemorySessions(maxSessions, sessionTTL),
-		Drains:         NewMemoryDrains(),
-		Overrides:      NewMemoryOverrides(),
-		ResponseStates: NewMemoryResponseStates(0, 0),
+		Sessions:          NewMemorySessions(maxSessions, sessionTTL),
+		Drains:            NewMemoryDrains(),
+		Overrides:         NewMemoryOverrides(),
+		ResponseStates:    NewMemoryResponseStates(0, 0),
+		ThoughtSignatures: NewMemoryThoughtSignatures(0, 0),
 	}
 }
 
@@ -52,6 +57,8 @@ func (s *Store) Validate() error {
 		return errors.New("store: nil override store")
 	case s.ResponseStates == nil:
 		return errors.New("store: nil response state store")
+	case s.ThoughtSignatures == nil:
+		return errors.New("store: nil thought signature store")
 	}
 	return nil
 }
