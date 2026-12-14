@@ -290,32 +290,36 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string, opts *RequestOp
 	}
 
 	// Thinking / effort -> reasoning_effort. output_config.effort is valid without a
-	// thinking field (always-adaptive models), so it is read on its own.
-	effort := ""
-	if in.OutputConfig != nil {
-		effort = openAIEffortForAnthropic(in.OutputConfig.Effort)
-	}
-	switch {
-	case in.Thinking != nil && in.Thinking.Type == "disabled":
-	case in.Thinking != nil && in.Thinking.Type == "enabled":
-		switch {
-		case in.Thinking.BudgetTokens <= 2048:
-			out.ReasoningEffort = "low"
-		case in.Thinking.BudgetTokens <= 8192:
-			out.ReasoningEffort = "medium"
-		default:
-			out.ReasoningEffort = "high"
+	// thinking field (always-adaptive models), so it is read on its own. An upstream
+	// declared to accept no reasoning at all (reasoning: false) gets none: the whole
+	// mapping is skipped, so a dropped field cannot trigger OnThinkingAdjustment.
+	if opts.Reasoning == nil || *opts.Reasoning {
+		effort := ""
+		if in.OutputConfig != nil {
+			effort = openAIEffortForAnthropic(in.OutputConfig.Effort)
 		}
-	case effort != "":
-		out.ReasoningEffort = effort
-	case in.Thinking != nil && in.Thinking.Type == "adaptive":
-		out.ReasoningEffort = "medium"
+		switch {
+		case in.Thinking != nil && in.Thinking.Type == "disabled":
+		case in.Thinking != nil && in.Thinking.Type == "enabled":
+			switch {
+			case in.Thinking.BudgetTokens <= 2048:
+				out.ReasoningEffort = "low"
+			case in.Thinking.BudgetTokens <= 8192:
+				out.ReasoningEffort = "medium"
+			default:
+				out.ReasoningEffort = "high"
+			}
+		case effort != "":
+			out.ReasoningEffort = effort
+		case in.Thinking != nil && in.Thinking.Type == "adaptive":
+			out.ReasoningEffort = "medium"
+		}
+		// Constrain the chosen level to what the target actually accepts: its declared
+		// thinking_levels, or {low, medium, high} when undeclared (OpenAI's
+		// reasoning_effort is documented to accept those everywhere). A mismatch maps
+		// to the nearest supported level, ties up.
+		out.ReasoningEffort = mapThinkingLevel(opts, out.ReasoningEffort, defaultOpenAIReasoningLevels)
 	}
-	// Constrain the chosen level to what the target actually accepts: its declared
-	// thinking_levels, or {low, medium, high} when undeclared (OpenAI's
-	// reasoning_effort is documented to accept those everywhere). A mismatch maps
-	// to the nearest supported level, ties up.
-	out.ReasoningEffort = mapThinkingLevel(opts, out.ReasoningEffort, defaultOpenAIReasoningLevels)
 
 	// Structured outputs: output_config.format (GA) or deprecated output_format -> response_format
 	var outFmt *anthropicOutputFormat

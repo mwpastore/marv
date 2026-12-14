@@ -1393,11 +1393,11 @@ func copySafeResponseHeaders(dst, src http.Header) {
 }
 
 // requestOptionsFor returns the translation options for a target model from its
-// resolved catalog capabilities: the thinking-level set and the declared request
-// forms. Every field is empty when unknown, which leaves translation to its
-// per-model defaults. Virtual targets never reach here with their own ID:
-// translation runs only on the resolved real model, so the values are always the
-// upstream's.
+// resolved catalog capabilities: the thinking-level set, the declared request
+// forms, structured_outputs and reasoning. Every field is empty when unknown,
+// which leaves translation to its per-model defaults. Virtual targets never
+// reach here with their own ID: translation runs only on the resolved real
+// model, so the values are always the upstream's.
 func (s *Server) requestOptionsFor(canonicalID string) *dialect.RequestOptions {
 	opts := &dialect.RequestOptions{}
 	if e, ok := s.catalog.Get(canonicalID); ok && e != nil {
@@ -1409,6 +1409,7 @@ func (s *Server) requestOptionsFor(canonicalID string) *dialect.RequestOptions {
 			opts.SamplingParams = c.SamplingParams
 			opts.OutputLimitField = c.OutputLimitField
 			opts.StructuredOutputs = c.StructuredOutputs
+			opts.Reasoning = c.Reasoning
 		}
 	}
 	return opts
