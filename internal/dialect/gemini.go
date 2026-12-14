@@ -66,13 +66,33 @@ func ScrubGeminiRequestFields(body []byte) ([]byte, []string) {
 // signature it records (issue #105): a restore whose call carries a different
 // fingerprint — a client that reused the tool-call ID for a different call
 // within the TTL — is a miss and takes the placeholder, so a signature is never
-// attached to a call Gemini did not issue it for. It hashes the two strings as
-// they appear on the wire, so a client that re-serializes the arguments
-// differently also gets a miss — which falls back to the placeholder exactly as
-// an unknown call does, never a new failure mode.
+// attached to a call Gemini did not issue it for. JSON arguments are
+// canonicalized before hashing (parsed and re-marshalled compact with sorted
+// keys), so a client that re-serializes the arguments — compacting whitespace
+// or reordering keys while preserving values — still matches the recorded
+// call; unparseable arguments are hashed verbatim. Both the record and the
+// restore end hash through this one function, so a fingerprint mismatch always
+// means the calls genuinely differ — and a miss falls back to the placeholder
+// exactly as an unknown call does, never a new failure mode.
 func GeminiToolCallFingerprint(name, arguments string) string {
-	sum := sha256.Sum256([]byte(name + "\x1e" + arguments))
+	sum := sha256.Sum256([]byte(name + "\x1e" + canonicalGeminiArguments(arguments)))
 	return hex.EncodeToString(sum[:])
+}
+
+// canonicalGeminiArguments re-marshals JSON arguments compact with sorted map
+// keys (encoding/json sorts map[string]any keys when marshalling), so
+// insignificant whitespace and key order do not change the fingerprint. The
+// input is returned unchanged when it does not parse or re-marshal.
+func canonicalGeminiArguments(arguments string) string {
+	var v any
+	if json.Unmarshal([]byte(arguments), &v) != nil {
+		return arguments
+	}
+	out, err := marshalNoEscapeHTML(v)
+	if err != nil {
+		return arguments
+	}
+	return string(out)
 }
 
 // GeminiSkipThoughtSignature is the placeholder Gemini documents for a function

@@ -332,6 +332,74 @@ func TestGeminiSignatureRecorderPairsSplitDeltas(t *testing.T) {
 	}
 }
 
+// Issue #105 (follow-up): a streamed tool call's arguments arrive in pieces;
+// the recorder must accumulate them across deltas so the stored fingerprint
+// matches only the FULL arguments. A signature-only delta carries neither ID
+// nor name. A lookup with a truncated arguments prefix is a miss.
+func TestGeminiSignatureRecorderAccumulatesSplitArguments(t *testing.T) {
+	st := store.NewMemoryThoughtSignatures(0, 0)
+	r := &geminiSignatureRecorder{store: st, providerID: "google", virtualKeyID: "vk-open"}
+	// First delta: ID, name and the first half of the arguments.
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_accum","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}]}}]}`))
+	// Second delta: the rest of the arguments, no ID or name.
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]}}]}`))
+	// Third delta: the signature, with neither ID nor name nor arguments.
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"extra_content":{"google":{"thought_signature":"SIG-ACCUM"}}}]}}]}`))
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`))
+	if sig, ok := r.lookup("call_accum", dialect.GeminiToolCallFingerprint("get_weather", `{"city":"Paris"}`)); !ok || sig != "SIG-ACCUM" {
+		t.Fatalf("the full accumulated arguments must match the stored fingerprint: %q, %v", sig, ok)
+	}
+	if _, ok := r.lookup("call_accum", dialect.GeminiToolCallFingerprint("get_weather", `{"city":`)); ok {
+		t.Fatal("a truncated arguments prefix must be a miss")
+	}
+}
+
+// Issue #105 (follow-up): a provider may stream several tool calls
+// interleaved, routing each delta by the tool call's index (the shape this
+// repo's own dialect stream fixtures use). Pending state is keyed by index,
+// so each call's signature pairs only with its own ID and accumulated
+// arguments: one call's deltas never contaminate the other's, and a call's
+// signature is never stored under the other call.
+func TestGeminiSignatureRecorderInterleavedParallelToolCalls(t *testing.T) {
+	st := store.NewMemoryThoughtSignatures(0, 0)
+	r := &geminiSignatureRecorder{store: st, providerID: "google", virtualKeyID: "vk-open"}
+	// Call 0 opens with ID, name, an arguments prefix and its signature…
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read","arguments":"{\"p\":"},"extra_content":{"google":{"thought_signature":"SIG-A"}}}]}}]}`))
+	// …call 1 interleaves on its own index, with its own signature…
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"list","arguments":"{\"d\":"},"extra_content":{"google":{"thought_signature":"SIG-B"}}}]}}]}`))
+	// …then each call's arguments complete on its own index.
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.go\"}"}}]}}]}`))
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"/tmp\"}"}}]}}]}`))
+	r.sseData([]byte(`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`))
+	if st.Len() != 2 {
+		t.Fatalf("both calls must be recorded, Len=%d", st.Len())
+	}
+	if sig, ok := r.lookup("call_a", dialect.GeminiToolCallFingerprint("read", `{"p":"a.go"}`)); !ok || sig != "SIG-A" {
+		t.Fatalf("call 0 must restore with its fully accumulated arguments: %q, %v", sig, ok)
+	}
+	if sig, ok := r.lookup("call_b", dialect.GeminiToolCallFingerprint("list", `{"d":"/tmp"}`)); !ok || sig != "SIG-B" {
+		t.Fatalf("call 1 must restore with its OWN signature and fully accumulated arguments, not call 0's: %q, %v", sig, ok)
+	}
+	// Call 1 must not match call 0's fingerprint, and vice versa: with wrong
+	// pairing, a stored signature would hit under the wrong call's fingerprint.
+	if _, ok := r.lookup("call_b", dialect.GeminiToolCallFingerprint("read", `{"p":"a.go"}`)); ok {
+		t.Fatal("call 1 must not match call 0's fingerprint")
+	}
+	if _, ok := r.lookup("call_a", dialect.GeminiToolCallFingerprint("list", `{"d":"/tmp"}`)); ok {
+		t.Fatal("call 0 must not match call 1's fingerprint")
+	}
+
+	// A signature that arrives before the call's ID is kept: the later ID
+	// belongs to the same call and must not discard the pending signature.
+	r2 := &geminiSignatureRecorder{store: st, providerID: "google", virtualKeyID: "vk-open"}
+	r2.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"extra_content":{"google":{"thought_signature":"SIG-C"}}}]}}]}`))
+	r2.sseData([]byte(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_c","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}`))
+	r2.sseData([]byte(`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`))
+	if sig, ok := r2.lookup("call_c", dialect.GeminiToolCallFingerprint("f", "{}")); !ok || sig != "SIG-C" {
+		t.Fatalf("a signature before the ID must still pair with that call: %q, %v", sig, ok)
+	}
+}
+
 // Issue #105: a nil recorder is safe on every method — it records and answers
 // nothing — so the non-gemini path (which never builds one) needs no guards.
 func TestNilGeminiSignatureRecorderRecordsAndAnswersNothing(t *testing.T) {

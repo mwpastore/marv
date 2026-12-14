@@ -278,3 +278,32 @@ func TestScrubGeminiRequestFieldsIgnoresUnparseableBodies(t *testing.T) {
 		t.Fatalf("expected the body unchanged, got dropped=%v out=%s", dropped, out)
 	}
 }
+
+// Issue #105 (follow-up): clients re-serialize tool-call arguments —
+// compacting whitespace or reordering keys while preserving values (as
+// anthropic_to_openai's json.Compact does) — so the fingerprint canonicalizes
+// JSON arguments before hashing: key order and insignificant whitespace must
+// not change it, while different values still do. Unparseable arguments are
+// hashed verbatim.
+func TestGeminiToolCallFingerprintCanonicalizesArguments(t *testing.T) {
+	if GeminiToolCallFingerprint("f", `{"b":1,"a":2}`) != GeminiToolCallFingerprint("f", `{"a":2,"b":1}`) {
+		t.Fatal("key order must not change the fingerprint")
+	}
+	if GeminiToolCallFingerprint("f", `{"b":1,"a":2}`) != GeminiToolCallFingerprint("f", "{\n  \"a\": 2, \"b\": 1\n}") {
+		t.Fatal("insignificant whitespace must not change the fingerprint")
+	}
+	if GeminiToolCallFingerprint("f", `{"a":2}`) == GeminiToolCallFingerprint("f", `{"a":3}`) {
+		t.Fatal("different argument values must still fingerprint differently")
+	}
+	if GeminiToolCallFingerprint("f", `{"a":2}`) == GeminiToolCallFingerprint("g", `{"a":2}`) {
+		t.Fatal("a different function name must still fingerprint differently")
+	}
+	// Unparseable arguments hash verbatim: identical garbage matches, different
+	// garbage does not.
+	if GeminiToolCallFingerprint("f", `not json`) != GeminiToolCallFingerprint("f", `not json`) {
+		t.Fatal("identical unparseable arguments must match")
+	}
+	if GeminiToolCallFingerprint("f", `not json`) == GeminiToolCallFingerprint("f", `not json!`) {
+		t.Fatal("different unparseable arguments must not collide")
+	}
+}

@@ -31,7 +31,12 @@ import (
 // arguments; on a stream the arguments arrive in pieces across deltas and are
 // accumulated here.
 type geminiSigCall struct {
-	ID       string `json:"id"`
+	ID string `json:"id"`
+	// Index is the tool call's position in the delta's tool_calls array, which
+	// a provider uses to interleave parallel streamed calls (this repo's own
+	// dialect stream fixtures use that shape). A delta without an index is a
+	// single call, bucketed at index 0 — the measured Gemini shape.
+	Index    *int `json:"index"`
 	Function *struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"`
@@ -51,20 +56,32 @@ type geminiSigCall struct {
 // the per-stream pending state below needs no locks. Gemini may split a tool
 // call's ID, function and signature across deltas (measured Gemini puts the ID
 // and signature on the same first delta, but the split must not lose the
-// signature), so a delta that carries neither is paired with the last-seen
-// tool-call ID of this stream, and the entry is stored once the stream reports
-// its finish_reason (or ends with [DONE]) and the arguments have accumulated.
+// signature), so a delta that carries neither is paired with the pending call
+// at its own index, and the entry is stored once the stream reports its
+// finish_reason (or ends with [DONE]) and the arguments have accumulated.
+//
+// Pending state is keyed by the tool call's index in the delta, so a provider
+// that streams several tool calls interleaved (routing each delta by index —
+// the shape internal/dialect's stream fixtures use) never pairs one call's
+// deltas, arguments or signature with another call's.
 type geminiSignatureRecorder struct {
 	store        store.ThoughtSignatureStore
 	providerID   string
 	virtualKeyID string
 
-	// Pending tool call of the current stream: the last-seen ID, the function
-	// name and arguments accumulated from its deltas, and its signature.
-	pendID   string
-	pendName string
-	pendArgs string
-	pendSig  string
+	// pending holds the in-flight tool calls of the current stream, keyed by
+	// the call's index in the delta (0 when the delta carries no index).
+	pending map[int]*geminiPending
+}
+
+// geminiPending is one streaming tool call's recorded state: the last-seen ID,
+// the function name and the arguments accumulated from its deltas, and its
+// signature.
+type geminiPending struct {
+	id   string
+	name string
+	args string
+	sig  string
 }
 
 // newGeminiSignatureRecorder returns a recorder for cand, or nil unless cand is
@@ -111,6 +128,12 @@ func (r *geminiSignatureRecorder) body(b []byte) {
 	if r == nil {
 		return
 	}
+	// Hot path: a body without extra_content carries no thought signature, so
+	// there is nothing to record. The pending state is always empty here: every
+	// body() that recorded flushed at its end.
+	if !bytes.Contains(b, []byte("extra_content")) {
+		return
+	}
 	var resp struct {
 		Choices []struct {
 			Message struct {
@@ -129,7 +152,7 @@ func (r *geminiSignatureRecorder) body(b []byte) {
 
 // sseData records signatures from one upstream SSE event's joined `data:`
 // payload (an OpenAI Chat Completions chunk with delta.tool_calls). The
-// pending tool call is stored when the chunk carries a finish_reason or the
+// pending tool calls are stored when the chunk carries a finish_reason or the
 // event is [DONE]: by then the arguments have all arrived.
 func (r *geminiSignatureRecorder) sseData(data []byte) {
 	if r == nil {
@@ -141,6 +164,13 @@ func (r *geminiSignatureRecorder) sseData(data []byte) {
 	}
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		r.flushPending()
+		return
+	}
+	// Hot path: a chunk without tool_calls and without a finish_reason carries
+	// nothing to pair and completes no pending call, so skip the full parse.
+	// The flush on finish_reason needs the chunk parsed, hence its
+	// contains-check as well.
+	if !bytes.Contains(payload, []byte("tool_calls")) && !bytes.Contains(payload, []byte("finish_reason")) {
 		return
 	}
 	var chunk struct {
@@ -178,41 +208,73 @@ func (r *geminiSignatureRecorder) sseLine(line []byte) {
 	r.sseData(bytes.TrimPrefix(trimmed, []byte("data:")))
 }
 
-// record folds one chunk's tool-call deltas into the pending tool call: a new
-// ID starts a new pending call (storing the previous one, if it had a
-// signature), a delta without an ID continues the last-seen one, and a
-// signature is kept until the stream ends.
+// record folds one chunk's tool-call deltas into the pending calls, keyed by
+// each delta's tool-call index: a new ID at an index starts a new pending call
+// there (storing the previous one, if that entry already had an ID), a delta
+// without an ID continues the pending call at its own index, and a signature
+// is kept until the stream ends. A pending entry that received a signature
+// before its ID keeps it: the later ID belongs to the same call.
 func (r *geminiSignatureRecorder) record(calls []geminiSigCall) {
 	for _, c := range calls {
-		if c.ID != "" && c.ID != r.pendID {
-			r.flushPending()
-			r.pendID = c.ID
+		idx := 0
+		if c.Index != nil {
+			idx = *c.Index
+		}
+		if r.pending == nil {
+			r.pending = map[int]*geminiPending{}
+		}
+		p := r.pending[idx]
+		if p == nil {
+			p = &geminiPending{}
+			r.pending[idx] = p
+		}
+		if c.ID != "" && c.ID != p.id {
+			if p.id != "" {
+				r.storePending(p)
+				*p = geminiPending{id: c.ID}
+			} else {
+				p.id = c.ID
+			}
 		}
 		if c.Function != nil {
-			r.pendName += c.Function.Name
-			r.pendArgs += c.Function.Arguments
+			// The name is set once per call: a later delta that repeats it must
+			// not concatenate onto the fingerprint's name.
+			if p.name == "" {
+				p.name = c.Function.Name
+			}
+			p.args += c.Function.Arguments
 		}
 		if c.Extra != nil && c.Extra.Google != nil {
 			if sig := c.Extra.Google.ThoughtSignature; sig != "" {
-				r.pendSig = sig
+				p.sig = sig
 			}
 		}
 	}
 }
 
-// flushPending stores the pending tool call's signature, fingerprinted by the
-// function name and arguments its deltas accumulated, and resets the pending
-// state. A pending call without an ID or signature stores nothing.
+// flushPending stores every pending tool call of the current stream and resets
+// the pending state. It runs when the stream reports its finish_reason or ends
+// with [DONE]: by then each call's arguments have all arrived.
 func (r *geminiSignatureRecorder) flushPending() {
-	if r.pendID != "" && r.pendSig != "" {
-		r.store.Set(store.ThoughtSignatureKey{
-			ProviderID:   r.providerID,
-			VirtualKeyID: r.virtualKeyID,
-			ToolCallID:   r.pendID,
-		}, store.ThoughtSignatureValue{
-			Signature:   r.pendSig,
-			Fingerprint: dialect.GeminiToolCallFingerprint(r.pendName, r.pendArgs),
-		})
+	for _, p := range r.pending {
+		r.storePending(p)
 	}
-	r.pendID, r.pendName, r.pendArgs, r.pendSig = "", "", "", ""
+	r.pending = nil
+}
+
+// storePending stores one pending tool call's signature, fingerprinted by the
+// function name and arguments its deltas accumulated. A pending call without
+// an ID or signature stores nothing.
+func (r *geminiSignatureRecorder) storePending(p *geminiPending) {
+	if p.id == "" || p.sig == "" {
+		return
+	}
+	r.store.Set(store.ThoughtSignatureKey{
+		ProviderID:   r.providerID,
+		VirtualKeyID: r.virtualKeyID,
+		ToolCallID:   p.id,
+	}, store.ThoughtSignatureValue{
+		Signature:   p.sig,
+		Fingerprint: dialect.GeminiToolCallFingerprint(p.name, p.args),
+	})
 }
