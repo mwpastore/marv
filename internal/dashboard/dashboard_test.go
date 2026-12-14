@@ -248,7 +248,13 @@ func loadFixture(t *testing.T) *config.Config {
 
 func setupDash(t *testing.T, gh *fakeGitHub, dashCfg config.DashboardConfig) *dashFixture {
 	t.Helper()
-	cfg := loadFixture(t)
+	return setupDashWithCfg(t, loadFixture(t), gh, dashCfg)
+}
+
+// setupDashWithCfg wires a dashboard over an already-built config, so tests
+// can add providers to the fixture config before the catalog is created.
+func setupDashWithCfg(t *testing.T, cfg *config.Config, gh *fakeGitHub, dashCfg config.DashboardConfig) *dashFixture {
+	t.Helper()
 	cat, err := catalog.New(cfg, nil)
 	if err != nil {
 		t.Fatalf("new catalog: %v", err)
@@ -517,7 +523,10 @@ func TestDashboardStateSnapshot(t *testing.T) {
 		t.Fatalf("virtual/code-sub classifier view wrong: %+v", vmSub.Classifier)
 	}
 
-	// Capability gaps: fully-specified model absent; openai model has manual gaps.
+	// Capability gaps: fully-specified model absent; the openai fake list
+	// states nothing about any entry, so its model's whole observed union is
+	// empty and every gap is manual (issue #74: auto* comes from what the
+	// provider's list actually reported, not from the engine).
 	if findGap(t, s, "anthropic/claude-opus-5-5") != nil {
 		t.Fatalf("claude-opus-5-5 has full capabilities, should have no gap entry")
 	}
@@ -530,16 +539,24 @@ func TestDashboardStateSnapshot(t *testing.T) {
 	}
 	for _, a := range gap.MissingAttrs {
 		if a.Discoverable {
-			t.Fatalf("openai provider has no auto-discovery, %s must be manual", a.Name)
+			t.Fatalf("the openai fake list states no capability fields, %s must be manual", a.Name)
 		}
 	}
-	// llamacpp alias entry: structured_outputs + reasoning + thinking_levels unknown, all manual.
+	// llamacpp alias entry: structured_outputs + reasoning + thinking_levels unknown.
+	// The alias has exactly one upstream hit, so it IS listed; but the union
+	// (from /props: vision, context_window, max_input_tokens) never stated
+	// those three, so they stay manual.
 	vlGap := findGap(t, s, "llamacpp[yoshi]/qwen3.8-vl")
 	if vlGap == nil {
 		t.Fatalf("expected capability gap for llamacpp[yoshi]/qwen3.8-vl")
 	}
 	if len(vlGap.MissingAttrs) != 3 {
 		t.Fatalf("expected 3 unknown attrs for qwen3.8-vl (structured_outputs, reasoning, thinking_levels), got %+v", vlGap.MissingAttrs)
+	}
+	for _, a := range vlGap.MissingAttrs {
+		if a.Discoverable {
+			t.Fatalf("llamacpp /props never stated %s, it must be manual", a.Name)
+		}
 	}
 
 	// Health view: all healthy -> empty failing lists.
@@ -584,6 +601,82 @@ func TestDashboardStateSnapshot(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected openai/gpt-5-mini in health.models, got %+v", s3.Health.Models)
+	}
+}
+
+// TestDashboardGapObservedUnion pins the issue #74 observed-union semantics on
+// the state document: auto* comes from what the provider's model list stated
+// in its last successful sweep (any entry, hidden ones included), gated by the
+// model itself being named by that list — never by the endpoint engine.
+func TestDashboardGapObservedUnion(t *testing.T) {
+	cfg := loadFixture(t)
+	cfg.Providers["vendorcaps"] = &config.ProviderConfig{
+		Endpoint: config.ProviderEndpoint{
+			Dialects: []string{"openai"},
+			BaseURL: fakeProvider(t, `{"data":[`+
+				`{"id":"vendor-rich","max_input_tokens":200000,"max_tokens":32000,`+
+				`"capabilities":{"image_input":{"supported":true},"structured_outputs":{"supported":true},`+
+				`"thinking":{"supported":true},"effort":{"supported":true,"low":{"supported":true},"high":{"supported":true}}}},`+
+				`{"id":"vendor-plain"}`+
+				`]}`).URL,
+		},
+		Local:       false,
+		Keys:        []string{"k"},
+		Passthrough: []string{"vendor-rich", "vendor-plain", "vendor-ghost"},
+	}
+	if err := config.Validate(cfg); err != nil {
+		t.Fatalf("validate modified fixture: %v", err)
+	}
+	fx := setupDashWithCfg(t, cfg, nil, testDashCfg())
+	s := fx.dash.buildState()
+
+	// The listed bare entry: every field the provider union stated (from the
+	// OTHER entry's row) is auto*, tools is manual because no list entry stated it.
+	plain := findGap(t, s, "vendorcaps/vendor-plain")
+	if plain == nil {
+		t.Fatalf("expected capability gap for vendorcaps/vendor-plain")
+	}
+	if len(plain.MissingAttrs) != 8 {
+		t.Fatalf("expected all 8 attributes unknown for vendor-plain, got %+v", plain.MissingAttrs)
+	}
+	for _, a := range plain.MissingAttrs {
+		if wantAuto := a.Name != "tools"; a.Discoverable != wantAuto {
+			t.Fatalf("vendor-plain %s: want discoverable=%v, got %+v", a.Name, wantAuto, a)
+		}
+	}
+
+	// The listed entry whose own row states everything but tools: its only gap
+	// is tools, and tools stays manual (no list entry stated it).
+	rich := findGap(t, s, "vendorcaps/vendor-rich")
+	if rich == nil || len(rich.MissingAttrs) != 1 ||
+		rich.MissingAttrs[0].Name != "tools" || rich.MissingAttrs[0].Discoverable {
+		t.Fatalf("vendor-rich: expected exactly one manual tools gap, got %+v", rich)
+	}
+
+	// Tracked but not named by the list (ensureTracked passthrough): manual
+	// everywhere, even though the provider union states most fields.
+	ghost := findGap(t, s, "vendorcaps/vendor-ghost")
+	if ghost == nil || len(ghost.MissingAttrs) != 8 {
+		t.Fatalf("expected 8 gaps for the unlisted vendor-ghost, got %+v", ghost)
+	}
+	for _, a := range ghost.MissingAttrs {
+		if a.Discoverable {
+			t.Fatalf("vendor-ghost is not in the provider list: %s must be manual", a.Name)
+		}
+	}
+
+	// The union itself spans ALL discovered entries, including the bare one.
+	union, ok := fx.cat.DiscoverableCapFields("vendorcaps")
+	if !ok {
+		t.Fatalf("vendorcaps must have a successful sweep")
+	}
+	for _, name := range []string{"vision", "structured_outputs", "reasoning", "thinking_levels", "context_window", "max_input_tokens", "max_output_tokens"} {
+		if !union[name] {
+			t.Fatalf("expected %q in the observed union, got %v", name, union)
+		}
+	}
+	if union["tools"] {
+		t.Fatalf("no list entry stated tools, it must not be in the union: %v", union)
 	}
 }
 

@@ -3,15 +3,17 @@ package dashboard
 import "github.com/mwpastore/marv/internal/config"
 
 // missingCapabilities lists the nil (unknown) capability attributes for a model
-// with each attribute classified as auto-discoverable for the provider engine or
-// manual-config-only. A nil caps pointer reports all 8 attributes as missing.
-// The request-form fields (thinking_form, sampling_params, output_limit_field)
-// and the Responses API fields (responses_api, hosted_tools) are never gaps:
-// the former have two fallbacks — the model-name rule, run against the
-// known_as identity hint when the deployment declares one — and the latter
-// only matter to providers that serve /v1/responses, where unknown is found
-// out at request time.
-func missingCapabilities(engine string, caps *config.Capabilities) []AttrGap {
+// with each attribute classified by the observed-union model (issue #74):
+// auto-discoverable when the provider's last successful model-list sweep
+// stated the field for at least one listed entry (discoverable[name]) AND this
+// entry itself is named by that list (listed); manual otherwise. A nil caps
+// pointer reports all 8 attributes as missing. The request-form fields
+// (thinking_form, sampling_params, output_limit_field) and the Responses API
+// fields (responses_api, hosted_tools) are never gaps: the former have two
+// fallbacks — the model-name rule, run against the known_as identity hint when
+// the deployment declares one — and the latter only matter to providers that
+// serve /v1/responses, where unknown is found out at request time.
+func missingCapabilities(discoverable map[string]bool, listed bool, caps *config.Capabilities) []AttrGap {
 	// A model known to have no reasoning support cannot declare thinking levels,
 	// so a gap there would be un-clearable noise: only flag it when reasoning is
 	// unknown or true.
@@ -35,25 +37,11 @@ func missingCapabilities(engine string, caps *config.Capabilities) []AttrGap {
 		if c.missing {
 			out = append(out, AttrGap{
 				Name:         c.name,
-				Discoverable: isCapabilityDiscoverable(engine, c.name),
+				Discoverable: listed && discoverable[c.name],
 			})
 		}
 	}
 	return out
-}
-
-func isCapabilityDiscoverable(engine, name string) bool {
-	switch engine {
-	case config.EngineLlamaCpp:
-		return name == "vision" || name == "context_window" || name == "max_input_tokens"
-	case config.EngineVLLM:
-		return name == "context_window" || name == "max_input_tokens"
-	case config.EngineGemini:
-		// The native model list; `reasoning` only when the model thinks.
-		return name == "context_window" || name == "max_input_tokens" || name == "max_output_tokens"
-	default:
-		return false
-	}
 }
 
 // tableFilledCapabilities lists the attributes whose value came from the
