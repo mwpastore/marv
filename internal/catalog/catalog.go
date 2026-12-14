@@ -75,6 +75,17 @@ type ModelEntry struct {
 	// only: never serialize it to /v1/models clients.
 	CapabilitiesFrom string `json:"capabilities_from,omitempty"`
 
+	// Discovered is true when the provider's model list names this model (a
+	// discovered canonical entry, or an alias entry whose hits are all listed —
+	// exactly one, or a collision spanning several; a collided alias's caps
+	// resolve from hits[0] every sweep, and its AMBIGUOUS status carries the
+	// warning). ensureTracked rows and 0-hit aliases stay false: a model the
+	// list does not name can never be filled by discovery, so the dashboard
+	// must never show its gaps as auto-discoverable (issue #74). Operator-
+	// facing only: never serialize it to clients (/v1/models goes through the
+	// modelObject whitelist).
+	Discovered bool `json:"discovered,omitempty"`
+
 	// Description and ReleaseDate are what the provider's own model list says about
 	// the model, when it says anything (TypeSafe's does). They are relayed as given.
 	Description string `json:"description,omitempty"`
@@ -1567,6 +1578,7 @@ func (c *Catalog) rebuildEntries() {
 					Capabilities: caps,
 					CapSources:   capSrc,
 					KnownAs:      knownAs,
+					Discovered:   true,
 					LastChecked:  pChecked,
 				}
 			}
@@ -1631,6 +1643,7 @@ func (c *Catalog) rebuildEntries() {
 					Capabilities: caps,
 					CapSources:   capSrc,
 					KnownAs:      knownAs,
+					Discovered:   true, // exactly one upstream hit: the list names it
 					LastChecked:  pChecked,
 				}
 			default:
@@ -1652,7 +1665,12 @@ func (c *Catalog) rebuildEntries() {
 					Capabilities: caps,
 					CapSources:   capSrc,
 					KnownAs:      knownAs,
-					LastChecked:  pChecked,
+					// The alias spans listed models and its caps resolve from
+					// hits[0] every sweep, so its gaps are discovery-fillable;
+					// ambiguity is carried by the AMBIGUOUS status, not by the
+					// listed gate (issue #74).
+					Discovered:  true,
+					LastChecked: pChecked,
 				}
 			}
 		}

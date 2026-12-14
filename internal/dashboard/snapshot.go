@@ -208,6 +208,11 @@ type providerIndex struct {
 	lastChecked  time.Time
 	hasDiscovery bool
 	discovered   []string
+	// discoverable is the provider's observed capability-field union (the last
+	// successful sweep's stated fields), memoized once per snapshot; empty when
+	// the provider has no discovered entries — never successfully swept, or the
+	// last successful sweep returned no models (all gaps manual).
+	discoverable map[string]bool
 	hasSlots     bool
 	slots        catalog.SlotStats
 	hasQueue     bool
@@ -237,6 +242,9 @@ func buildProviderIndex(cfg *config.Config, cat *catalog.Catalog) map[string]*pr
 		}
 		if ids, ok := cat.DiscoveredModelIDs(id); ok {
 			pi.hasDiscovery, pi.discovered = true, ids
+		}
+		if fields, ok := cat.DiscoverableCapFields(id); ok {
+			pi.discoverable = fields
 		}
 		if slots, ok := cat.ProviderSlots(id); ok {
 			pi.hasSlots, pi.slots = true, slots
@@ -351,9 +359,7 @@ func buildModels(
 		pi := pidx[e.Provider]
 		mv := modelViewFromEntry(e, referenced, pi)
 		if pi != nil {
-			if p, ok := cfg.Providers[e.Provider]; ok && p != nil {
-				mv.MissingAttrs = missingCapabilities(p.Endpoint.Engine, e.Capabilities)
-			}
+			mv.MissingAttrs = missingCapabilities(pi.discoverable, e.Discovered, e.Capabilities)
 			modelPart := strings.TrimPrefix(e.ID, e.Provider+"/")
 			if mv.Aliased {
 				mv.Passthrough = passthroughMatches(pi.passthrough, modelPart)
