@@ -51,16 +51,13 @@ var (
 
 // Server wires the inference data plane and isolated admin control plane.
 type Server struct {
-	router        *router.Router
-	catalog       *catalog.Catalog
-	estimator     *tokenest.Estimator
-	telemetry     *telemetry.Collector
-	control       *control.Manager
-	dialectWarned sync.Map // provider+dialect pairs already warned about
-	// responsesMissing remembers, per canonical model ID and until the stored time,
-	// that the model's server does not serve /v1/responses (see responsesMissingTTL).
-	responsesMissing sync.Map
-	countAuthWarned  sync.Map // providers already warned about for a count_tokens 401/402/403
+	router          *router.Router
+	catalog         *catalog.Catalog
+	estimator       *tokenest.Estimator
+	telemetry       *telemetry.Collector
+	control         *control.Manager
+	dialectWarned   sync.Map // provider+dialect pairs already warned about
+	countAuthWarned sync.Map // providers already warned about for a count_tokens 401/402/403
 	// logger carries count_tokens logs; New sets slog.Default() and tests may replace it.
 	logger          *slog.Logger
 	dashboard       *dashboard.Dashboard
@@ -493,16 +490,24 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		translateResponses := false
 		if endpointPath == responsesPath {
 			clientWire = dialect.Responses
-			// An explicit responses_api decides; undeclared, the route is asked for unless
-			// it was missing a moment ago.
+			// An explicit responses_api (or a live learned negative, which the
+			// catalog overlay reports as responses_api: false) decides; otherwise
+			// the route is asked for unless it was already found missing this request.
 			declared := s.responsesAPIDeclared(cand.CanonicalID)
+			if declared != nil && (cand.IsCatchAll || dec.UsedTopCatchAll) && s.responsesLearnedOnly(cand.CanonicalID) {
+				// A learned negative never prunes a catch-all target (either shape):
+				// catch-alls are never capability-checked by request-time proof, so
+				// the catch-all keeps asking the route and relaying upstream errors.
+				// A DECLARED false still applies.
+				declared = nil
+			}
 			native := cand.ProviderCfg.Speaks(dialect.OpenAI)
 			switch {
 			case !native:
 			case declared != nil:
 				native = *declared
 			default:
-				native = !responsesViaChat[cand.CanonicalID] && (responsesNativeOnly || !s.responsesKnownMissing(cand.CanonicalID))
+				native = !responsesViaChat[cand.CanonicalID]
 			}
 			if !native {
 				if responsesNativeOnly {
@@ -776,7 +781,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			// health: try the next candidate, and relay this answer only if none serves it.
 			if responsesEndpointMissing(upstreamPath, upResp.StatusCode) {
 				stopTTFTTimer()
-				if !responsesNativeOnly && s.responsesAPIDeclared(cand.CanonicalID) == nil {
+				// Configured declarations only: a negative learned by a concurrent
+				// request after this one dispatched must not suppress the retry, so
+				// a learned value reads as absent here.
+				if !responsesNativeOnly && s.responsesAPIDeclaredConfigured(cand.CanonicalID) == nil {
 					// The request does not need the Responses API and nothing says this
 					// model has it: try this same candidate again as Chat Completions
 					// before moving on to another. A model declared responses_api: true
@@ -901,7 +909,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 						s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
 						if responsesViaChat[cand.CanonicalID] {
-							s.noteResponsesMissing(cand.CanonicalID)
+							s.catalog.NoteResponsesMissing(cand.ProviderID, cand.UpstreamModel)
 						}
 						s.router.CommitSessionPin(dec, cand.CanonicalID)
 					}
@@ -1173,7 +1181,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
 				s.router.CommitSessionPin(dec, cand.CanonicalID)
 				if responsesViaChat[cand.CanonicalID] {
-					s.noteResponsesMissing(cand.CanonicalID)
+					s.catalog.NoteResponsesMissing(cand.ProviderID, cand.UpstreamModel)
 				}
 				if upstreamPath == responsesPath {
 					obs := &responsesStateObserver{}

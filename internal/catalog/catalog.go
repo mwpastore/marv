@@ -102,6 +102,18 @@ type QueueStats struct {
 	UpdatedAt time.Time
 }
 
+// ResponsesLearnedTTL is how long marv remembers a learned responses_api
+// negative (a 404/405 from /v1/responses followed by the same request served
+// as Chat Completions). Hard-coded: after it lapses the route is asked for
+// again, so a server upgraded to serve it is noticed without a restart.
+const ResponsesLearnedTTL = 10 * time.Minute
+
+// learnedResponsesNote is the operator-facing provenance note for a learned
+// responses_api value. It must never name the provider or upstream model, and
+// it states the TTL derived from ResponsesLearnedTTL so note and TTL cannot
+// drift apart.
+var learnedResponsesNote = fmt.Sprintf("learned at request time: the server answered 404/405 for /v1/responses and then served the same request as Chat Completions; marv asks the route again after %d minutes", int(ResponsesLearnedTTL.Minutes()))
+
 type modelRuntimeHealth struct {
 	status       HealthStatus
 	reason       string
@@ -127,12 +139,18 @@ type providerRuntime struct {
 	lastChecked       time.Time
 	discovered        map[string]*discoveredModel // raw upstream ID -> info
 	modelHealth       map[string]*modelRuntimeHealth
-	slots             SlotStats
-	queue             QueueStats
-	hasQueue          bool
-	keyIndex          uint64
-	keyBackoffUntil   []time.Time
-	keyQuarantined    []bool
+	// learnedResponsesMissing maps a raw upstream model ID to the time its
+	// learned responses_api negative expires (see ResponsesLearnedTTL).
+	// Aliases sharing an upstream ID share the knowledge. It is deliberately
+	// NOT in discovered: that map is replaced wholesale on every refresh and
+	// would wipe the negative.
+	learnedResponsesMissing map[string]time.Time
+	slots                   SlotStats
+	queue                   QueueStats
+	hasQueue                bool
+	keyIndex                uint64
+	keyBackoffUntil         []time.Time
+	keyQuarantined          []bool
 }
 
 type compiledAlias struct {
@@ -202,14 +220,15 @@ func New(cfg *config.Config, logger *slog.Logger) (*Catalog, error) {
 
 	for id, pCfg := range cfg.Providers {
 		pr := &providerRuntime{
-			id:               id,
-			cfg:              pCfg,
-			referencedModels: refByProvider[id],
-			status:           StatusUnknown,
-			discovered:       make(map[string]*discoveredModel),
-			modelHealth:      make(map[string]*modelRuntimeHealth),
-			keyBackoffUntil:  make([]time.Time, len(pCfg.Keys)),
-			keyQuarantined:   make([]bool, len(pCfg.Keys)),
+			id:                      id,
+			cfg:                     pCfg,
+			referencedModels:        refByProvider[id],
+			status:                  StatusUnknown,
+			discovered:              make(map[string]*discoveredModel),
+			modelHealth:             make(map[string]*modelRuntimeHealth),
+			learnedResponsesMissing: make(map[string]time.Time),
+			keyBackoffUntil:         make([]time.Time, len(pCfg.Keys)),
+			keyQuarantined:          make([]bool, len(pCfg.Keys)),
 		}
 		for _, pat := range pCfg.Passthrough {
 			g, err := glob.Compile(pat)
@@ -512,6 +531,65 @@ func (c *Catalog) applyPassiveOverlay(e *ModelEntry, now time.Time) {
 		e.Status = mh.status
 		e.StatusReason = mh.reason
 	}
+
+	// Overlay a learned responses_api negative (issue #83): e is a shallow copy
+	// of the shared catalog entry, so the Capabilities struct and the
+	// provenance map must be deep-copied before either is written, or the
+	// overlay would mutate the entry every other reader shares.
+	if until, ok := pr.learnedResponsesMissing[e.UpstreamID]; ok && now.Before(until) {
+		if e.Capabilities == nil || e.Capabilities.ResponsesAPI == nil {
+			caps := config.Capabilities{}
+			if e.Capabilities != nil {
+				caps = *e.Capabilities
+			}
+			no := false
+			caps.ResponsesAPI = &no
+			e.Capabilities = &caps
+			srcs := make(config.CapabilityProvenance, len(e.CapSources)+1)
+			for k, v := range e.CapSources {
+				srcs[k] = v
+			}
+			srcs["responses_api"] = config.CapabilitySource{Kind: config.SourceLearned, Note: learnedResponsesNote}
+			e.CapSources = srcs
+		}
+	}
+}
+
+// NoteResponsesMissing records on proof that a provider's server does not
+// serve /v1/responses for upstreamModel: a 404/405 from that route followed
+// by the same request answered as Chat Completions, which rules out an
+// unknown model. The negative is overlaid at read time (Get, ListExposed,
+// ListAll) as responses_api: false with `learned` provenance and expires
+// after ResponsesLearnedTTL, after which the route is asked for again.
+func (c *Catalog) NoteResponsesMissing(providerID, upstreamModel string) {
+	if upstreamModel == "" {
+		return
+	}
+	c.noteResponsesMissingUntil(providerID, upstreamModel, time.Now().Add(ResponsesLearnedTTL))
+}
+
+// NoteResponsesMissingForTest records a learned negative with an explicit
+// expiry, so tests can simulate TTL lapse without waiting.
+func (c *Catalog) NoteResponsesMissingForTest(providerID, upstreamModel string, until time.Time) {
+	c.noteResponsesMissingUntil(providerID, upstreamModel, until)
+}
+
+func (c *Catalog) noteResponsesMissingUntil(providerID, upstreamModel string, until time.Time) {
+	pr, ok := c.providers[providerID]
+	if !ok || upstreamModel == "" {
+		return
+	}
+	now := time.Now()
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+	// Lapse the memory of expired entries on write: an entry nobody re-proves
+	// is never read again, and pruning here keeps the map from growing forever.
+	for id, exp := range pr.learnedResponsesMissing {
+		if !now.Before(exp) {
+			delete(pr.learnedResponsesMissing, id)
+		}
+	}
+	pr.learnedResponsesMissing[upstreamModel] = until
 }
 
 // ListAll returns snapshot copies of EVERY catalog entry (exposed and not, e.g.

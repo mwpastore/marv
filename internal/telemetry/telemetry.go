@@ -75,7 +75,8 @@ type DecisionRecord struct {
 	UpstreamAttempts []UpstreamAttempt `json:"-"`
 
 	// CapabilityRejections lists targets dropped by a capability check and where
-	// the failing value came from (embedded table rule and source URL, config, discovery).
+	// the failing value came from (embedded table rule and source URL, config, discovery,
+	// or learned request-time proof).
 	CapabilityRejections []CapabilityRejection `json:"capability_rejections,omitempty"`
 
 	approxBytes int64

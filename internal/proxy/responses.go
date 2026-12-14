@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/router"
@@ -65,8 +64,10 @@ func responsesTranslatable(ins tokenest.Inspection) bool {
 	return !r.Stateful && !r.Background && !r.StoreRequested && !r.CustomTools && len(r.HostedTools) == 0
 }
 
-// responsesAPIDeclared returns the model's declared capabilities.responses_api, or nil
-// when nothing is declared.
+// responsesAPIDeclared returns the model's capabilities.responses_api as the
+// catalog resolves it — a configured, discovered or tabled value, or a live
+// learned negative from the catalog overlay (provenance kind `learned`) — or
+// nil when no layer states it.
 func (s *Server) responsesAPIDeclared(canonicalID string) *bool {
 	if s.catalog == nil {
 		return nil
@@ -77,31 +78,37 @@ func (s *Server) responsesAPIDeclared(canonicalID string) *bool {
 	return nil
 }
 
-// responsesMissingTTL is how long marv remembers that a model's server answered 404/405
-// for /v1/responses and then served the same request as Chat Completions. Until it
-// lapses, translatable requests skip the failed attempt; after it, the route is asked
-// for again, so a server upgraded to serve it is noticed without a restart.
-const responsesMissingTTL = 10 * time.Minute
-
-// responsesKnownMissing reports whether canonicalID's server is remembered not to serve
-// /v1/responses (see responsesMissingTTL).
-func (s *Server) responsesKnownMissing(canonicalID string) bool {
-	v, ok := s.responsesMissing.Load(canonicalID)
-	if !ok {
+// responsesLearnedOnly reports whether the catalog's resolved responses_api
+// value for canonicalID is a learned negative (provenance kind `learned`).
+func (s *Server) responsesLearnedOnly(canonicalID string) bool {
+	if s.catalog == nil {
 		return false
 	}
-	if time.Now().After(v.(time.Time)) {
-		s.responsesMissing.Delete(canonicalID)
+	e, ok := s.catalog.Get(canonicalID)
+	if !ok || e == nil || e.Capabilities == nil || e.Capabilities.ResponsesAPI == nil {
 		return false
 	}
-	return true
+	src := e.CapSources.Source("responses_api")
+	return src != nil && src.Kind == config.SourceLearned
 }
 
-// noteResponsesMissing remembers that canonicalID's server does not serve /v1/responses.
-// It is called only on proof: a 404/405 from that route followed by a successful answer
-// to the same request as Chat Completions, which rules out an unknown model.
-func (s *Server) noteResponsesMissing(canonicalID string) {
-	s.responsesMissing.Store(canonicalID, time.Now().Add(responsesMissingTTL))
+// responsesAPIDeclaredConfigured returns the configured, discovered or tabled
+// responses_api value only: a learned negative reads as absent. The 404/405
+// Chat Completions retry guard uses this, so a negative learned by a
+// concurrent request after this one dispatched cannot suppress the retry —
+// only an explicit responses_api declaration can.
+func (s *Server) responsesAPIDeclaredConfigured(canonicalID string) *bool {
+	if s.catalog == nil {
+		return nil
+	}
+	e, ok := s.catalog.Get(canonicalID)
+	if !ok || e == nil || e.Capabilities == nil || e.Capabilities.ResponsesAPI == nil {
+		return nil
+	}
+	if src := e.CapSources.Source("responses_api"); src != nil && src.Kind == config.SourceLearned {
+		return nil
+	}
+	return e.Capabilities.ResponsesAPI
 }
 
 // responsesRequestError returns a client-facing reason to reject a /v1/responses request

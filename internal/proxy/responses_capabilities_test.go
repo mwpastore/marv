@@ -307,3 +307,50 @@ providers:
 		t.Fatalf("declared output_limit_field not applied: %s", sentBody())
 	}
 }
+
+// Negative control for the learned filter: a DECLARED responses_api value is
+// still published to clients in both the listing and the single-model path —
+// only the learned kind is dashboard-only.
+func TestDeclaredResponsesAPIVisibleInClientListings(t *testing.T) {
+	h := newResponsesCapsHarness(t)
+	for _, path := range []string{"/v1/models", "/v1/models/tools/m"} {
+		resp, err := http.Get(h.url + path)
+		if err != nil {
+			t.Fatalf("get %s: %v", path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", path, resp.StatusCode, b)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(b, &doc); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		found := false
+		check := func(obj map[string]any) {
+			id, _ := obj["id"].(string)
+			if id != "tools/m" {
+				return
+			}
+			found = true
+			caps, _ := obj["marv_capabilities"].(map[string]any)
+			if caps == nil {
+				t.Fatalf("%s: tools/m must publish its declared capabilities, body=%s", path, b)
+			}
+			if v, _ := caps["responses_api"].(bool); !v {
+				t.Fatalf("%s: declared responses_api: true must be visible, got %v", path, caps["responses_api"])
+			}
+		}
+		if data, ok := doc["data"].([]any); ok {
+			for _, raw := range data {
+				check(raw.(map[string]any))
+			}
+		} else {
+			check(doc)
+		}
+		if !found {
+			t.Fatalf("%s: tools/m not found, body=%s", path, b)
+		}
+	}
+}
