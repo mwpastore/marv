@@ -304,11 +304,13 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 			rec.NoteUpstreamAttemptResponse(upResp.StatusCode)
 
 			// A server without the endpoint's route (llama.cpp without --embeddings
-			// answers 501; a server without the path 404/405) is diagnostically unable
-			// to serve this endpoint, not failing: it is skipped like any pre-commit
-			// failure, and its answer is relayed only if no candidate serves the path.
-			// The breaker is released neutral — the server is healthy, it just does not
-			// serve this endpoint — and no passive failure or catalog record is fed.
+			// answers 501; a server without the path 404/405; a 3xx redirect is not a
+			// valid answer and marv relays it unfollowable — Location is stripped) is
+			// diagnostically unable to serve this endpoint, not failing: it is skipped
+			// like any pre-commit failure, and its answer is relayed only if no candidate
+			// serves the path. The breaker is released neutral — the server is healthy,
+			// it just does not serve this endpoint — and no passive failure or catalog
+			// record is fed.
 			if retrievalEndpointMissing(upResp.StatusCode) {
 				errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 256*1024))
 				lastRespStatus = upResp.StatusCode
@@ -356,9 +358,9 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 			}
 
 			// Everything else — 2xx, and non-retryable 4xx such as a 400 for an
-			// invalid request or a 404 for a server without the route — is relayed
-			// verbatim: nothing has been written downstream yet, so read the whole
-			// response with the size cap before committing.
+			// invalid request (a missing route, 404/405/501, and any 3xx, never reach
+			// here) — is relayed verbatim: nothing has been written downstream yet,
+			// so read the whole response with the size cap before committing.
 			respBody, readErr := io.ReadAll(io.LimitReader(upResp.Body, maxResponseBodyBytes+1))
 			upResp.Body.Close()
 			attemptCancel()
@@ -511,8 +513,14 @@ func (s *Server) handleRetrieval(w http.ResponseWriter, r *http.Request, endpoin
 // retrievalEndpointMissing reports whether a status means the server does not
 // serve this endpoint's path at all (llama.cpp without --embeddings answers 501;
 // a server without the route 404/405), as opposed to rejecting the request.
+// Any 3xx folds in too: a redirect is not a valid answer for these endpoints,
+// and marv relays 3xx with Location stripped by the response-header allow-list
+// (the upstream clients use CheckRedirect: http.ErrUseLastResponse, so marv
+// holds the 3xx itself), so the redirect is unfollowable — treat it as
+// route-not-served rather than relay it.
 func retrievalEndpointMissing(status int) bool {
-	return status == http.StatusNotFound ||
+	return status >= 300 && status < 400 ||
+		status == http.StatusNotFound ||
 		status == http.StatusMethodNotAllowed ||
 		status == http.StatusNotImplemented
 }
