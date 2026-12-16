@@ -1,6 +1,6 @@
 # Design: store interfaces for durable state (WI-08)
 
-**Status:** draft for review. Covers WI-08 and prepares WI-09 (both in [work-items-now.md](../work-items-now.md)) (Postgres) and roadmap 15(c) (Valkey). Read from `internal/store` and its callers on 2026-12-05.
+**Status:** WI-08 is implemented (sections 3, 5 for sessions and response states, 6, and 7 except `InstallDrain` and the control plane); WI-08b and WI-09 are not. Covers WI-08 and prepares WI-09 (both in [work-items-now.md](../work-items-now.md)) (Postgres) and roadmap 15(c) (Valkey). Read from `internal/store` and its callers on 2026-12-05.
 
 ## 1. What the code does today
 
@@ -44,7 +44,7 @@ type SessionStore interface {
     Delete(ctx context.Context, key SessionKey)
     Approx() int // replaces Len(): never does I/O; exact for memory, local view otherwise
 }
-// Same shape for ResponseStateStore (Get, Set, Approx, and its Evictions counter).
+// Same shape for ResponseStateStore (Get, Set, SetIfAbsent, Approx, and its Evictions counter).
 
 // DrainStore and OverrideStore are UNCHANGED (synchronous, no context, infallible). They stay
 // the in-memory read models. DrainStore is called under the breaker lock. Everything the
@@ -101,7 +101,7 @@ With a single replica, Postgres is the durable copy for overrides, drains, versi
 
 ### Retention, eviction and boot loading (decided; resolves review finding R5)
 
-**The problem.** The memory stores are bounded: sessions at 10,000 entries (45-minute TTL) and response states at 50,000 (30-day TTL) by default, both LRU. Expiry is applied lazily on `Get` for sessions; response states are also swept on `Set` and `Len`. A backend that only receives `Set` never learns about evictions or expiry. It would grow without limit and hold rows nothing can read, and the design text "memory is the full working set, loaded at boot" was wrong once the memory cap is smaller than the table.
+**The problem.** The memory stores are bounded: sessions at 10,000 entries (45-minute TTL) and response states at 50,000 (30-day TTL) by default, both LRU. Expiry is applied lazily on `Get` for sessions; response states are also swept on `Set` and `Approx`. A backend that only receives `Set` never learns about evictions or expiry. It would grow without limit and hold rows nothing can read, and the design text "memory is the full working set, loaded at boot" was wrong once the memory cap is smaller than the table.
 
 **Design.**
 
@@ -236,12 +236,12 @@ One table, implemented only in the adapters.
 
 | Store | Backend read fails or times out | Backend write fails | Backend down at boot |
 |---|---|---|---|
-| Sessions | Miss: routed as a new session (may reclassify). Never an error to the client. | Dropped, counted. | Start empty; retry in the background. |
+| Sessions | Miss: routed as a new session (may reclassify). Never an error to the client. | Dropped, counted, retried once by the writer. | Start empty; retry in the background. |
 | Response states | Miss: the request is routed as if no state were known, which is the existing behaviour for an unknown ID. | Dropped, counted, retried once by the writer. | Start empty; warn loudly, since losing these breaks continuations; retry in the background. |
 | Drains | n/a (memory only) | **Returns an error to the admin caller**; nothing applied, because the backend write comes first. | **Refuse to start.** A drain is a safety control, so it must not silently come back empty. |
 | Overrides | n/a (memory only) | **Returns an error to the admin caller**; nothing applied. | **Refuse to start.** Starting empty would drop live route overrides. |
 
-Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` (labels are fixed enums, so bounded). A store that fails repeatedly is skipped for a cooldown rather than retried on every request.
+Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` (labels are fixed enums, so bounded). A store that fails repeatedly (5 times in a row) is skipped for a cooldown (10 s) rather than retried on every request; reads and writes are judged separately, and writes wait in the queue meanwhile. At shutdown a store in cooldown drops what is queued. 
 
 **Boot policy (decided): fail closed only for drains, overrides and keys.** If `state.postgres` is configured and Postgres is unreachable at startup, marv retries the connection and the initial load for a bounded window (`state.connect_timeout`, default 30 s, so a database that starts a few seconds after marv in Kubernetes does not cause a crash loop). It then exits non-zero with an error naming the DSN host, **if any of drains, overrides or database-mode keys depend on it**, because starting with those empty would silently lift drains, drop route overrides or reject every key. Sessions, response states and the ledger never block startup: they start empty or in memory, retry in the background and catch up when the database returns (`marv_store_up{store}` shows which are degraded). There is no global `degrade` mode in v1. A deployment with no `state.postgres` is unaffected and stays memory-only.
 
@@ -266,7 +266,7 @@ At boot, `Load` runs before the listeners start and each unexpired entry is inst
 
 ## 6. Conformance suite
 
-Add `internal/store/storetest`, a table of behavioural tests that any implementation of each backend interface must pass: TTL and expiry, overwrite, delete, bounded size, concurrent access under `-race`, and context cancellation. The memory implementations run it now; the Postgres backend runs the same suite in WI-09, and Valkey later. A `FaultyBackend` test double (configurable latency, errors, hangs) drives the adapter tests.
+Add `internal/store/storetest`, a table of behavioural tests that any implementation of each backend interface must pass: TTL and expiry, overwrite, delete, bounded size, concurrent access under `-race`, and context cancellation. The memory implementations run it now; the Postgres backend runs the same suite in WI-09, and Valkey later. A fault-injecting wrapper (`storetest.Fault`, with configurable latency, errors and hangs) drives the adapter tests.
 
 ## 7. Call-site changes
 
@@ -277,7 +277,7 @@ Add `internal/store/storetest`, a table of behavioural tests that any implementa
 | `router/breaker.go` | **One new method**, `InstallDrain(DrainEntry)`, used both live (after the Manager's commit) and at boot, so a drain keeps the timestamps that were persisted. `DrainStore` and the admission logic are unchanged. |
 | `control/manager.go` | All durable mutations commit through one function under `persistMu` (section 4); `Drain`, `Undrain` and rollback's `ClearDrains` persist through `ControlBackend.Commit` before applying (sections 4 and 5); `State()` stops purging; `OverrideStore` is unchanged; `Len` becomes `Approx`. |
 | `router/metrics.go:144`, `dashboard/snapshot.go:60`, `control/manager.go:669` | `Len()` becomes `Approx()`. |
-| `store/store.go` | `Store` gains the adapters and a constructor taking optional backends; `NewMemory` still builds the pure-memory store, so every existing test and the default deployment are unchanged. |
+| `store/store.go` | `Store` gains the adapters, through `WithBackends`, which takes optional backends; `NewMemory` still builds the pure-memory store, so every existing test and the default deployment are unchanged. |
 
 About a dozen non-test call sites change, all mechanical, and the breaker does not change.
 
@@ -291,7 +291,7 @@ About a dozen non-test call sites change, all mechanical, and the breaker does n
 
 **WI-08 (interfaces and adapters), size M, 5 to 7 days**
 1. **Pure refactor.** Add contexts, `Approx`, the `Backend` interfaces, the adapters wrapping memory-only (no backend), and the conformance suite. No behaviour change; all existing tests pass.
-2. **Failure-policy tests** with `FaultyBackend`, including the three P1 tests in section 5.
+2. **Failure-policy tests** with fault injection (`storetest.Fault`), including the three P1 tests in section 5.
 
 **WI-08b (control-plane commit path), size M to L, 6 to 9 days**
 3. **Prepare/commit split** of `Router.SwapConfig`, the single commit function under `persistMu`, `State()` made read-only, and the overrides, expiry and boot behaviour in section 4.

@@ -47,7 +47,7 @@ func routeAndCommit(t *testing.T, rt *Router, req Request) *Decision {
 	if err != nil {
 		t.Fatalf("route: %v", err)
 	}
-	rt.CommitSessionPin(dec, dec.Candidates[0].CanonicalID)
+	rt.CommitSessionPin(context.Background(), dec, dec.Candidates[0].CanonicalID)
 	return dec
 }
 
@@ -158,7 +158,7 @@ func TestReclassifyOnTriggerStepDownThenSticky(t *testing.T) {
 	if !dec.SessionEscalated || dec.Candidates[0].CanonicalID != "local/lite-vision-64k" {
 		t.Fatalf("step down: escalated=%v first=%s", dec.SessionEscalated, dec.Candidates[0].CanonicalID)
 	}
-	pin, ok := rt.Sessions().Get(dec.sessionKey)
+	pin, ok := rt.Sessions().Get(context.Background(), dec.sessionKey)
 	if !ok || pin.TargetID != "local/lite-vision-64k" || pin.VirtualModelID != policyLabVM || pin.ClassName != "lite" || pin.ClassIndex != 0 {
 		t.Fatalf("pin after step down = %+v (ok=%v), want lite/0 on local/lite-vision-64k", pin, ok)
 	}
@@ -185,7 +185,7 @@ func TestReclassifyOnTriggerStepDownThenSticky(t *testing.T) {
 	if !dec.SessionEscalated || dec.ClassifierChoice != "big" || dec.Candidates[0].CanonicalID != "cloud/big" {
 		t.Fatalf("re-escalation: escalated=%v choice=%q first=%s", dec.SessionEscalated, dec.ClassifierChoice, dec.Candidates[0].CanonicalID)
 	}
-	if pin, _ := rt.Sessions().Get(dec.sessionKey); pin.ClassName != "big" || pin.ClassIndex != 2 {
+	if pin, _ := rt.Sessions().Get(context.Background(), dec.sessionKey); pin.ClassName != "big" || pin.ClassIndex != 2 {
 		t.Fatalf("pin after re-escalation = %+v, want big/2", pin)
 	}
 }

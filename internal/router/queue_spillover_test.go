@@ -327,7 +327,7 @@ virtual_providers:
 	if err != nil || dec1.Candidates[0].CanonicalID != "v1/m" {
 		t.Fatalf("turn 1: expected v1/m, got %+v err=%v", dec1, err)
 	}
-	rt.CommitSessionPin(dec1, "v1/m")
+	rt.CommitSessionPin(context.Background(), dec1, "v1/m")
 
 	cat.SetProviderQueueForTest("v1", catalog.QueueStats{Waiting: 50, UpdatedAt: time.Now()})
 	dec2, err := rt.Route(context.Background(), req)

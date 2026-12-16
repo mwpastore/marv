@@ -1074,14 +1074,14 @@ virtual_providers:
 	}
 
 	// 3. Generic X-Session-ID header is ignored (no new session created), while oversized X-Marv-Session-ID is hashed.
-	beforeLen := rt.Sessions().Len()
+	beforeLen := rt.Sessions().Approx()
 	postWithSession("virtual/resilient", "X-Session-ID", "generic-other-proxy-id", false)
-	if rt.Sessions().Len() != beforeLen {
-		t.Fatalf("generic X-Session-ID header must be ignored; session count changed from %d to %d", beforeLen, rt.Sessions().Len())
+	if rt.Sessions().Approx() != beforeLen {
+		t.Fatalf("generic X-Session-ID header must be ignored; session count changed from %d to %d", beforeLen, rt.Sessions().Approx())
 	}
 	hugeID := strings.Repeat("A", 8192)
 	postWithSession("virtual/resilient", "X-Marv-Session-ID", hugeID, false)
-	if rt.Sessions().Len() != beforeLen+1 {
+	if rt.Sessions().Approx() != beforeLen+1 {
 		t.Fatalf("expected hashed X-Marv-Session-ID to create 1 session")
 	}
 }

@@ -25,7 +25,7 @@ These are estimates for one engineer who knows the codebase, made from reading t
 | WI-05 | Attempt and fallback response headers | 5 | S | WI-05a (WI-01 for retry counts) |
 | WI-06 | GenAI-convention metrics | 5 | M | none |
 | WI-07 | Body fields in CEL rules | 6 | S | a rule that needs one (unscheduled) |
-| WI-08 | Store interface hardening | 15(a) | M (was S) | none |
+| WI-08 | Store interface hardening (**done**) | 15(a) | M (was S) | none |
 | WI-08b | Durable commit path in the control plane | 15(a) | L (9 to 13 days) | WI-08 |
 | WI-09 | Postgres backend | 15(b) | L | WI-08, WI-08b |
 | WI-10 | Usage accounting and RPM/TPM limits | 3 | M | none (limits are in memory by design) |
@@ -180,6 +180,8 @@ Totals: 5 S, 6 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b 
 
 ## WI-08. Store interface hardening (roadmap 15(a)). Size M (5 to 7 days)
 
+**Status: done.** No behaviour change, and nothing configures a backend yet: `store.WithBackends` is what WI-09 calls. Warm-up from `LoadRecent`, the periodic `Prune`, and calling `Store.Close` at shutdown are left to WI-09, with the backend that needs them.
+
 **Scope (revised after reading the call sites; full reasoning in [design/store-interfaces.md](design/store-interfaces.md)).** Prepare `internal/store` for durable and shared backends without changing behaviour. The original plan, a context and error return on all four interfaces, would put I/O under the circuit breaker's mutex (`DrainStore` is called inside the admission check) and push error handling into about 20 call sites. Instead: hot-path interfaces stay error-free and gain a context, a separate `Backend` interface (context and errors) is what Postgres and Valkey implement, and one adapter per store owns timeouts, error-to-miss conversion and metrics. `DrainStore` is unchanged and stays the in-memory read model. The control-plane changes (durable commit path, drain persistence) are WI-08b.
 
 **Acceptance criteria**
@@ -188,7 +190,7 @@ Totals: 5 S, 6 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b 
 - The response-state adapter reads through to the backend on a memory miss with a 50 ms timeout (decided); the session adapter does not.
 - Session and response-state backend errors become misses and dropped writes; both use a bounded drop-oldest writer. Counters `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` exist with fixed-enum labels.
 - Three P1 tests: a non-local session pin is refused for a `:local-only` request even if the backend returned it; a response-state target outside the requested model's route tree is not honoured; a backend failure never routes a `:local-only` request to a non-local target.
-- The existing store, router, proxy and control tests pass apart from signature updates, and a `FaultyBackend` test double (latency, errors, hangs) drives the adapter tests.
+- The existing store, router, proxy and control tests pass apart from signature updates, and a fault-injecting test double (`storetest.Fault`: latency, errors, hangs) drives the adapter tests.
 - `CommitSessionPin` (`internal/router/router.go:694`, three callers in `proxy/proxy.go`) takes a context, a signature change rather than a mechanical edit. The response-state back-fill for the previous response uses a new `SetIfAbsent` (decided, design 4I).
 - Asynchronous writes use a context detached from the request, with their own timeout, so a client disconnect cannot cancel a persistence write (`rememberResponsesState` runs after the response is relayed and does a get-then-set).
 - A benchmark shows the adapters add no meaningful overhead on the memory-only path (no hard threshold until measured).

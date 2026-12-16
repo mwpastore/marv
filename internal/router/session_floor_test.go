@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"slices"
 	"testing"
 
@@ -141,7 +142,7 @@ func TestHighWaterMarkFirstTurnCatchAllHasNoFloor(t *testing.T) {
 	if !dec.UsedCatchAll {
 		t.Fatalf("turn 1 should bail out to the catch-all, got first=%s", dec.Candidates[0].CanonicalID)
 	}
-	if pin, _ := rt.Sessions().Get(dec.sessionKey); len(pin.Floors) != 0 {
+	if pin, _ := rt.Sessions().Get(context.Background(), dec.sessionKey); len(pin.Floors) != 0 {
 		t.Fatalf("catch-all-only session should have no floor, got %v", pin.Floors)
 	}
 
@@ -171,7 +172,7 @@ func TestHighWaterMarkFloorPerNestedModel(t *testing.T) {
 	if dec.Candidates[0].CanonicalID != "local/mid-text-16k" {
 		t.Fatalf("turn 1: first=%s, want outer-nested -> inner-small", dec.Candidates[0].CanonicalID)
 	}
-	pin, _ := rt.Sessions().Get(dec.sessionKey)
+	pin, _ := rt.Sessions().Get(context.Background(), dec.sessionKey)
 	if pin.Floors[outer] != "outer-nested" || pin.Floors[inner] != "inner-small" {
 		t.Fatalf("floors after turn 1 = %v", pin.Floors)
 	}
@@ -190,7 +191,7 @@ func TestHighWaterMarkFloorPerNestedModel(t *testing.T) {
 	if dec.Candidates[0].CanonicalID != "cloud/big" {
 		t.Fatalf("turn 2: first=%s, want outer-nested -> inner-big", dec.Candidates[0].CanonicalID)
 	}
-	pin, _ = rt.Sessions().Get(dec.sessionKey)
+	pin, _ = rt.Sessions().Get(context.Background(), dec.sessionKey)
 	if pin.Floors[outer] != "outer-nested" || pin.Floors[inner] != "inner-big" {
 		t.Fatalf("floors after turn 2 = %v", pin.Floors)
 	}

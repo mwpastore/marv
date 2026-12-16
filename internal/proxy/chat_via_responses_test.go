@@ -71,7 +71,7 @@ func TestChatViaResponses(t *testing.T) {
 		}
 	}
 	// Nothing was stored, so there is nothing to remember.
-	if n := h.rt.ResponseStates().Len(); n != 0 {
+	if n := h.rt.ResponseStates().Approx(); n != 0 {
 		t.Errorf("%d translated responses were remembered as upstream state", n)
 	}
 
