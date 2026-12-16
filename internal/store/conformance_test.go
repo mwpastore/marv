@@ -153,6 +153,12 @@ func TestAdapterWritesThrough(t *testing.T) {
 	if err := s.Close(bg); err != nil {
 		t.Fatal(err)
 	}
+	if st, _ := s.ResponseStates.Get(bg, respKey("c")); st.TargetID != "p/c" {
+		t.Errorf("memory kept %+v over the stored entry", st)
+	}
+	if st, _ := s.ResponseStates.Get(bg, respKey("b")); st.TargetID != "p/b" {
+		t.Errorf("memory has %+v for an entry that was absent", st)
+	}
 
 	pin, ok, _ := sessions.Get(bg, kept)
 	mem, _ := s.Sessions.Get(bg, kept)
@@ -315,6 +321,7 @@ func TestAdapterWriteFailures(t *testing.T) {
 	eventually(t, "two attempts", func() bool { return stats(t, s, store.StoreSessions).Errors[store.OpWrite] == 2 })
 	s.Sessions.Delete(ctx, store.SessionKey{SessionID: "a"})
 	eventually(t, "two attempts to delete", func() bool { return stats(t, s, store.StoreSessions).Errors[store.OpDelete] == 2 })
+	eventually(t, "both to be given up", func() bool { return stats(t, s, store.StoreSessions).Dropped == 2 })
 	if n := fault.Calls(); n != 4 {
 		t.Errorf("%d calls, want 4", n)
 	}
@@ -367,7 +374,53 @@ func TestAdapterCloseIsBounded(t *testing.T) {
 	if err := s.Close(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
 		t.Errorf("Close: %v after %s", err, time.Since(start))
 	}
-	if st := stats(t, s, store.StoreSessions); st.Dropped+st.Errors[store.OpWrite] != 3 {
-		t.Errorf("stats %+v do not account for the three writes", st)
+	if st := stats(t, s, store.StoreSessions); st.Dropped != 3 || st.Errors[store.OpWrite] != 0 {
+		t.Errorf("stats %+v, want three writes given up and no backend error", st)
 	}
+}
+
+// Nor does it wait out a cooldown for every write that is left, even without a deadline.
+func TestAdapterCloseWhileBackendIsDown(t *testing.T) {
+	fault := &storetest.Fault{}
+	fault.Set(errors.New("down"), 0, false)
+	s := persisted(t, 100, time.Hour, fault, store.AdapterOptions{FailureLimit: 3, Cooldown: time.Hour})
+	for i := range 20 {
+		s.Sessions.Set(context.Background(), store.SessionKey{SessionID: fmt.Sprint(i)}, store.SessionPin{TargetID: "p/m"})
+	}
+	start := time.Now()
+	if err := s.Close(context.Background()); err != nil || time.Since(start) > 5*time.Second {
+		t.Errorf("Close: %v after %s", err, time.Since(start))
+	}
+	if st := stats(t, s, store.StoreSessions); st.Dropped != 20 || st.Errors[store.OpWrite] != 3 {
+		t.Errorf("stats %+v, want all 20 given up after 3 failures", st)
+	}
+}
+
+// A backend that misses the read timeout can still take writes.
+func TestAdapterSlowReadsDoNotStopWrites(t *testing.T) {
+	ctx := context.Background()
+	b := slowReads{storetest.NewResponseStateBackend(time.Hour)}
+	s := store.NewMemory(0, 0, 0, 0).WithBackends(store.Backends{ResponseStates: b}, store.AdapterOptions{ReadTimeout: time.Millisecond, FailureLimit: 2, Cooldown: time.Hour})
+	for i := range 5 {
+		s.ResponseStates.Get(ctx, respKey(fmt.Sprint("unknown", i)))
+	}
+	for i := range 20 {
+		s.ResponseStates.Set(ctx, respKey(fmt.Sprint(i)), store.ResponseState{TargetID: "p/m"})
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := stats(t, s, store.StoreResponseStates); st.Dropped != 0 || st.Errors[store.OpRead] != 2 {
+		t.Errorf("stats %+v, want two failed reads and no write lost", st)
+	}
+	if rows, err := b.LoadRecent(ctx, 100); len(rows) != 20 || err != nil {
+		t.Errorf("%d rows stored, %v, want 20", len(rows), err)
+	}
+}
+
+type slowReads struct{ store.ResponseStateBackend }
+
+func (b slowReads) Get(ctx context.Context, _ store.ResponseStateKey) (store.ResponseState, bool, error) {
+	<-ctx.Done()
+	return store.ResponseState{}, false, ctx.Err()
 }

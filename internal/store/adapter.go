@@ -26,7 +26,9 @@ type AdapterOptions struct {
 	WriteTimeout time.Duration
 	// QueueSize bounds the writes waiting per store; the oldest is dropped (1024).
 	QueueSize int
-	// After FailureLimit failures in a row a backend is left alone for Cooldown (5, 10s).
+	// After FailureLimit failed reads in a row, reads leave the backend alone for Cooldown
+	// (5, 10s). Writes likewise, separately: a backend too slow for ReadTimeout may still
+	// keep up with writes.
 	FailureLimit int
 	Cooldown     time.Duration
 }
@@ -63,8 +65,10 @@ func (s *Store) WithBackends(b Backends, opts AdapterOptions) *Store {
 	return &out
 }
 
-// Close stops the background writers after they have written what is queued, or when ctx is
-// done. Entries set afterwards stay in memory only. A pure in-memory Store has none.
+// Close stops the background writers after they have written what is queued. It gives up,
+// dropping the rest, when ctx is done or the backend is failing (see
+// AdapterOptions.FailureLimit). Entries set afterwards stay in memory only. A pure in-memory
+// Store has no writers.
 func (s *Store) Close(ctx context.Context) error {
 	var err error
 	for _, l := range s.links() {
@@ -97,8 +101,8 @@ func (op BackendOp) String() string { return [...]string{"read", "write", "delet
 // BackendStats counts what a store's backend failed to do since the process started.
 type BackendStats struct {
 	Store   string
-	Errors  map[BackendOp]uint64 // has every op the store uses
-	Dropped uint64               // queued writes dropped: too many waiting, or still waiting at Close
+	Errors  map[BackendOp]uint64 // failed calls, retries included; has every op the store uses
+	Dropped uint64               // writes given up: failed twice, too many waiting, or left over at Close
 }
 
 // BackendStats returns the stats of each store that has a backend.
@@ -187,7 +191,21 @@ func (p *persistedResponseStates) SetIfAbsent(ctx context.Context, key ResponseS
 	if !p.ResponseStateStore.SetIfAbsent(ctx, key, st) {
 		return false
 	}
-	p.link.enqueue(OpWrite, func(ctx context.Context) error { return p.backend.SetIfAbsent(ctx, key, st) })
+	p.link.enqueue(OpWrite, func(ctx context.Context) error {
+		if err := p.backend.SetIfAbsent(ctx, key, st); err != nil {
+			return err
+		}
+		// The backend may have had an entry that memory did not know of. It is the better
+		// one, so it replaces st in memory too, unless something newer already has.
+		row, ok, err := p.backend.Get(ctx, key)
+		if err != nil || !ok {
+			return nil // written, which is what counts
+		}
+		if cur, ok := p.ResponseStateStore.Get(ctx, key); ok && cur == st {
+			p.ResponseStateStore.Set(ctx, key, row)
+		}
+		return nil
+	})
 	return true
 }
 
@@ -200,16 +218,23 @@ type backendLink struct {
 	errors  [numBackendOps]atomic.Uint64
 	dropped atomic.Uint64
 
-	mu       sync.Mutex
-	queue    []queuedWrite // oldest first, at most opts.QueueSize
-	closed   bool
-	failures int       // in a row
-	retryAt  time.Time // no calls before this, when failures reached the limit
+	mu     sync.Mutex
+	queue  []queuedWrite // oldest first, at most opts.QueueSize
+	closed bool
+	reads  backendHealth
+	writes backendHealth
 
-	wake chan struct{} // capacity 1: the queue or closed changed
-	stop context.Context
-	halt context.CancelFunc // ends the writer without waiting for the queue
-	done chan struct{}
+	wake    chan struct{} // capacity 1: something was queued
+	closing chan struct{} // closed by close: write out the queue and end
+	stop    context.Context
+	halt    context.CancelFunc // ends the writer without waiting for the queue
+	done    chan struct{}
+}
+
+// backendHealth decides when to leave a backend alone. backendLink.mu guards it.
+type backendHealth struct {
+	failures int       // in a row
+	retryAt  time.Time // no calls before this, once failures reached the limit
 }
 
 type queuedWrite struct {
@@ -218,7 +243,7 @@ type queuedWrite struct {
 }
 
 func newBackendLink(store string, opts AdapterOptions) *backendLink {
-	l := &backendLink{store: store, opts: opts.withDefaults(), wake: make(chan struct{}, 1), done: make(chan struct{})}
+	l := &backendLink{store: store, opts: opts.withDefaults(), wake: make(chan struct{}, 1), closing: make(chan struct{}), done: make(chan struct{})}
 	l.stop, l.halt = context.WithCancel(context.Background())
 	go l.run()
 	return l
@@ -226,7 +251,7 @@ func newBackendLink(store string, opts AdapterOptions) *backendLink {
 
 // read makes one backend read for a request, and reports whether it succeeded.
 func (l *backendLink) read(ctx context.Context, do func(context.Context) error) bool {
-	if l.cooldown() > 0 {
+	if l.cooldown(&l.reads) > 0 {
 		return false
 	}
 	callCtx, cancel := context.WithTimeout(ctx, l.opts.ReadTimeout)
@@ -235,7 +260,7 @@ func (l *backendLink) read(ctx context.Context, do func(context.Context) error) 
 	if err != nil && ctx.Err() != nil {
 		return false // the client went away, which says nothing about the backend
 	}
-	l.note(OpRead, err)
+	l.note(&l.reads, OpRead, err)
 	return err == nil
 }
 
@@ -254,10 +279,6 @@ func (l *backendLink) enqueue(op BackendOp, do func(context.Context) error) {
 	}
 	l.queue = append(l.queue, queuedWrite{op, do})
 	l.mu.Unlock()
-	l.signal()
-}
-
-func (l *backendLink) signal() {
 	select {
 	case l.wake <- struct{}{}:
 	default:
@@ -269,27 +290,28 @@ func (l *backendLink) signal() {
 func (l *backendLink) run() {
 	defer close(l.done)
 	for {
-		if wait := l.cooldown(); wait > 0 {
+		if wait := l.cooldown(&l.writes); wait > 0 {
 			select {
 			case <-time.After(wait):
-			case <-l.stop.Done():
-				return
+			case <-l.closing:
+				return // waiting out the cooldown for each write left could take hours
 			}
 		}
-		w, ok, closed := l.next()
+		w, ok := l.next()
 		if !ok {
-			if closed {
-				return
-			}
 			select {
 			case <-l.wake:
-			case <-l.stop.Done():
+				continue
+			case <-l.closing:
+			}
+			// Nothing is queued after closing, but something may have been just before.
+			if w, ok = l.next(); !ok {
 				return
 			}
-			continue
 		}
-		if l.write(w) != nil && l.stop.Err() == nil && l.cooldown() == 0 {
-			_ = l.write(w) // once more: most failures are a lost connection
+		// Once more if it fails: usually that is a lost connection.
+		if !l.write(w) && (l.cooldown(&l.writes) > 0 || !l.write(w)) {
+			l.dropped.Add(1)
 		}
 		if l.stop.Err() != nil {
 			return
@@ -297,58 +319,66 @@ func (l *backendLink) run() {
 	}
 }
 
-func (l *backendLink) write(w queuedWrite) error {
+func (l *backendLink) write(w queuedWrite) bool {
+	if l.stop.Err() != nil {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(l.stop, l.opts.WriteTimeout)
 	defer cancel()
 	err := w.do(ctx)
-	l.note(w.op, err)
-	return err
+	if err != nil && l.stop.Err() != nil {
+		return false // cut off by close, which says nothing about the backend
+	}
+	l.note(&l.writes, w.op, err)
+	return err == nil
 }
 
-func (l *backendLink) next() (w queuedWrite, ok, closed bool) {
+func (l *backendLink) next() (w queuedWrite, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.queue) == 0 {
-		return queuedWrite{}, false, l.closed
+		return queuedWrite{}, false
 	}
 	w = l.queue[0]
 	l.queue[0] = queuedWrite{}
 	l.queue = l.queue[1:]
-	return w, true, l.closed
+	return w, true
 }
 
 // note records how a call went. After enough failures in a row the backend is left alone
 // for a while; the first call after that decides whether to keep waiting.
-func (l *backendLink) note(op BackendOp, err error) {
+func (l *backendLink) note(h *backendHealth, op BackendOp, err error) {
 	if err != nil {
 		l.errors[op].Add(1)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err == nil {
-		l.failures = 0
+		h.failures = 0
 		return
 	}
-	if l.failures++; l.failures >= l.opts.FailureLimit {
-		l.retryAt = time.Now().Add(l.opts.Cooldown)
+	if h.failures++; h.failures >= l.opts.FailureLimit {
+		h.retryAt = time.Now().Add(l.opts.Cooldown)
 	}
 }
 
 // cooldown returns how long to leave the backend alone, or 0.
-func (l *backendLink) cooldown() time.Duration {
+func (l *backendLink) cooldown(h *backendHealth) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.failures < l.opts.FailureLimit {
+	if h.failures < l.opts.FailureLimit {
 		return 0
 	}
-	return max(0, time.Until(l.retryAt))
+	return max(0, time.Until(h.retryAt))
 }
 
 func (l *backendLink) close(ctx context.Context) error {
 	l.mu.Lock()
-	l.closed = true
+	if !l.closed {
+		l.closed = true
+		close(l.closing)
+	}
 	l.mu.Unlock()
-	l.signal()
 	var err error
 	select {
 	case <-l.done:

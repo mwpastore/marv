@@ -1165,11 +1165,6 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
 				s.router.CommitSessionPin(context.WithoutCancel(r.Context()), dec, cand.CanonicalID)
-				if endpointPath == responsesPath {
-					obs := &responsesStateObserver{}
-					obs.noteBody(respBody)
-					s.rememberResponsesState(context.WithoutCancel(r.Context()), auth.VirtualKeyID, ins, obs, cand, upKey)
-				}
 				// Remember the real thought signatures this gemini answer carries with
 				// its tool calls, for a later turn of the conversation (issue #105).
 				sigRec.body(upstreamBody)
@@ -1194,6 +1189,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
 			w.WriteHeader(upResp.StatusCode)
 			_, _ = w.Write(respBody)
+			if endpointPath == responsesPath && upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+				obs := &responsesStateObserver{}
+				obs.noteBody(upstreamBody)
+				s.rememberResponsesState(context.WithoutCancel(r.Context()), auth.VirtualKeyID, ins, obs, cand, upKey)
+			}
 			rec.Usage = bodyTokenUsage(upResp.StatusCode, upstreamBody)
 
 			rec.DurationMs = time.Since(start).Milliseconds()

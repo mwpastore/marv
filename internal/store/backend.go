@@ -9,8 +9,9 @@ import (
 // which the request path uses, its calls can wait and fail; an adapter (see WithBackends)
 // joins the two. internal/store/storetest has the conformance tests for an implementation.
 //
-// Every method returns promptly once ctx is done. A row expires once its UpdatedAt is older
-// than the backend's TTL, from when no method returns it, whether or not Prune has run.
+// Every method returns promptly once ctx is done: Store.Close waits for a call in progress. A
+// row expires once its age, by UpdatedAt, is more than the backend's TTL, from when no method
+// returns it, whether or not Prune has run. One that is set already expired need not be kept.
 type SessionBackend interface {
 	Get(ctx context.Context, key SessionKey) (SessionPin, bool, error)
 	// Set inserts or replaces. The caller stamps UpdatedAt.

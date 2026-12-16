@@ -153,7 +153,7 @@ func (o *responsesStateObserver) noteLine(line []byte) {
 //   - the conversation it belongs to;
 //   - the previous response the request named, which that key has now shown it can see.
 //
-// It runs once the client has its answer, so ctx must not end with the request.
+// It runs once the answer is written, so ctx must not end with the request.
 func (s *Server) rememberResponsesState(ctx context.Context, virtualKeyID string, ins tokenest.Inspection, o *responsesStateObserver, cand router.ResolvedTarget, upstreamKey string) {
 	states := s.router.ResponseStates()
 	if states == nil || o == nil || o.failed {
