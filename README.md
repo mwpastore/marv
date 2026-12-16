@@ -7,7 +7,7 @@
 - **Virtual models.** Name a route once (`virtual/coder`) and give it a primary, weighted fallbacks, a local fallback, or an LLM classifier that picks among classes. They nest, and cycles are rejected. → [virtual-models.md](docs/virtual-models.md), [routing.md](docs/routing.md)
 - **Local-first, fail-closed privacy.** Append `:local-only` to a model name, or set `force_local_only` on a key, and nothing leaves your network: non-local targets are pruned, local fallbacks promoted, and a hard transport guard backs it up. → [privacy.md](docs/privacy.md)
 - **Cloud and local providers side by side.** Passthrough, aliasing and multi-key rotation for hosted APIs; discovery, slot and queue awareness for llama.cpp, vLLM and Ollaya. → [cloud-providers.md](docs/cloud-providers.md), [local-providers.md](docs/local-providers.md)
-- **One endpoint, three dialects.** OpenAI Chat Completions and Responses, Anthropic Messages and TypeSafe, passed through losslessly when client and upstream agree and translated (including streaming, tools, vision and thinking) when they do not. → [dialects.md](docs/dialects.md), [responses-api.md](docs/responses-api.md), [typesafe.md](docs/typesafe.md)
+- **One endpoint, three dialects.** OpenAI Chat Completions, Anthropic Messages and TypeSafe, passed through losslessly when client and upstream agree and translated (including streaming, tools, vision and thinking) when they do not. The OpenAI Responses API is relayed, never translated, to upstreams that serve it. → [dialects.md](docs/dialects.md), [responses-api.md](docs/responses-api.md), [typesafe.md](docs/typesafe.md)
 - **Capability-aware, fail-open.** marv prunes targets that are *known* not to fit (no vision, too small a window) before sending, never because it does not know. Discovery, an offline embedded table and per-model overrides, with provenance; `marv probe` asks local servers for the overrides discovery cannot read. → [capabilities.md](docs/capabilities.md)
 - **Sticky sessions, escalation, circuit breakers.** Conversations stay on one model until they outgrow it; saturated or failing servers are routed around; first-token deadlines let slow targets fall back. → [resilience.md](docs/resilience.md)
 - **Observable.** Structured routing-decision logs, Prometheus metrics, optional OTLP traces. → [observability.md](docs/observability.md)
@@ -198,7 +198,7 @@ virtual_providers:
 | [Local-only routing and local fallbacks](docs/privacy.md) | `:local-only`, `force_local_only`, fail-closed guarantees |
 | [Sticky sessions, escalation, circuit breakers](docs/resilience.md) | Session pinning, spillover, first-token deadline |
 | [Dialects and translation](docs/dialects.md) | Native multi-dialect providers, cross-dialect translation, token counting |
-| [OpenAI Responses API](docs/responses-api.md) | Passthrough, translation, server-held state |
+| [OpenAI Responses API](docs/responses-api.md) | Relay only (never translated), server-held state |
 | [TypeSafe and Ollaya](docs/typesafe.md) | The `typesafe` dialect, `/v1/systemone` |
 | [Embeddings and rerank](docs/retrieval.md) | `/v1/embeddings` and `/v1/rerank`: passthrough, routing, local-only |
 | [Capabilities: discovery, gaps, overrides](docs/capabilities.md) | What marv knows about models and how to correct it |

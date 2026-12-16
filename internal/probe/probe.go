@@ -85,8 +85,7 @@ type Check struct {
 type Change struct {
 	Field string `json:"field"`
 	// Current is the resolved value now (nil when unknown) and Source the layer
-	// that set it: embedded_table, provider_default, discovery, model_config or
-	// learned (request-time proof).
+	// that set it: embedded_table, provider_default, discovery or model_config.
 	Current any    `json:"current,omitempty"`
 	Source  string `json:"source,omitempty"`
 	Value   any    `json:"value"`

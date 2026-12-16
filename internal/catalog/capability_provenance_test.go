@@ -117,21 +117,12 @@ func TestCheckCapabilitiesWithSourcesErrorText(t *testing.T) {
 		{config.SourceProviderDefault, "(vision is set in marv's config)"},
 		{config.SourceModelConfig, "(vision is set in marv's config)"},
 		{config.SourceDiscovery, "(vision was discovered from the upstream server)"},
-		{config.SourceLearned, "(vision was learned at request time; marv will ask the route again)"},
 	} {
 		c := &config.Capabilities{Vision: boolPtr(false)}
 		err := CheckCapabilitiesWithSources(c, config.CapabilityProvenance{"vision": {Kind: tc.kind}}, RequestCapabilities{HasImages: true})
 		if err == nil || err.Error() != "model does not support vision "+tc.want {
 			t.Errorf("%s: got %v", tc.kind, err)
 		}
-	}
-
-	// A learned source's Note is operator-facing: it is never echoed into the
-	// client-facing rejection text, and the fixed suffix is used with or without one.
-	leaky := config.CapabilitySource{Kind: config.SourceLearned, Note: "provider-secret upstream-secret"}
-	err = CheckCapabilitiesWithSources(&config.Capabilities{Vision: boolPtr(false)}, config.CapabilityProvenance{"vision": leaky}, RequestCapabilities{HasImages: true})
-	if err == nil || err.Error() != "model does not support vision (vision was learned at request time; marv will ask the route again)" || strings.Contains(err.Error(), "secret") {
-		t.Errorf("learned source must use the fixed client suffix and never echo its note: %v", err)
 	}
 
 	// Same outcome with and without provenance across every check.

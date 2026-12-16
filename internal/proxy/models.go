@@ -175,30 +175,8 @@ func newModelObject(e *catalog.ModelEntry, snap *router.Snapshot) modelObject {
 		MarvVariantOf:    e.VariantOf,
 		MarvLocal:        e.Local,
 		MarvVirtual:      e.Virtual,
-		MarvCapabilities: clientCapabilities(e),
+		MarvCapabilities: e.Capabilities,
 	}
-}
-
-// clientCapabilities returns the capabilities to publish in /v1/models: the
-// entry's own minus any field a runtime layer learned about this server.
-// A learned negative (provenance kind `learned`, catalog read-time overlay)
-// is dashboard-only, so clients must never see a marv_capabilities value no
-// declared or discovered layer set.
-func clientCapabilities(e *catalog.ModelEntry) *config.Capabilities {
-	if e.Capabilities == nil || e.CapSources == nil {
-		return e.Capabilities
-	}
-	if s := e.CapSources.Source("responses_api"); s == nil || s.Kind != config.SourceLearned {
-		return e.Capabilities
-	}
-	cp := *e.Capabilities
-	cp.ResponsesAPI = nil
-	if len(cp.SetFields()) == 0 {
-		// The overlay created the Capabilities for the learned negative alone:
-		// omit marv_capabilities entirely rather than publish an empty object.
-		return nil
-	}
-	return &cp
 }
 
 func modelObjectForKey(e *catalog.ModelEntry, auth *router.AuthResult) modelObject {

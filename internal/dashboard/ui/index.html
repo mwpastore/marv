@@ -200,7 +200,6 @@ const SOURCE_LABELS = {
   provider_default: "provider default_capabilities",
   discovery: "discovered from the server",
   model_config: "per-model config",
-  learned: "learned at request time",
 };
 
 function sourceTitle(s) {
@@ -209,7 +208,6 @@ function sourceTitle(s) {
   if (s.via) t += " via known_as " + s.via;
   if (s.rule) t += " (rule " + s.rule + ")";
   if (s.url) t += " — " + s.url;
-  if (s.note) t += " — " + s.note;
   return t;
 }
 

@@ -35,7 +35,7 @@ func TestGeminiThoughtSignaturePlaceholder(t *testing.T) {
 				return
 			}
 			if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
-				// Like Gemini, no Responses API: marv retries as Chat Completions.
+				// Like Gemini, no Responses API.
 				http.NotFound(w, r)
 				return
 			}
@@ -124,15 +124,6 @@ providers:
 	post("/v1/messages", anthropicHistory("google/gemini-4-neon"))
 	if got := sent("gemini"); !strings.HasPrefix(got, "/v1beta/openai/v1/chat/completions ") || !strings.Contains(got, placeholder) || !strings.Contains(got, `"model":"gemini-4-neon"`) {
 		t.Fatalf("translated request should carry the placeholder and the bare model ID, got %s", got)
-	}
-
-	// Translated from the Responses API.
-	post("/v1/responses", `{"model":"google/gemini-4-neon","input":[
-		{"role":"user","content":"weather in Paris?"},
-		{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Paris\"}"},
-		{"type":"function_call_output","call_id":"call_1","output":"18C"}]}`)
-	if got := sent("gemini"); !strings.Contains(got, "/chat/completions ") || !strings.Contains(got, placeholder) {
-		t.Fatalf("translated Responses request should carry the placeholder, got %s", got)
 	}
 
 	// Passthrough from a client that dropped extra_content.
@@ -279,53 +270,6 @@ providers:
 		t.Fatalf("the scrub's drop message %q should be captured from the passthrough POST, got %q", geminiScrubDropLogMsg, logs.messages())
 	}
 
-	// Translated from the Responses API: since issue #115 the translator itself
-	// omits prompt_cache_key toward a gemini-engine target (the proxy sets
-	// RequestOptions.RejectsPromptCacheKey from Endpoint.Engine at the call
-	// site), so the field never reaches the scrub — the scrub stays as defense
-	// in depth for client-forwarded bodies. The debug-log assertion below is
-	// what pins the call-site wiring: the field is the only gemini-rejected
-	// field the translator can synthesize, so a correct translation produces no
-	// "dropped gemini-rejected request fields" log at all, while a mis-threaded
-	// fact (translator emits, scrub drops) would log one. The translator's
-	// parallel_tool_calls (emitted when the request declares tools AND
-	// parallel_tool_calls) SURVIVES translation: the live probe showed Gemini
-	// accepts it.
-	logs.reset()
-	post("/v1/responses", `{"model":"google/gemini-4-neon","input":[{"role":"user","content":"weather?"}],
-		"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],
-		"parallel_tool_calls":true,"prompt_cache_key":"pk"}`)
-	got = sent("gemini")
-	if strings.Contains(got, `"prompt_cache_key"`) {
-		t.Fatalf("translated responses request should not carry prompt_cache_key, got %s", got)
-	}
-	for _, msg := range logs.messages() {
-		if msg == geminiScrubDropLogMsg {
-			t.Fatal("the gemini scrub dropped a field on a translated responses request: the translator must not emit prompt_cache_key toward gemini in the first place (issue #115)")
-		}
-	}
-	if !strings.Contains(got, `"parallel_tool_calls":true`) {
-		t.Fatalf("translated responses request should keep parallel_tool_calls (Gemini accepts it), got %s", got)
-	}
-	if !strings.Contains(got, `"tools":[`) || !strings.Contains(got, `"messages":[`) {
-		t.Fatalf("translated responses request should keep tools and messages, got %s", got)
-	}
-
-	// Positive control for the prompt_cache_key pin above: the SAME Responses
-	// request to a non-gemini provider must arrive with marv-synthesized
-	// prompt_cache_key INTACT — otherwise the absence assertion above could pass
-	// because the translator never emitted the field at all.
-	post("/v1/responses", `{"model":"plain/plain-model","input":[{"role":"user","content":"weather?"}],
-		"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}],
-		"parallel_tool_calls":true,"prompt_cache_key":"pk"}`)
-	got = sent("plain")
-	if !strings.Contains(got, `"prompt_cache_key":"pk"`) {
-		t.Fatalf("non-gemini translated request should keep marv-synthesized prompt_cache_key, got %s", got)
-	}
-	if !strings.Contains(got, `"parallel_tool_calls":true`) {
-		t.Fatalf("non-gemini translated request should keep parallel_tool_calls, got %s", got)
-	}
-
 	// Scrub and thought-signature hook compose: a dirty body with an unsigned
 	// assistant tool call still gets the placeholder, with the drop-fields gone.
 	post("/v1/chat/completions", `{"model":"google/gemini-4-neon","seed":42,"messages":[
@@ -354,8 +298,7 @@ providers:
 // and above. Unlike captureHandler in count_tokens_test.go (Warn and above), it
 // lets a test observe the proxy's debug logs — e.g. the gemini scrub's
 // "dropped gemini-rejected request fields", whose presence means a
-// gemini-rejected field reached the choke point instead of being suppressed at
-// its source (issue #115).
+// gemini-rejected field reached the choke point.
 type debugCapture struct {
 	mu   sync.Mutex
 	msgs []string
@@ -369,12 +312,6 @@ func (c *debugCapture) Handle(_ context.Context, r slog.Record) error {
 	c.msgs = append(c.msgs, r.Message)
 	c.mu.Unlock()
 	return nil
-}
-
-func (c *debugCapture) reset() {
-	c.mu.Lock()
-	c.msgs = nil
-	c.mu.Unlock()
 }
 
 func (c *debugCapture) messages() []string {

@@ -4,7 +4,7 @@ marv speaks three client dialects on its data plane:
 
 | Dialect | Endpoints |
 |---|---|
-| `openai` | `POST /v1/chat/completions`, `POST /v1/responses` ([responses-api.md](responses-api.md)), `GET /v1/models` |
+| `openai` | `POST /v1/chat/completions`, `POST /v1/responses` (relayed only, never translated: [responses-api.md](responses-api.md)), `GET /v1/models` |
 | `anthropic` | `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /v1/models` |
 | `typesafe` | `POST /v1/systemone`, `GET /v1/models` ([typesafe.md](typesafe.md)) |
 
