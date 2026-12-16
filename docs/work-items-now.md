@@ -190,7 +190,7 @@ Totals: 5 S, 6 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b 
 - The response-state adapter reads through to the backend on a memory miss with a 50 ms timeout (decided); the session adapter does not.
 - Session and response-state backend errors become misses and dropped writes; both use a bounded drop-oldest writer. Counters `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` exist with fixed-enum labels.
 - Three P1 tests: a non-local session pin is refused for a `:local-only` request even if the backend returned it; a response-state target outside the requested model's route tree is not honoured; a backend failure never routes a `:local-only` request to a non-local target.
-- The existing store, router, proxy and control tests pass apart from signature updates, and a `FaultyBackend` test double (latency, errors, hangs) drives the adapter tests.
+- The existing store, router, proxy and control tests pass apart from signature updates, and a fault-injecting test double (`storetest.Fault`: latency, errors, hangs) drives the adapter tests.
 - `CommitSessionPin` (`internal/router/router.go:694`, three callers in `proxy/proxy.go`) takes a context, a signature change rather than a mechanical edit. The response-state back-fill for the previous response uses a new `SetIfAbsent` (decided, design 4I).
 - Asynchronous writes use a context detached from the request, with their own timeout, so a client disconnect cannot cancel a persistence write (`rememberResponsesState` runs after the response is relayed and does a get-then-set).
 - A benchmark shows the adapters add no meaningful overhead on the memory-only path (no hard threshold until measured).

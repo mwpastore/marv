@@ -50,6 +50,39 @@ func state(target string, at time.Time) store.ResponseState {
 	return store.ResponseState{TargetID: target, ProviderID: "p", KeyFingerprint: "fp", Tokens: 7, UpdatedAt: at}
 }
 
+// pins and states return values to write over one another: every field set, every field set
+// to something else, and as empty as marv writes them (a simple virtual model's pin; state
+// on a keyless provider whose size is unknown).
+func pins(at time.Time) []store.SessionPin {
+	return []store.SessionPin{
+		pin("p/m", at),
+		{TargetID: "q/n", VirtualModelID: "virtual/n", ClassName: "small", ClassIndex: 1, UpdatedAt: at.Add(time.Second), Floors: map[string]string{"virtual/n": "small", "virtual/o": "mid"}},
+		{TargetID: "p/m", ClassIndex: -1, UpdatedAt: at.Add(2 * time.Second)},
+	}
+}
+
+func states(at time.Time) []store.ResponseState {
+	return []store.ResponseState{
+		state("p/m", at),
+		{TargetID: "q/n", ProviderID: "q", KeyFingerprint: "other", Tokens: 9, UpdatedAt: at.Add(time.Second)},
+		{TargetID: "p/m", ProviderID: "p", UpdatedAt: at.Add(2 * time.Second)},
+	}
+}
+
+// An instant is the same in any location, and no floors are the same as an empty map.
+func normalPin(p store.SessionPin) store.SessionPin {
+	p.UpdatedAt = p.UpdatedAt.UTC()
+	if len(p.Floors) == 0 {
+		p.Floors = nil
+	}
+	return p
+}
+
+func normalState(s store.ResponseState) store.ResponseState {
+	s.UpdatedAt = s.UpdatedAt.UTC()
+	return s
+}
+
 // SessionStore tests an implementation of store.SessionStore that holds maxEntries pins for
 // an hour.
 func SessionStore(t *testing.T, newStore func(maxEntries int, ttl time.Duration) store.SessionStore) {
@@ -211,10 +244,9 @@ func SessionBackend(t *testing.T, newBackend func(t *testing.T, ttl time.Duratio
 	b := newBackend(t, testTTL)
 	backend(t, backendUnderTest[store.SessionKey, store.SessionPin]{
 		reset: func(t *testing.T) { b = newBackend(t, testTTL) },
-		keys:  sessionKeys(), value: pin,
-		target: func(p store.SessionPin) string { return p.TargetID },
-		get:    func(ctx context.Context, k store.SessionKey) (store.SessionPin, bool, error) { return b.Get(ctx, k) },
-		set:    func(ctx context.Context, k store.SessionKey, p store.SessionPin) error { return b.Set(ctx, k, p) },
+		keys:  sessionKeys(), value: pin, values: pins, normal: normalPin,
+		get: func(ctx context.Context, k store.SessionKey) (store.SessionPin, bool, error) { return b.Get(ctx, k) },
+		set: func(ctx context.Context, k store.SessionKey, p store.SessionPin) error { return b.Set(ctx, k, p) },
 		recent: func(ctx context.Context, n int) ([]store.SessionKey, []store.SessionPin, error) {
 			es, err := b.LoadRecent(ctx, n)
 			var ks []store.SessionKey
@@ -252,8 +284,7 @@ func ResponseStateBackend(t *testing.T, newBackend func(t *testing.T, ttl time.D
 	b := newBackend(t, testTTL)
 	backend(t, backendUnderTest[store.ResponseStateKey, store.ResponseState]{
 		reset: func(t *testing.T) { b = newBackend(t, testTTL) },
-		keys:  stateKeys(), value: state,
-		target: func(s store.ResponseState) string { return s.TargetID },
+		keys:  stateKeys(), value: state, values: states, normal: normalState,
 		get: func(ctx context.Context, k store.ResponseStateKey) (store.ResponseState, bool, error) {
 			return b.Get(ctx, k)
 		},
@@ -277,9 +308,15 @@ func ResponseStateBackend(t *testing.T, newBackend func(t *testing.T, ttl time.D
 		ctx, b, keys := context.Background(), newBackend(t, testTTL), stateKeys()
 		must(t, b.SetIfAbsent(ctx, keys[0], state("p/first", time.Now())))
 		must(t, b.SetIfAbsent(ctx, keys[0], state("p/second", time.Now())))
-		must(t, b.Set(ctx, keys[1], state("p/old", time.Now().Add(-testTTL-time.Minute))))
-		must(t, b.SetIfAbsent(ctx, keys[1], state("p/new", time.Now())))
-		for k, want := range map[store.ResponseStateKey]string{keys[0]: "p/first", keys[1]: "p/new"} {
+		// Over an expired row it writes a whole new one, whatever is and is not set in it.
+		for _, fresh := range states(time.Now().UTC().Truncate(time.Millisecond)) {
+			must(t, b.Set(ctx, keys[1], state("p/old", time.Now().Add(-testTTL-time.Minute))))
+			must(t, b.SetIfAbsent(ctx, keys[1], fresh))
+			if got, ok, err := b.Get(ctx, keys[1]); !ok || err != nil || normalState(got) != fresh {
+				t.Errorf("over an expired row: got %+v, %v, %v, want %+v", got, ok, err, fresh)
+			}
+		}
+		for k, want := range map[store.ResponseStateKey]string{keys[0]: "p/first"} {
 			if got, ok, err := b.Get(ctx, k); !ok || err != nil || got.TargetID != want {
 				t.Errorf("got %+v, %v, %v, want %s", got, ok, err, want)
 			}
@@ -295,7 +332,8 @@ type backendUnderTest[K comparable, V any] struct {
 	reset  func(*testing.T)
 	keys   []K
 	value  func(target string, updated time.Time) V
-	target func(V) string
+	values func(updated time.Time) []V // to write over one another
+	normal func(V) V                   // equal values become identical
 	get    func(context.Context, K) (V, bool, error)
 	set    func(context.Context, K, V) error
 	recent func(context.Context, int) ([]K, []V, error)
@@ -314,13 +352,25 @@ func backend[K comparable, V any](t *testing.T, b backendUnderTest[K, V]) {
 			must(t, b.set(ctx, k, b.value(fmt.Sprint("p/", i), now)))
 		}
 		for i, k := range b.keys {
-			if got, ok, err := b.get(ctx, k); !ok || err != nil || !reflect.DeepEqual(got, b.value(fmt.Sprint("p/", i), now)) {
+			if got, ok, err := b.get(ctx, k); !ok || err != nil || !reflect.DeepEqual(b.normal(got), b.value(fmt.Sprint("p/", i), now)) {
 				t.Errorf("%+v: got %+v, %v, %v", k, got, ok, err)
 			}
 		}
-		must(t, b.set(ctx, b.keys[0], b.value("p/new", now)))
-		if got, _, _ := b.get(ctx, b.keys[0]); b.target(got) != "p/new" {
-			t.Errorf("after overwrite: %+v", got)
+	})
+	t.Run("every field is replaced", func(t *testing.T) {
+		b.reset(t)
+		vs := b.values(now)
+		for from := range vs {
+			for to := range vs {
+				must(t, b.set(ctx, b.keys[0], vs[from]))
+				must(t, b.set(ctx, b.keys[0], vs[to]))
+				if got, ok, err := b.get(ctx, b.keys[0]); !ok || err != nil || !reflect.DeepEqual(b.normal(got), b.normal(vs[to])) {
+					t.Errorf("value %d over %d: got %+v, %v, %v, want %+v", to, from, got, ok, err, vs[to])
+				}
+			}
+			if _, rows, err := b.recent(ctx, 1); err != nil || len(rows) != 1 || !reflect.DeepEqual(b.normal(rows[0]), b.normal(vs[len(vs)-1])) {
+				t.Errorf("LoadRecent: %+v, %v", rows, err)
+			}
 		}
 	})
 	t.Run("missing", func(t *testing.T) {
@@ -361,7 +411,7 @@ func backend[K comparable, V any](t *testing.T, b backendUnderTest[K, V]) {
 		if err != nil || !reflect.DeepEqual(ks, b.keys[:3]) {
 			t.Fatalf("LoadRecent(3) = %v, %v, want the three newest, newest first", ks, err)
 		}
-		if !reflect.DeepEqual(vs[1], b.value("p/1", ago(time.Minute))) {
+		if !reflect.DeepEqual(b.normal(vs[1]), b.value("p/1", ago(time.Minute))) {
 			t.Errorf("LoadRecent value = %+v", vs[1])
 		}
 		if ks, _, err := b.recent(ctx, 100); len(ks) != 4 || err != nil {
@@ -388,6 +438,34 @@ func backend[K comparable, V any](t *testing.T, b backendUnderTest[K, V]) {
 		}
 		if res, err := b.prune(ctx, now.Add(2*testTTL), 1); err != nil || res != (store.PruneResult{Expired: 1}) {
 			t.Errorf("later: %+v, %v (now is the caller's)", res, err)
+		}
+	})
+	t.Run("prune expired rows before counting", func(t *testing.T) {
+		b.reset(t)
+		must(t, b.set(ctx, b.keys[0], b.value("p/expired", ago(testTTL+time.Minute))))
+		for i := 1; i < 4; i++ {
+			must(t, b.set(ctx, b.keys[i], b.value("p/m", ago(time.Duration(i)*time.Minute))))
+		}
+		if res, err := b.prune(ctx, now, 2); err != nil || res != (store.PruneResult{Expired: 1, OverCap: 1}) {
+			t.Errorf("with an expired row: %+v, %v", res, err)
+		}
+		if ks, _, _ := b.recent(ctx, 5); !reflect.DeepEqual(ks, b.keys[1:3]) {
+			t.Errorf("left %v, want the two newest rows", ks)
+		}
+		if res, err := b.prune(ctx, now, -1); err != nil || res != (store.PruneResult{}) {
+			t.Errorf("a negative cap: %+v, %v, want none", res, err)
+		}
+	})
+	t.Run("ties", func(t *testing.T) {
+		b.reset(t)
+		for _, k := range b.keys {
+			must(t, b.set(ctx, k, b.value("p/m", now)))
+		}
+		if res, err := b.prune(ctx, now, 2); err != nil || res.OverCap != len(b.keys)-2 {
+			t.Errorf("prune of equally old rows: %+v, %v, want exactly the cap left", res, err)
+		}
+		if ks, _, err := b.recent(ctx, 1); len(ks) != 1 || err != nil {
+			t.Errorf("LoadRecent(1) of equally old rows: %d, %v", len(ks), err)
 		}
 	})
 	t.Run("cancellation", func(t *testing.T) {

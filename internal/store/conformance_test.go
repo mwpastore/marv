@@ -212,6 +212,30 @@ func TestAdapterReadsStateThroughButNotSessions(t *testing.T) {
 	}
 }
 
+// Nor does finding a better entry in the backend undo what was learned since.
+func TestAdapterReconcileKeepsNewerEntry(t *testing.T) {
+	ctx := context.Background()
+	fault := &storetest.Fault{}
+	backend := storetest.NewResponseStateBackend(time.Hour)
+	s := store.NewMemory(0, 0, 0, 0).WithBackends(store.Backends{ResponseStates: storetest.FaultyResponseStates{ResponseStateBackend: backend, Fault: fault}}, store.AdapterOptions{})
+	if err := backend.Set(ctx, respKey("a"), store.ResponseState{TargetID: "p/stored", UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	fault.Set(nil, 50*time.Millisecond, false) // the writer is still busy when the next one comes
+	s.ResponseStates.SetIfAbsent(ctx, respKey("a"), store.ResponseState{TargetID: "p/guess"})
+	s.ResponseStates.Set(ctx, respKey("a"), store.ResponseState{TargetID: "p/new"})
+	eventually(t, "the first write and its check", func() bool { return fault.Calls() >= 3 })
+	if st, _ := s.ResponseStates.Get(ctx, respKey("a")); st.TargetID != "p/new" {
+		t.Errorf("memory went back to %+v", st)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, _ := backend.Get(ctx, respKey("a")); st.TargetID != "p/new" {
+		t.Errorf("stored %+v", st)
+	}
+}
+
 // An entry learned while a read was on its way is newer than what the read brings back.
 func TestAdapterReadDoesNotReplaceNewerEntry(t *testing.T) {
 	ctx := context.Background()
@@ -423,4 +447,20 @@ type slowReads struct{ store.ResponseStateBackend }
 func (b slowReads) Get(ctx context.Context, _ store.ResponseStateKey) (store.ResponseState, bool, error) {
 	<-ctx.Done()
 	return store.ResponseState{}, false, ctx.Err()
+}
+
+// A write queued just before Close is written.
+func TestAdapterCloseWritesWhatIsQueued(t *testing.T) {
+	ctx, backend := context.Background(), storetest.NewSessionBackend(time.Hour)
+	for i := range 200 {
+		s := store.NewMemory(0, 0, 0, 0).WithBackends(store.Backends{Sessions: backend}, store.AdapterOptions{})
+		key := store.SessionKey{SessionID: fmt.Sprint(i)}
+		s.Sessions.Set(ctx, key, store.SessionPin{TargetID: "p/m"})
+		if err := s.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, _ := backend.Get(ctx, key); !ok {
+			t.Fatalf("write %d was lost", i)
+		}
+	}
 }

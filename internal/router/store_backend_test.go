@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,6 +48,9 @@ func TestNonLocalPinIsRefusedForLocalOnly(t *testing.T) {
 	if err != nil && !errors.Is(err, ErrLocalOnlyViolation) {
 		t.Fatal(err)
 	}
+	if dec.SessionHit || dec.EscalationReason != "local_only_privacy" {
+		t.Errorf("the pin itself was not refused: hit %v, escalation %q", dec.SessionHit, dec.EscalationReason)
+	}
 	for _, c := range dec.Candidates {
 		if !c.Local {
 			t.Errorf("a :local-only request may go to %s", c.CanonicalID)
@@ -57,7 +61,7 @@ func TestNonLocalPinIsRefusedForLocalOnly(t *testing.T) {
 func TestStateCollectorStoreBackends(t *testing.T) {
 	rt, cat, cfg := newMetricsTestRouter(t, metricsTestYAML)
 	for series := range gather(t, rt) {
-		if len(series) > 11 && series[:11] == "marv_store_" {
+		if strings.HasPrefix(series, "marv_store_") {
 			t.Errorf("a store in memory only has %s", series)
 		}
 	}
@@ -87,6 +91,12 @@ func TestStateCollectorStoreBackends(t *testing.T) {
 	} {
 		if v, ok := got[series]; !ok || v != want {
 			t.Errorf("%s = %v (present %v), want %v", series, v, ok, want)
+		}
+		delete(got, series)
+	}
+	for series := range got {
+		if strings.HasPrefix(series, "marv_store_") {
+			t.Errorf("unexpected %s: sessions are never read, nor response states deleted", series)
 		}
 	}
 }

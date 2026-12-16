@@ -43,7 +43,7 @@ func TestMemoryResponseStates(t *testing.T) {
 	s.Get(context.Background(), respKey("a"))
 	s.Set(context.Background(), respKey("d"), ResponseState{TargetID: "p/m"})
 	if _, ok := s.Get(context.Background(), respKey("b")); ok || s.Approx() != 3 {
-		t.Fatalf("expected b evicted and 3 entries, Len=%d b present=%v", s.Approx(), ok)
+		t.Fatalf("expected b evicted and 3 entries, Approx=%d b present=%v", s.Approx(), ok)
 	}
 	if _, ok := s.Get(context.Background(), respKey("a")); !ok {
 		t.Fatalf("a was evicted although it was used most recently")
@@ -60,7 +60,7 @@ func TestMemoryResponseStates(t *testing.T) {
 		t.Fatalf("c after replace: %+v, %v", got, ok)
 	}
 	if s.Approx() != 1 { // d is 65m old and was never read
-		t.Fatalf("expired entries are not counted: Len=%d", s.Approx())
+		t.Fatalf("expired entries are not counted: Approx=%d", s.Approx())
 	}
 }
 
@@ -82,7 +82,7 @@ func TestMemoryResponseStatesConcurrent(t *testing.T) {
 		<-done
 	}
 	if s.Approx() > 50 {
-		t.Fatalf("Len %d exceeds the bound", s.Approx())
+		t.Fatalf("Approx %d exceeds the bound", s.Approx())
 	}
 }
 
@@ -96,7 +96,7 @@ func TestMemoryResponseStatesSweepAndEvictions(t *testing.T) {
 	check := func(when string, n int, evicted uint64) {
 		t.Helper()
 		if s.Approx() != n || s.Evictions() != evicted || len(s.items) != n || s.byUse.Len() != n || s.byAge.Len() != n {
-			t.Fatalf("%s: Len=%d evictions=%d (items %d, lists %d/%d), want %d and %d", when, s.Approx(), s.Evictions(), len(s.items), s.byUse.Len(), s.byAge.Len(), n, evicted)
+			t.Fatalf("%s: Approx=%d evictions=%d (items %d, lists %d/%d), want %d and %d", when, s.Approx(), s.Evictions(), len(s.items), s.byUse.Len(), s.byAge.Len(), n, evicted)
 		}
 	}
 

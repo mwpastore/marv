@@ -102,7 +102,7 @@ func (op BackendOp) String() string { return [...]string{"read", "write", "delet
 type BackendStats struct {
 	Store   string
 	Errors  map[BackendOp]uint64 // failed calls, retries included; has every op the store uses
-	Dropped uint64               // writes given up: failed twice, too many waiting, or left over at Close
+	Dropped uint64               // writes given up: failed for good, too many waiting, or left over at Close
 }
 
 // BackendStats returns the stats of each store that has a backend.
