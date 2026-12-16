@@ -27,7 +27,10 @@ providers:
       thinking_form: adaptive | manual | none
       sampling_params: <bool>
       output_limit_field: max_tokens | max_completion_tokens
-      # Responses API
+      # OpenAI APIs the model is served on
+      chat_completions: <bool>     # false: requests marv would send to the model's
+                                   # /v1/chat/completions go to /v1/responses instead,
+                                   # translated; unset or true: they do not
       responses_api: <bool>        # false: never sent /v1/responses; unset: marv tries the route
       hosted_tools: [<tool type>, ...]   # any type but function and custom; [] = none,
                                          # unset = unknown (upstream decides)
@@ -72,6 +75,7 @@ Declared per model under `providers.<p>.models.<id>.capabilities`, or for the wh
 | `thinking_form` | `adaptive`, `manual` or `none`: how translated requests ask an Anthropic upstream to think |
 | `sampling_params` | `false` drops `temperature` and `top_p` from translated requests |
 | `output_limit_field` | `max_tokens` or `max_completion_tokens` for OpenAI upstreams |
+| `chat_completions` | `false` sends requests for the model's Chat Completions route to `/v1/responses` instead, see [responses-api.md](responses-api.md#models-that-need-the-responses-api). Config only: never discovered, probed or in the built-in table |
 | `responses_api`, `hosted_tools` | Responses API support, see [responses-api.md](responses-api.md) |
 
 ```yaml

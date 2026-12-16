@@ -181,6 +181,7 @@ func cloneCapabilities(c *Capabilities) *Capabilities {
 		ThinkingForm:      c.ThinkingForm,
 		SamplingParams:    cloneBoolPtr(c.SamplingParams),
 		OutputLimitField:  c.OutputLimitField,
+		ChatCompletions:   cloneBoolPtr(c.ChatCompletions),
 		ResponsesAPI:      cloneBoolPtr(c.ResponsesAPI),
 		HostedTools:       cloneStringsPtr(c.HostedTools),
 	}

@@ -53,6 +53,7 @@ type openAIReasoning struct {
 type openAIMessage struct {
 	Role             string              `json:"role"`
 	Content          json.RawMessage     `json:"content,omitempty"`
+	Refusal          string              `json:"refusal,omitempty"`
 	Name             string              `json:"name,omitempty"`
 	ToolCallID       string              `json:"tool_call_id,omitempty"`
 	ToolCalls        []openAIToolCall    `json:"tool_calls,omitempty"`
@@ -115,6 +116,7 @@ type openAIChoice struct {
 type openAIResponseMsg struct {
 	Role             string              `json:"role"`
 	Content          *string             `json:"content"`
+	Refusal          string              `json:"refusal,omitempty"`
 	ReasoningContent string              `json:"reasoning_content,omitempty"`
 	Reasoning        string              `json:"reasoning,omitempty"`
 	ToolCalls        []openAIToolCall    `json:"tool_calls,omitempty"`
@@ -122,10 +124,15 @@ type openAIResponseMsg struct {
 }
 
 type openAIUsage struct {
-	PromptTokens        int                        `json:"prompt_tokens"`
-	CompletionTokens    int                        `json:"completion_tokens"`
-	TotalTokens         int                        `json:"total_tokens"`
-	PromptTokensDetails *openAIPromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	PromptTokens            int                            `json:"prompt_tokens"`
+	CompletionTokens        int                            `json:"completion_tokens"`
+	TotalTokens             int                            `json:"total_tokens"`
+	PromptTokensDetails     *openAIPromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *openAICompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+}
+
+type openAICompletionTokensDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
 }
 
 type openAIPromptTokensDetails struct {

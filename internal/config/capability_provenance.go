@@ -59,6 +59,7 @@ var CapabilityFields = []string{
 	"thinking_form",
 	"sampling_params",
 	"output_limit_field",
+	"chat_completions",
 	"responses_api",
 	"hosted_tools",
 }
@@ -81,6 +82,7 @@ func (c *Capabilities) SetFields() []string {
 		c.ThinkingForm != "",
 		c.SamplingParams != nil,
 		c.OutputLimitField != "",
+		c.ChatCompletions != nil,
 		c.ResponsesAPI != nil,
 		c.HostedTools != nil,
 	}

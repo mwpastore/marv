@@ -1541,7 +1541,7 @@ func (c *Catalog) rebuildEntries() {
 			if variantExposed[uid] || uidAlias[uid] != "" {
 				continue
 			}
-			parent, ok := splitVariantSuffix(uid)
+			parent, ok := config.SplitVariantSuffix(uid)
 			if !ok {
 				continue
 			}
@@ -1744,7 +1744,7 @@ func (c *Catalog) rebuildEntries() {
 		if canon != e.Provider+"/"+e.UpstreamID {
 			continue
 		}
-		baseUID, ok := splitVariantSuffix(e.UpstreamID)
+		baseUID, ok := config.SplitVariantSuffix(e.UpstreamID)
 		if !ok {
 			continue
 		}
@@ -2013,26 +2013,6 @@ func resolveVirtualCaps(target *ModelEntry, vm *config.VirtualModel) (*config.Ca
 	return base, prov, inherited
 }
 
-// splitVariantSuffix splits uid at the last ':' inside its final path segment,
-// reporting the candidate base. It returns ok=false when there is no such colon
-// (org-style slashes are never split, and bare model tags like "llama3:8b" without
-// a discovered base are ordinary IDs) or when the suffix is ":local-only": marv
-// reserves that token as a downstream request modifier stripped before catalog
-// lookup, so an upstream literally listing "<base>:local-only" must not become a
-// routable variant identity.
-func splitVariantSuffix(uid string) (base string, ok bool) {
-	slash := strings.LastIndexByte(uid, '/')
-	colon := strings.LastIndexByte(uid, ':')
-	if colon <= slash || colon == len(uid)-1 {
-		return "", false
-	}
-	base = uid[:colon]
-	if base == "" || base+":local-only" == uid {
-		return "", false
-	}
-	return base, true
-}
-
 // isBatchOnlyModelID reports whether an upstream model ID carries a ":batch"
 // tag in its final path segment ("vendor/model:batch", also stacked as in
 // "model:batch:free"). Upstreams list these for their separate batch endpoint;
@@ -2062,7 +2042,7 @@ func mergedVariantOverrides(pCfg *config.ProviderConfig, modelName string) *conf
 	var chain []string
 	for cur := modelName; ; {
 		chain = append(chain, cur)
-		base, ok := splitVariantSuffix(cur)
+		base, ok := config.SplitVariantSuffix(cur)
 		if !ok {
 			break
 		}
@@ -2091,7 +2071,7 @@ func knownAsFor(pCfg *config.ProviderConfig, modelName string) string {
 	var chain []string
 	for cur := modelName; ; {
 		chain = append(chain, cur)
-		base, ok := splitVariantSuffix(cur)
+		base, ok := config.SplitVariantSuffix(cur)
 		if !ok {
 			break
 		}

@@ -21,7 +21,8 @@ import (
 // Completions, not another spelling of it: it is stateful and many OpenAI-compatible
 // servers do not implement it. marv only relays it: a request goes unchanged (apart from
 // the model rewrite) to a provider that speaks OpenAI and serves the route, and is never
-// translated into Chat Completions or Anthropic Messages.
+// translated into Chat Completions or Anthropic Messages. In the other direction, a model
+// declared chat_completions: false is asked here on behalf of those clients.
 const responsesPath = "/v1/responses"
 
 // responsesRelayOnly is the client-facing reason a model cannot serve a /v1/responses
@@ -33,21 +34,44 @@ const responsesRelayOnly = "/v1/responses requests are relayed only to upstreams
 // though the HTTP status was 2xx.
 var errUpstreamResponseFailed = errors.New("upstream reported the response as failed")
 
-// checkResponsesEgress is the last guard before a /v1/responses request leaves marv. It
-// fails closed: the request goes unchanged, so it may only go to a provider that natively
-// speaks OpenAI, at its own /v1/responses route (anywhere else it would lose its `input`
-// and arrive as an empty conversation).
-func checkResponsesEgress(endpointPath string, p *config.ProviderConfig, upstreamURL string) error {
-	if endpointPath != responsesPath {
+// checkResponsesEgress is the last guard before a request leaves marv for, or from, the
+// Responses API. It fails closed:
+//   - a /v1/responses request goes unchanged, so it may only go to a provider that
+//     natively speaks OpenAI, at its own /v1/responses route (anywhere else it would lose
+//     its `input` and arrive as an empty conversation);
+//   - any other request may go to that route only as marv's own translation, which must
+//     say store: false: the client cannot refer to state it does not know was kept.
+func checkResponsesEgress(endpointPath string, translated bool, body []byte, p *config.ProviderConfig, upstreamURL string) error {
+	u, err := url.Parse(upstreamURL)
+	toResponses := err == nil && strings.HasSuffix(u.Path, responsesPath)
+	if endpointPath != responsesPath && !toResponses {
 		return nil
 	}
 	if p == nil || !p.Speaks("openai") {
 		return fmt.Errorf("%w: %s requires a provider that natively serves the OpenAI Responses API", router.ErrDialectMismatch, responsesPath)
 	}
-	if u, err := url.Parse(upstreamURL); err != nil || !strings.HasSuffix(u.Path, responsesPath) {
+	if !toResponses {
 		return fmt.Errorf("%w: %s request may only be sent to an upstream %s route", router.ErrDialectMismatch, responsesPath, responsesPath)
 	}
+	if endpointPath != responsesPath {
+		var req struct {
+			Store *bool `json:"store"`
+		}
+		if !translated || json.Unmarshal(body, &req) != nil || req.Store == nil || *req.Store {
+			return fmt.Errorf("%w: only a request translated with store: false may be sent to an upstream %s route", router.ErrDialectMismatch, responsesPath)
+		}
+	}
 	return nil
+}
+
+// chatViaResponses reports whether requests marv would send to the model's Chat
+// Completions route go to /v1/responses instead (capabilities.chat_completions: false).
+func (s *Server) chatViaResponses(canonicalID string) bool {
+	if s.catalog == nil {
+		return false
+	}
+	e, ok := s.catalog.Get(canonicalID)
+	return ok && e != nil && e.Capabilities != nil && e.Capabilities.ChatCompletions != nil && !*e.Capabilities.ChatCompletions
 }
 
 // responsesCandidateError returns why a routed candidate cannot serve a /v1/responses
@@ -155,7 +179,7 @@ func (s *Server) noteResponsesUnsupported(providerID, upstreamURL string, status
 		"provider", providerID,
 		"url", upstreamURL,
 		"status", status,
-		"hint", "the provider does not serve the OpenAI Responses API at this URL (many OpenAI-compatible servers implement only /v1/chat/completions); marv tries the next candidate and never translates the request. Declare responses_api: false in the provider's default_capabilities so routing skips it (an unknown model can also cause this)",
+		"hint", "the provider does not serve the OpenAI Responses API at this URL (many OpenAI-compatible servers implement only /v1/chat/completions); marv tries the next candidate. Declare responses_api: false in the provider's default_capabilities so routing skips it, and do not set chat_completions: false there (an unknown model can also cause this)",
 	)
 }
 

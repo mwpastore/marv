@@ -525,9 +525,11 @@ func TestResponsesNeverSentToNonNativeProvider(t *testing.T) {
 	}
 }
 
-// checkResponsesEgress is the last guard before a /v1/responses request leaves marv. It
-// must refuse whatever an earlier layer lets through: the request is never translated, so
-// it may go only to a native /v1/responses route on a provider that speaks OpenAI.
+// checkResponsesEgress is the last guard before a request leaves marv for, or from, the
+// Responses API. It must refuse whatever an earlier layer lets through: a /v1/responses
+// request is never translated, so it may go only to a native /v1/responses route on a
+// provider that speaks OpenAI, and any other request may go there only as marv's own
+// stateless translation.
 func TestCheckResponsesEgress(t *testing.T) {
 	openai := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"openai"}}}
 	anthOnly := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"anthropic"}}}
@@ -538,21 +540,30 @@ func TestCheckResponsesEgress(t *testing.T) {
 		p        *config.ProviderConfig
 		url      string
 		ok       bool
+
+		translated bool
+		body       string
 	}{
-		{"native", responsesPath, openai, "http://u/v1/responses", true},
-		{"native with base path", responsesPath, openai, "http://u/openai/v1/responses", true},
-		{"anthropic primary that also speaks openai", responsesPath, anthBoth, "http://u/v1/responses", true},
-		{"anthropic-only provider", responsesPath, anthOnly, "http://u/v1/responses", false},
-		{"to messages", responsesPath, anthOnly, "http://u/v1/messages", false},
-		{"to chat completions", responsesPath, openai, "http://u/v1/chat/completions", false},
-		{"to messages on an openai provider", responsesPath, openai, "http://u/v1/messages", false},
-		{"nil provider", responsesPath, nil, "http://u/v1/responses", false},
-		{"unparseable URL", responsesPath, openai, "http://u/%zz", false},
-		{"other endpoints are not checked", "/v1/chat/completions", anthOnly, "http://u/v1/messages", true},
+		{"native", responsesPath, openai, "http://u/v1/responses", true, false, ""},
+		{"native with base path", responsesPath, openai, "http://u/openai/v1/responses", true, false, ""},
+		{"anthropic primary that also speaks openai", responsesPath, anthBoth, "http://u/v1/responses", true, false, ""},
+		{"anthropic-only provider", responsesPath, anthOnly, "http://u/v1/responses", false, false, ""},
+		{"to messages", responsesPath, anthOnly, "http://u/v1/messages", false, false, ""},
+		{"to chat completions", responsesPath, openai, "http://u/v1/chat/completions", false, false, ""},
+		{"to messages on an openai provider", responsesPath, openai, "http://u/v1/messages", false, false, ""},
+		{"nil provider", responsesPath, nil, "http://u/v1/responses", false, false, ""},
+		{"unparseable URL", responsesPath, openai, "http://u/%zz", false, false, ""},
+		{"other endpoints are not checked", "/v1/chat/completions", anthOnly, "http://u/v1/messages", true, false, ""},
+		{"translated chat", "/v1/chat/completions", openai, "http://u/v1/responses", true, true, `{"store":false}`},
+		{"translated messages", "/v1/messages", openai, "http://u/v1/responses", true, true, `{"store":false}`},
+		{"translated chat that stores", "/v1/chat/completions", openai, "http://u/v1/responses", false, true, `{"store":true}`},
+		{"translated chat that does not say", "/v1/chat/completions", openai, "http://u/v1/responses", false, true, `{}`},
+		{"untranslated chat", "/v1/chat/completions", openai, "http://u/v1/responses", false, false, `{"store":false}`},
+		{"translated chat to a provider without openai", "/v1/chat/completions", anthOnly, "http://u/v1/responses", false, true, `{"store":false}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkResponsesEgress(tc.endpoint, tc.p, tc.url)
+			err := checkResponsesEgress(tc.endpoint, tc.translated, []byte(tc.body), tc.p, tc.url)
 			if (err == nil) != tc.ok {
 				t.Fatalf("checkResponsesEgress = %v, want ok=%v", err, tc.ok)
 			}

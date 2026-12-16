@@ -336,6 +336,14 @@ type Capabilities struct {
 	// takes on /v1/chat/completions: "max_tokens" or "max_completion_tokens".
 	OutputLimitField string `yaml:"output_limit_field,omitempty" json:"output_limit_field,omitempty"`
 
+	// ChatCompletions says whether an OpenAI-dialect provider serves the model
+	// on /v1/chat/completions. False sends every Chat Completions, Messages and
+	// /v1/systemone request marv would send there to /v1/responses instead,
+	// translated and stateless (store: false); it is for models that need the
+	// Responses API, at all or to call tools while reasoning. It never prunes
+	// a target (though a request the Responses API cannot express moves on from
+	// it) and is never found out at request time: unset means true.
+	ChatCompletions *bool `yaml:"chat_completions,omitempty" json:"chat_completions,omitempty"`
 	// ResponsesAPI says whether the model can be reached through the OpenAI
 	// Responses API (POST /v1/responses) on its provider. /v1/responses is
 	// relayed only, never translated, so false prunes the model before
@@ -399,6 +407,7 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 		*out = *c
 		out.ThinkingLevels = cloneStringsPtr(c.ThinkingLevels)
 		out.SamplingParams = cloneBoolPtr(c.SamplingParams)
+		out.ChatCompletions = cloneBoolPtr(c.ChatCompletions)
 		out.ResponsesAPI = cloneBoolPtr(c.ResponsesAPI)
 		out.HostedTools = cloneStringsPtr(c.HostedTools)
 	}
@@ -444,6 +453,9 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	}
 	if override.OutputLimitField != "" {
 		out.OutputLimitField = override.OutputLimitField
+	}
+	if override.ChatCompletions != nil {
+		out.ChatCompletions = cloneBoolPtr(override.ChatCompletions)
 	}
 	if override.ResponsesAPI != nil {
 		out.ResponsesAPI = cloneBoolPtr(override.ResponsesAPI)
