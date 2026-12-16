@@ -469,6 +469,11 @@ func openAIToAnthropicRequest(body []byte, upstreamModel string, opts *RequestOp
 		}
 		explicitBudget = in.Reasoning.MaxTokens
 	}
+	// A model declared reasoning: false is sent neither thinking nor an effort, and the
+	// drop is not recorded as a level adjustment (see RequestOptions.Reasoning).
+	if opts.Reasoning != nil && !*opts.Reasoning {
+		effort, explicitBudget = "", 0
+	}
 	// A declared thinking_form overrides the model-name rule; "none" sends no thinking
 	// configuration at all.
 	thinkingForm := opts.thinkingFormFor(upstreamModel)

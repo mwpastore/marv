@@ -347,6 +347,50 @@ func TestResponsesEndpointMissingFallsBack(t *testing.T) {
 	}
 }
 
+// A missing /v1/responses route says nothing about the model or its provider: however often
+// it answers 404, health stays as it was, an error streak is neither extended nor reset,
+// and the model still serves Chat Completions.
+func TestResponsesEndpointMissingLeavesHealthAlone(t *testing.T) {
+	h := newResponsesHarness(t)
+	h.nores.serveChat.Store(true)
+	breaker := h.server.router.Breaker()
+	if ok, reason := breaker.Acquire("nores/m", "nores", nil); !ok {
+		t.Fatalf("acquire: %s", reason)
+	}
+	breaker.Release("nores/m", "nores", nil, 0, 0, router.OutcomeModelError, "seed")
+	for i := 0; i < 20; i++ {
+		if status, _, resp := h.post(`{"model":"nores/m","input":"hi"}`); status != http.StatusNotFound {
+			t.Fatalf("request %d: expected the upstream 404, got %d: %s", i, status, resp)
+		}
+	}
+	seen := false
+	for _, b := range breaker.Snapshot() {
+		if b.Scope == "model:nores/m" {
+			seen = true
+			if b.State != router.BreakerClosed || b.ConsecutiveErrors != 1 || b.InFlight != 0 {
+				t.Fatalf("404s from a missing route changed breaker state: %+v", b)
+			}
+		}
+	}
+	if !seen {
+		t.Fatalf("no breaker state for nores/m: %+v", breaker.Snapshot())
+	}
+	if e, ok := h.server.catalog.Get("nores/m"); !ok || e.Status != catalog.StatusHealthy {
+		t.Fatalf("404s from a missing route changed model health: %+v", e)
+	}
+	if st, reason, _, ok := h.server.catalog.ProviderHealth("nores"); !ok || st != catalog.StatusHealthy {
+		t.Fatalf("404s from a missing route changed provider health: %v %q", st, reason)
+	}
+	resp, err := http.Post(h.url+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"nores/m","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Chat Completions after the 404s: got %d, want 200", resp.StatusCode)
+	}
+}
+
 // OpenAI sends response.created before generation starts. A model that stalls after it
 // must still hit the first-token deadline and fall back before marv commits a 200.
 func TestResponsesStallAfterCreatedFallsBack(t *testing.T) {

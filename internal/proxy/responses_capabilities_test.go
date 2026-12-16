@@ -76,6 +76,14 @@ providers:
 virtual_providers:
   virtual:
     models:
+      declared-only:
+        type: simple
+        route:
+          target: declared/m
+      bare-only:
+        type: simple
+        route:
+          target: bare/m
       declared-first:
         type: simple
         route:
@@ -166,6 +174,23 @@ func TestResponsesAPICapabilityPrunesBeforeDispatch(t *testing.T) {
 	}
 	if n := h.declared.hits.Load(); n != 1 {
 		t.Fatalf("responses_api: false must not affect /v1/chat/completions (hits=%d)", n)
+	}
+}
+
+// A virtual model none of whose targets can ever serve the request answers 400, not a 503
+// that clients retry.
+func TestResponsesUnservableVirtualModelIsClientError(t *testing.T) {
+	h := newResponsesCapsHarness(t)
+	status, _, body := h.post(t, responsesPath, `{"model":"virtual/declared-only","input":"hi"}`)
+	if status != http.StatusBadRequest || !strings.Contains(body, "virtual/declared-only") || !strings.Contains(body, responsesRelayOnly) {
+		t.Fatalf("no target serves the API: expected a 400 with the relay-only reason, got %d: %s", status, body)
+	}
+	status, _, body = h.post(t, responsesPath, `{"model":"virtual/bare-only","input":"hi","tools":[{"type":"web_search"}]}`)
+	if status != http.StatusBadRequest || !strings.Contains(body, "hosted tools") {
+		t.Fatalf("no target supports the hosted tool: expected a 400 saying so, got %d: %s", status, body)
+	}
+	if n := h.declared.hits.Load() + h.bare.hits.Load(); n != 0 {
+		t.Fatalf("an unservable request reached an upstream (%d hits)", n)
 	}
 }
 

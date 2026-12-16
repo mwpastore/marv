@@ -122,9 +122,10 @@ type RequestOptions struct {
 	// schema; false and nil (unknown) leave it out and rely on the prompt.
 	StructuredOutputs *bool
 	// Reasoning says whether the upstream model accepts reasoning at all
-	// (config.Capabilities.Reasoning). False drops reasoning_effort from
-	// requests translated toward an OpenAI upstream, silently and without a
-	// recorded level adjustment; true and nil (unknown) keep the current
+	// (config.Capabilities.Reasoning). False drops the requested reasoning in
+	// either direction (reasoning_effort toward an OpenAI upstream, thinking
+	// and output_config.effort toward an Anthropic one), silently and without
+	// a recorded level adjustment; true and nil (unknown) keep the current
 	// thinking/effort mapping.
 	Reasoning *bool
 }

@@ -285,9 +285,10 @@ type Capabilities struct {
 	Tools             *bool `yaml:"tools,omitempty" json:"tools,omitempty"`
 	StructuredOutputs *bool `yaml:"structured_outputs,omitempty" json:"structured_outputs,omitempty"`
 	// Reasoning is the "supports thinking at all" gate: false states the
-	// upstream accepts no reasoning, and Anthropic->OpenAI translation then
-	// drops reasoning_effort from the request it sends. nil (unknown) and
-	// true keep translation's default thinking/effort mapping.
+	// upstream accepts no reasoning, and cross-dialect translation then drops
+	// it from the request it sends (reasoning_effort, or thinking and
+	// output_config.effort). nil (unknown) and true keep translation's
+	// default thinking/effort mapping.
 	Reasoning *bool `yaml:"reasoning,omitempty" json:"reasoning,omitempty"`
 	// ThinkingLevels is the set of thinking levels the model accepts, named as
 	// the upstream accepts them on the wire it speaks (canonical scale names:

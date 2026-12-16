@@ -15,7 +15,7 @@ providers:
       vision: <bool>
       tools: <bool>
       structured_outputs: <bool>
-      reasoning: <bool>            # "supports thinking at all"; false drops reasoning_effort from Anthropic→OpenAI translated requests
+      reasoning: <bool>            # "supports thinking at all"; false drops reasoning from cross-dialect translated requests
       thinking_levels: [<none|minimal|low|medium|high|xhigh|max>, ...]
                                    # [] (or [none]) = stated: the model accepts no levels;
                                    # unset = unknown. Translation assumes low, medium, high
@@ -86,7 +86,7 @@ providers:
           max_output_tokens: 147456
 ```
 
-`reasoning: true` is the "supports thinking at all" gate; `thinking_levels` is never a routing reject signal, only a translation input. An explicit `[]` (or a `none`-only set, which normalizes onto it) states the model accepts no thinking levels; like an unset set, translation then falls back to its per-direction defaults. `reasoning: false` states the upstream accepts no reasoning at all: Anthropic→OpenAI translation then drops `reasoning_effort` from the request, silently and without a `thinking_mapping` record.
+`reasoning: true` is the "supports thinking at all" gate; `thinking_levels` is never a routing reject signal, only a translation input. An explicit `[]` (or a `none`-only set, which normalizes onto it) states the model accepts no thinking levels; like an unset set, translation then falls back to its per-direction defaults. `reasoning: false` states the upstream accepts no reasoning at all: cross-dialect translation then drops it from the request (`reasoning_effort` toward an OpenAI upstream; `thinking` and `output_config.effort` toward an Anthropic one), silently and without a `thinking_mapping` record.
 
 ## Where values come from
 

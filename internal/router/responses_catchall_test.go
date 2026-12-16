@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/mwpastore/marv/internal/catalog"
@@ -112,7 +113,11 @@ func TestTopCatchAllResponsesAPI(t *testing.T) {
 		t.Fatalf("want one provider_default rejection, got %+v", dec.CapabilityRejections)
 	}
 
-	if _, err := routeResponsesUnknown(newResponsesCatchAllRouter(t, "virtual/vm-declared")); !errors.Is(err, ErrNoEligibleTarget) {
+	_, err = routeResponsesUnknown(newResponsesCatchAllRouter(t, "virtual/vm-declared"))
+	if !errors.Is(err, ErrDialectMismatch) {
 		t.Fatalf("a declared responses_api: false must prune through the catch-all's virtual model, got %v", err)
+	}
+	if strings.Contains(err.Error(), "vm-declared") {
+		t.Fatalf("the error names a model the client did not ask for: %v", err)
 	}
 }
