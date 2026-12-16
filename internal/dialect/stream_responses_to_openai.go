@@ -13,7 +13,12 @@ import (
 type responsesToOpenAIStream struct {
 	responseModel string
 	includeUsage  bool
-	refusalAsText bool // see responsesToOpenAIResponse
+	refusalAsText bool // see responsesResponse.toOpenAI
+	carrier       *ReasoningCarrier
+
+	// What carrier.record needs at the end of the answer.
+	reasoning []string
+	firstCall openAIToolCall
 
 	id      string
 	model   string
@@ -31,6 +36,21 @@ type responsesToOpenAIStream struct {
 type responsesStreamTool struct {
 	index    int // tool_calls index: output_index also counts reasoning and messages
 	sentArgs bool
+}
+
+// NewResponsesStreamTranslator is NewStreamTranslator for a Responses API upstream.
+// carrier, when not nil, is what takes the answer's encrypted reasoning to the next turn.
+func NewResponsesStreamTranslator(clientDialect, responseModel string, includeUsage bool, carrier *ReasoningCarrier) (StreamTranslator, error) {
+	switch clientDialect {
+	case OpenAI:
+		s := newResponsesToOpenAIStream(responseModel, includeUsage, false)
+		s.carrier = carrier
+		return s, nil
+	case Anthropic:
+		return newResponsesToAnthropicStream(responseModel, carrier), nil
+	default:
+		return nil, fmt.Errorf("unsupported stream translation %q -> %q", Responses, clientDialect)
+	}
 }
 
 func newResponsesToOpenAIStream(responseModel string, includeUsage, refusalAsText bool) *responsesToOpenAIStream {
@@ -92,6 +112,9 @@ func (s *responsesToOpenAIStream) Feed(_ string, data []byte) ([][]byte, bool, e
 		case "function_call":
 			t := &responsesStreamTool{index: len(s.tools), sentArgs: ev.Item.Arguments != ""}
 			s.tools[ev.OutputIndex] = t
+			if t.index == 0 {
+				s.firstCall = openAIToolCall{ID: ev.Item.CallID, Function: openAIFunctionCall{Name: ev.Item.Name, Arguments: ev.Item.Arguments}}
+			}
 			frames = append(frames, s.chunk(map[string]any{"tool_calls": []openAIToolCall{{
 				Index:    &t.index,
 				ID:       ev.Item.CallID,
@@ -122,6 +145,9 @@ func (s *responsesToOpenAIStream) Feed(_ string, data []byte) ([][]byte, bool, e
 	case "response.function_call_arguments.done":
 		return s.arguments(ev.OutputIndex, ev.Arguments, false)
 	case "response.output_item.done":
+		if ev.Item != nil && ev.Item.Type == "reasoning" && ev.Item.EncryptedContent != "" {
+			s.reasoning = append(s.reasoning, ev.Item.EncryptedContent)
+		}
 		if ev.Item != nil && ev.Item.Type == "function_call" {
 			return s.arguments(ev.OutputIndex, ev.Item.Arguments, false)
 		}
@@ -136,6 +162,9 @@ func (s *responsesToOpenAIStream) Feed(_ string, data []byte) ([][]byte, bool, e
 		r.Status = ev.Type[len("response."):]
 		if f := r.failure(); f != nil {
 			return s.fail(f)
+		}
+		if len(s.tools) > 0 {
+			s.carrier.record(s.reasoning, []openAIToolCall{s.firstCall})
 		}
 		return s.finish(r.finishReason(len(s.tools) > 0)), false, nil
 
@@ -163,6 +192,9 @@ func (s *responsesToOpenAIStream) arguments(outputIndex int, args string, isDelt
 		return nil, false, nil
 	}
 	t.sentArgs = true
+	if t.index == 0 {
+		s.firstCall.Function.Arguments += args
+	}
 	return [][]byte{s.chunk(map[string]any{"tool_calls": []openAIToolCall{{
 		Index: &t.index, Function: openAIFunctionCall{Arguments: args},
 	}}}, nil)}, true, nil
@@ -226,26 +258,66 @@ func (s *responsesToOpenAIStream) envelope(choices []any, usage *openAIUsage) ma
 }
 
 // responsesToAnthropicStream composes responsesToOpenAIStream with the Chat Completions to
-// Messages translator.
+// Messages translator. Reasoning has no Chat Completions form, so with a carrier it goes to
+// the Messages translator directly.
 type responsesToAnthropicStream struct {
-	chat *responsesToOpenAIStream
-	msgs *openAIToAnthropicStream
+	chat    *responsesToOpenAIStream
+	msgs    *openAIToAnthropicStream
+	carrier *ReasoningCarrier
 }
 
-func newResponsesToAnthropicStream(responseModel string) *responsesToAnthropicStream {
+func newResponsesToAnthropicStream(responseModel string, carrier *ReasoningCarrier) *responsesToAnthropicStream {
 	return &responsesToAnthropicStream{
-		chat: newResponsesToOpenAIStream(responseModel, true, true),
-		msgs: newOpenAIToAnthropicStream(responseModel),
+		chat:    newResponsesToOpenAIStream(responseModel, true, true),
+		msgs:    newOpenAIToAnthropicStream(responseModel),
+		carrier: carrier,
 	}
 }
 
 func (s *responsesToAnthropicStream) Feed(eventName string, data []byte) ([][]byte, bool, error) {
 	chunks, hasContent, err := s.chat.Feed(eventName, data)
-	frames, convErr := s.convert(chunks)
+	var frames [][]byte
+	if len(chunks) > 0 && s.msgs.thinkingOpen {
+		// The reasoning item never finished: end its block before anything else starts.
+		frames = s.msgs.endThinking(s.carrier.sign(""))
+	}
+	converted, convErr := s.convert(chunks)
+	frames = append(frames, converted...)
 	if err == nil {
 		err = convErr
 	}
+	if err == nil && s.carrier.usesBlocks() && bytes.Contains(data, []byte("reasoning")) {
+		thinking, shown := s.reasoning(data)
+		frames, hasContent = append(frames, thinking...), hasContent || shown
+	}
 	return frames, hasContent, err
+}
+
+// reasoning turns a reasoning item's events into one thinking block: its summary, when one
+// was asked for, as the text and its encrypted content, which comes last, as the signature.
+// shown reports whether there was text for the client to see.
+func (s *responsesToAnthropicStream) reasoning(data []byte) (frames [][]byte, shown bool) {
+	var ev struct {
+		Type         string               `json:"type"`
+		SummaryIndex int                  `json:"summary_index"`
+		Delta        string               `json:"delta"`
+		Item         *responsesOutputItem `json:"item"`
+	}
+	if json.Unmarshal(data, &ev) != nil || !s.msgs.started || s.msgs.finished {
+		return nil, false
+	}
+	switch {
+	case ev.Type == "response.reasoning_summary_part.added" && ev.SummaryIndex > 0:
+		return s.msgs.thinkingDelta(messageSeparator), false
+	case ev.Type == "response.reasoning_summary_text.delta" && ev.Delta != "":
+		return s.msgs.thinkingDelta(ev.Delta), true
+	case ev.Type == "response.output_item.done" && ev.Item != nil && ev.Item.Type == "reasoning":
+		if ev.Item.EncryptedContent == "" && !s.msgs.thinkingOpen {
+			return nil, false
+		}
+		return s.msgs.endThinking(s.carrier.sign(ev.Item.EncryptedContent)), false
+	}
+	return nil, false
 }
 
 // convert feeds Chat Completions frames through the Messages translator. An error frame

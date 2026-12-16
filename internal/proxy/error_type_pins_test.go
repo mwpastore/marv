@@ -43,6 +43,7 @@ var errorTextPins = map[string]errorTextPin{
 	"failed to translate %s response to %s: %w":                {"proxy", "translation_error"},
 	"circuit breaker blocked %s: %s":                           {"proxy", "circuit_breaker_open"},
 	"upstream HTTP %d: %s not served":                          {"proxy", "upstream_http_404"},
+	"upstream HTTP %d: refused earlier reasoning":              {"proxy", "upstream_http_404"},
 	"upstream HTTP %d":                                         {"proxy", "upstream_http_404"},
 	"upstream HTTP %d: %s":                                     {"proxy", "upstream_http_404"},
 	"upstream response read error: %v":                         {"proxy", "upstream_read_error"},

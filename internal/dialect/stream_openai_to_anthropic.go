@@ -26,6 +26,10 @@ type openAIToAnthropicStream struct {
 	textOpen bool
 	textIdx  int
 
+	// Thinking blocks come only from a Responses API upstream (responsesToAnthropicStream).
+	thinkingOpen bool
+	thinkingIdx  int
+
 	// Tool calls are emitted one block at a time so Anthropic clients never see two open
 	// content blocks: the first tool streams live; tools that start while it is open are
 	// buffered and emitted whole once it is closed (by text, the finish, or end of stream).
@@ -350,6 +354,41 @@ func inputJSONDelta(idx int, partial string) []byte {
 			"type":         "input_json_delta",
 			"partial_json": partial,
 		},
+	})
+}
+
+// thinkingDelta adds text to the open thinking block, opening one first if needed.
+func (s *openAIToAnthropicStream) thinkingDelta(text string) [][]byte {
+	frames := s.openThinking()
+	return append(frames, thinkingBlockDelta(s.thinkingIdx, "thinking_delta", "thinking", text))
+}
+
+// endThinking signs and closes the thinking block. The signature goes in one delta:
+// clients keep only the last one.
+func (s *openAIToAnthropicStream) endThinking(signature string) [][]byte {
+	frames := s.openThinking()
+	s.thinkingOpen = false
+	return append(frames, thinkingBlockDelta(s.thinkingIdx, "signature_delta", "signature", signature), contentBlockStop(s.thinkingIdx))
+}
+
+func (s *openAIToAnthropicStream) openThinking() [][]byte {
+	if s.thinkingOpen {
+		return nil
+	}
+	frames := append(s.closeTextBlock(), s.flushTools()...)
+	s.thinkingOpen = true
+	s.thinkingIdx = s.allocBlockIndex()
+	s.lastEmit = time.Now()
+	return append(frames, formatAnthropicSSE("content_block_start", map[string]any{
+		"type":          "content_block_start",
+		"index":         s.thinkingIdx,
+		"content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""},
+	}))
+}
+
+func thinkingBlockDelta(idx int, deltaType, field, value string) []byte {
+	return formatAnthropicSSE("content_block_delta", map[string]any{
+		"type": "content_block_delta", "index": idx, "delta": map[string]any{"type": deltaType, field: value},
 	})
 }
 

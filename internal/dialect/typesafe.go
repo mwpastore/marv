@@ -297,7 +297,7 @@ func TranslateTypeSafeResponse(upstreamDialect string, requestBody, body []byte,
 	switch upstreamDialect {
 	case OpenAI:
 	case Responses:
-		chat, err := responsesToOpenAIResponse(body, "", false)
+		chat, err := TranslateResponsesAnswer(OpenAI, body, "", nil)
 		if err != nil {
 			return nil, err
 		}

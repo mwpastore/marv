@@ -14,14 +14,18 @@ func TestNewMemoryValidates(t *testing.T) {
 		t.Fatalf("NewMemory: %v", err)
 	}
 	full := NewMemory(1, time.Minute, 0, 0)
+	if r, ok := full.EncryptedReasoning.(*MemoryThoughtSignatures); !ok || r.maxBytes != DefaultEncryptedReasoningMaxBytes || full.EncryptedReasoning == full.ThoughtSignatures {
+		t.Errorf("encrypted reasoning needs its own store, bounded in bytes")
+	}
 	for name, st := range map[string]*Store{
-		"nil store":             nil,
-		"no sessions":           {Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
-		"no drains":             {Sessions: full.Sessions, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
-		"no overrides":          {Sessions: full.Sessions, Drains: full.Drains, ResponseStates: full.ResponseStates},
-		"no response states":    {Sessions: full.Sessions, Drains: full.Drains, Overrides: full.Overrides},
-		"no thought signatures": {Sessions: full.Sessions, Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
-		"empty literal":         {},
+		"nil store":              nil,
+		"no sessions":            {Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
+		"no drains":              {Sessions: full.Sessions, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
+		"no overrides":           {Sessions: full.Sessions, Drains: full.Drains, ResponseStates: full.ResponseStates},
+		"no response states":     {Sessions: full.Sessions, Drains: full.Drains, Overrides: full.Overrides},
+		"no thought signatures":  {Sessions: full.Sessions, Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
+		"no encrypted reasoning": {Sessions: full.Sessions, Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates, ThoughtSignatures: full.ThoughtSignatures},
+		"empty literal":          {},
 	} {
 		if err := st.Validate(); err == nil {
 			t.Errorf("%s: Validate accepted it", name)
