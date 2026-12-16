@@ -59,7 +59,7 @@ func (g *geminiSigServer) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
-		// Like Gemini, no Responses API: marv retries as Chat Completions.
+		// Like Gemini, no Responses API.
 		http.NotFound(w, r)
 		return
 	}

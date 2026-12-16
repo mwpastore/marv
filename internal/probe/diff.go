@@ -70,7 +70,7 @@ func prunes(field string, cur, want any) string {
 		}
 	case "responses_api":
 		if want == false && cur != false {
-			return "/v1/responses requests that cannot be translated to Chat Completions (server-held state, built-in tools)"
+			return "/v1/responses requests (they are relayed only, never translated)"
 		}
 	}
 	return ""

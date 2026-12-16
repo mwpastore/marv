@@ -72,7 +72,7 @@ type Request struct {
 	// Dialect is the incoming API dialect ("openai", "anthropic" or "typesafe"), or empty to disable dialect checks.
 	Dialect string
 	// RequireNativeDialect restricts routing to providers that natively speak Dialect
-	// (no cross-dialect translation), used by endpoints such as /v1/messages/count_tokens.
+	// (no cross-dialect translation), used by /v1/messages/count_tokens and /v1/responses.
 	RequireNativeDialect bool
 	SessionID            string
 	Headers              map[string]string
@@ -910,7 +910,7 @@ func (r *Router) resolveTarget(
 	}
 	// Fail-open capability check on real target unless it's a catch-all escape hatch.
 	if !isCatchAll {
-		if capErr := r.checkTargetCapabilitiesRouted(dec, rt.CanonicalID, req.Capabilities); capErr != nil {
+		if capErr := r.checkTargetCapabilitiesFor(dec, rt.CanonicalID, req.Capabilities); capErr != nil {
 			return nil, fmt.Errorf("%w: %v", ErrCapabilityMismatch, capErr)
 		}
 	}
@@ -1187,7 +1187,7 @@ func (r *Router) classEligibleForClassification(
 
 	// Primary target is a real model:
 	// Rule A: Capabilities checked on PRIMARY target only (fail-open).
-	if err := r.checkTargetCapabilitiesRouted(dec, pruned.Target, req.Capabilities); err != nil {
+	if err := r.checkTargetCapabilitiesFor(dec, pruned.Target, req.Capabilities); err != nil {
 		return false, "capability:" + err.Error()
 	}
 
@@ -1213,7 +1213,7 @@ func (r *Router) virtualModelReachable(
 	localOnly bool,
 	visited map[string]bool,
 	depth int,
-	dec *Decision, // carries the top-catch-all exemption into the nested checks
+	dec *Decision, // records capability rejections from the nested checks
 ) bool {
 	if visited[vmID] || depth > s.Cfg.Server.MaxNestingDepth {
 		return false
@@ -1282,7 +1282,7 @@ func (r *Router) hasHealthyCapableFallback(s *Snapshot, route *prunedRoute, req 
 		if !r.isTargetAvailable(s, target) {
 			return false
 		}
-		if err := r.checkTargetCapabilitiesRouted(dec, target, req.Capabilities); err != nil {
+		if err := r.checkTargetCapabilitiesFor(dec, target, req.Capabilities); err != nil {
 			return false
 		}
 		return true
@@ -1339,7 +1339,7 @@ func (r *Router) resolveRouteSpec(
 		if !providerCompatibleWithDialect(rt.ProviderCfg, reqDialect, req.RequireNativeDialect) {
 			return
 		}
-		capOK := skipCaps || r.checkTargetCapabilitiesRouted(dec, rt.CanonicalID, req.Capabilities) == nil
+		capOK := skipCaps || r.checkTargetCapabilitiesFor(dec, rt.CanonicalID, req.Capabilities) == nil
 		if capOK && r.isTargetAvailable(s, rt.CanonicalID) {
 			seenReal[target] = struct{}{}
 			out = append(out, PlanStep{Target: &rt})
@@ -1395,7 +1395,7 @@ func (r *Router) resolveRouteSpec(
 		if !r.isTargetAvailable(s, fb.Target) {
 			continue
 		}
-		if !skipCaps && r.checkTargetCapabilitiesRouted(dec, fb.Target, req.Capabilities) != nil {
+		if !skipCaps && r.checkTargetCapabilitiesFor(dec, fb.Target, req.Capabilities) != nil {
 			continue
 		}
 		eligibleFB = append(eligibleFB, fb)
@@ -1762,53 +1762,6 @@ func (r *Router) checkTargetCapabilities(canonicalID string, reqCaps catalog.Req
 		return nil // fail-open when unknown
 	}
 	return catalog.CheckCapabilitiesWithSources(entry.Capabilities, entry.CapSources, reqCaps)
-}
-
-// checkTargetCapabilitiesRouted is the capability check for a concrete target
-// reached while resolving a route. Under the top-level routing.catch_all it
-// applies the learned-only exemption (checkTargetCapabilitiesTopCatchAll) at
-// every seam of the resolution — including through a virtual model's own
-// class priming, target and fallback resolution — and everywhere else it is
-// the plain recording check.
-func (r *Router) checkTargetCapabilitiesRouted(dec *Decision, canonicalID string, reqCaps catalog.RequestCapabilities) error {
-	if dec != nil && dec.UsedTopCatchAll {
-		return r.checkTargetCapabilitiesTopCatchAll(dec, canonicalID, reqCaps)
-	}
-	return r.checkTargetCapabilitiesFor(dec, canonicalID, reqCaps)
-}
-
-// checkTargetCapabilitiesTopCatchAll is the capability check for a concrete
-// target reached through the top-level routing.catch_all. A learned negative
-// (provenance kind `learned`) is treated as unknown there: request-time proof
-// never prunes a catch-all — it keeps asking the route and relaying upstream
-// errors — while declared, discovered and tabled values prune exactly as
-// anywhere else.
-func (r *Router) checkTargetCapabilitiesTopCatchAll(dec *Decision, canonicalID string, reqCaps catalog.RequestCapabilities) error {
-	entry, ok := r.catalog.Get(canonicalID)
-	if !ok {
-		return nil // fail-open when unknown
-	}
-	src := entry.CapSources.Source("responses_api")
-	if src == nil || src.Kind != config.SourceLearned || entry.Capabilities == nil || entry.Capabilities.ResponsesAPI == nil {
-		return r.checkTargetCapabilitiesFor(dec, canonicalID, reqCaps)
-	}
-	// The entry is a shallow copy: deep-copy the Capabilities struct and the
-	// provenance map before dropping the learned value, so the shared entry is
-	// never mutated.
-	caps := *entry.Capabilities
-	caps.ResponsesAPI = nil
-	sources := make(config.CapabilityProvenance, len(entry.CapSources))
-	for k, v := range entry.CapSources {
-		if k == "responses_api" {
-			continue
-		}
-		sources[k] = v
-	}
-	err := catalog.CheckCapabilitiesWithSources(&caps, sources, reqCaps)
-	if err != nil && dec != nil {
-		dec.noteCapabilityRejection(canonicalID, err)
-	}
-	return err
 }
 
 func (r *Router) weightedOrder(items []config.FallbackTarget) []config.FallbackTarget {

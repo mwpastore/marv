@@ -40,11 +40,6 @@ func clientSourceNote(field string, src *config.CapabilitySource) string {
 		return fmt.Sprintf(" (%s is set in marv's config)", field)
 	case config.SourceDiscovery:
 		return fmt.Sprintf(" (%s was discovered from the upstream server)", field)
-	case config.SourceLearned:
-		// Fixed client-facing suffix, like the table's: the full Source.Note (the
-		// proof description) stays on Source for operator surfaces (dashboard,
-		// decision record) and is never echoed to clients.
-		return fmt.Sprintf(" (%s was learned at request time; marv will ask the route again)", field)
 	default:
 		return ""
 	}
@@ -76,7 +71,7 @@ func CheckCapabilitiesWithSources(caps *config.Capabilities, sources config.Capa
 		return fail("structured_outputs", "model does not support structured outputs")
 	}
 	if reqNeeds.ResponsesAPI && caps.ResponsesAPI != nil && !*caps.ResponsesAPI {
-		return fail("responses_api", "model is not served through the OpenAI Responses API")
+		return fail("responses_api", "model is not served through the OpenAI Responses API: /v1/responses requests are relayed only to upstreams that serve it and are not translated; use /v1/chat/completions or /v1/messages for this model")
 	}
 	if reqNeeds.ResponsesAPI && caps.HostedTools != nil {
 		for _, t := range reqNeeds.HostedTools {

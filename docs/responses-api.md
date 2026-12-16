@@ -1,6 +1,6 @@
 # OpenAI Responses API
 
-`POST /v1/responses` is served alongside Chat Completions. Because it is the one endpoint where the *upstream* can hold state (stored responses, conversations, built-in tools), it has more rules than the others.
+`POST /v1/responses` is served alongside Chat Completions, as a relay only. Because it is the one endpoint where the *upstream* can hold state (stored responses, conversations, built-in tools), it has more rules than the others. The rule behind them: **marv records where upstream state lives, never what it contains; `/v1/responses` is never translated.**
 
 ## Configuration schema
 
@@ -10,7 +10,7 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 providers:
   <name>:
     default_capabilities:          # or models.<id>.capabilities
-      responses_api: true | false  # unset (default): marv asks the upstream and remembers
+      responses_api: true | false  # false: never sent /v1/responses; unset (default): asked
       hosted_tools: [web_search, ...]   # built-in tool types (web_search also covers
                                         # web_search_preview, ...); [] means none;
                                         # unset (default) means unknown
@@ -26,22 +26,16 @@ server:
 
 ## Overview
 
-Passed through unchanged, with the model rewritten, to servers that implement the route. A request that uses none of the API's server-held state or built-in tools is translated for any other upstream: to Chat Completions for an OpenAI-compatible server without the route, and to `/v1/messages` for an Anthropic provider. Request inspection reads `input` (a string or items, including images, tool calls and tool outputs), `instructions`, `max_output_tokens`, a `text.format` of type `json_schema` and `strict: true` tools, so virtual-model routing, capability pruning, `:local-only` and sticky sessions work as for Chat Completions. Limits:
+A request is passed through unchanged, with the model rewritten, to a provider that speaks the `openai` dialect, at that provider's own `/v1/responses` route. It is never translated to Chat Completions or Anthropic Messages, so nothing a Responses API server does (stored responses, conversations, built-in tools, `store`) is ever approximated or dropped. Routing for this endpoint considers only:
 
-## Translation
+- providers that speak `openai` (`endpoint.dialects` includes it); others are pruned, as for any request that needs a native dialect, and
+- models whose `responses_api` capability is `true` or unset; `responses_api: false` prunes the model for every `/v1/responses` request.
 
-Passthrough is preferred wherever the route is served. Otherwise `input` items, `instructions`, function tools and their calls and outputs, `tool_choice`, `text.format`, `max_output_tokens`, sampling parameters and `reasoning.effort` are carried over, and the answer comes back as a Response object or `response.*` events, including function-call items and usage. Toward Anthropic the request goes through the same translator as Chat Completions, so its rules and the model's declared request forms apply. What only a Responses API server can do is never dropped silently:
-
-- A request using `previous_response_id`, `conversation`, `item_reference`, an explicit `store: true`, or any tool type other than `function` (built-in tools and `custom` tools alike) is routed only to servers that implement the route.
-- `tool_choice` of type `allowed_tools` sends only the allowed tools, with its mode, so the model cannot call a tool the request left out for that turn. One that allows anything but declared function tools is refused.
-- A stored `prompt` template, files and images passed by `file_id`, `input_file` parts, and other input item types are refused with a `400` that names the feature.
-- Reasoning items in `input` are left out: they are readable only by the model that wrote them. Reasoning text from the upstream is not returned either.
-- A translated response is not stored. It reports `store: false`, and its ID cannot be used as a later `previous_response_id`. A request that leaves `store` out is still translated, because clients that never use stored state leave it out too; one that asks for `store: true` is not.
-- When an answer is cut short (`max_output_tokens`, a content filter, or a stream that fails), the last output item is reported `incomplete`, not `completed`: a function call's arguments may stop mid-object.
+A request that names a model that cannot serve it directly gets a `400` saying that `/v1/responses` requests are relayed only to upstreams that serve the OpenAI Responses API and are not translated, and that `/v1/chat/completions` or `/v1/messages` serve that model. Behind a virtual model such a target is skipped and the next candidate is tried; a virtual model left with no candidate answers `503`, as for any request no target can serve. An unknown model that the top-level `routing.catch_all` would send to a model that does not speak `openai` gets `404`, as an unknown model on any endpoint the catch_all cannot serve does. Request inspection reads `input` (a string or items, including images, tool calls and tool outputs), `instructions`, `max_output_tokens`, a `text.format` of type `json_schema` and `strict: true` tools, so virtual-model routing, capability pruning, `:local-only` and sticky sessions work as for Chat Completions. Before the request leaves marv a last check refuses to send it anywhere but an `openai` provider's `/v1/responses` URL.
 
 ## Finding out whether the route is served
 
-Speaking `openai` does not imply it: many OpenAI-compatible servers serve only Chat Completions. Declare `responses_api: false` in the provider's `default_capabilities` (or a model's `capabilities`) and marv translates without asking; `responses_api: true` records that the route is served. Left unset, marv asks: a `404`/`405` from `/v1/responses` does not count against the model's health and logs a one-time `responses_endpoint_unsupported` warning per provider, and a translatable request is then retried on the same model as Chat Completions before any fallback. When that retry is served, marv skips the route for that model for the next 10 minutes, then asks again so an upgraded server is noticed. That memory is a catalog-owned overlay with `learned` provenance, not a config or discovery value: it only fills a field no layer stated (a declared `responses_api` always wins), it prunes a request that needs the Responses API before dispatch like any declared `false`, it is visible in the dashboard and decision records but never in the client-facing `/v1/models` listing, and it is keyed by provider and upstream model ID, so aliases of the same upstream model (and any other catalog entry for it) share it; a target marv has never proved anything about stays unknown, a model absent from the catalog is never overlaid, and a catch-all is never pruned by a learned negative — it keeps asking the route and relaying upstream errors. Whatever the Chat Completions request answers is handled as for any Chat Completions request, so a second `404` (an unknown model) is relayed, the same as for a model declared `responses_api: false`. A model declared `responses_api: true` is taken at its word and never retried in another form. A request that cannot be translated moves on to the next candidate instead, and with `responses_api: false` the model is pruned for it before dispatch (a request that names it directly gets a `400`).
+Speaking `openai` does not imply it: many OpenAI-compatible servers serve only Chat Completions. Declare `responses_api: false` in the provider's `default_capabilities` (or a model's `capabilities`) and marv never sends that model a `/v1/responses` request; `responses_api: true` records that the route is served. Left unset, marv asks: a `404`/`405` from `/v1/responses` does not count against the model's or the provider's health, logs a one-time `responses_endpoint_unsupported` warning per provider, and moves the request on to the next candidate unchanged. With no other candidate the upstream's `404`/`405` is relayed. marv does not remember the answer: the next request asks the route again, so an upgraded server is noticed at once and a declaration in config is the only way to stop asking.
 
 ## Only `POST /v1/responses` is served
 

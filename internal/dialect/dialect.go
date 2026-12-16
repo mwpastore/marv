@@ -54,10 +54,6 @@ const (
 	Anthropic = "anthropic"
 )
 
-// Responses names the OpenAI Responses API request and response shape in messages and
-// records. It is not a provider dialect: providers that serve it speak OpenAI.
-const Responses = "openai-responses"
-
 // CanTranslate reports whether marv can translate inference requests and responses
 // between fromDialect and toDialect. Same-dialect pairs return true (though callers
 // should always prefer lossless passthrough when the upstream speaks the client dialect).
@@ -131,13 +127,6 @@ type RequestOptions struct {
 	// recorded level adjustment; true and nil (unknown) keep the current
 	// thinking/effort mapping.
 	Reasoning *bool
-	// RejectsPromptCacheKey says the target's OpenAI-compatible layer answers
-	// prompt_cache_key with a 400 (the Gemini compat layer, live probe
-	// 2026-12-13; the only target confirmed to reject it). The Responses
-	// translator omits the field toward such a target instead of emitting it
-	// for the proxy's gemini scrub to drop; false (the default) keeps the
-	// emission.
-	RejectsPromptCacheKey bool
 }
 
 // Declared request forms, spelled as config.Capabilities spells them.

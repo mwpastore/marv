@@ -53,8 +53,9 @@
 # every layer, so a table row could only restate them for listed models;
 # `marv probe` is the instrument for finding deployments where a rule is
 # wrong (it now covers Anthropic-dialect providers on the Anthropic wire),
-# and `responses_api` negatives are learned at request time into the catalog
-# overlay rather than asserted per model. Restating these fields here would
+# and `responses_api: false` is an operator declaration (a 404/405 from
+# /v1/responses moves the request on) rather than asserted per model.
+# Restating these fields here would
 # need a vendor source per value and would trigger the whole-table
 # re-check obligation below, for values the higher layers or the probe
 # already cover.

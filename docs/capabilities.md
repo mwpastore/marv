@@ -28,7 +28,7 @@ providers:
       sampling_params: <bool>
       output_limit_field: max_tokens | max_completion_tokens
       # Responses API
-      responses_api: <bool>        # unset: marv tries the route and remembers a 404/405
+      responses_api: <bool>        # false: never sent /v1/responses; unset: marv tries the route
       hosted_tools: [<tool type>, ...]   # any type but function and custom; [] = none,
                                          # unset = unknown (upstream decides)
     models:
@@ -52,7 +52,7 @@ virtual_providers:
 
 ## Fail open
 
-**Capability checks fail open.** A target is rejected only when a capability or limit is *known* (discovered, declared, taken from the embedded table, or proved at request time as a learned negative) to be insufficient. A new or opaque model with unknown metadata is never blocked; if the upstream rejects the request at runtime, marv falls back or relays the upstream error. A virtual model's `catch_all` is never capability-checked at all. This is the opposite of `:local-only`, which fails closed ([privacy.md](privacy.md)).
+**Capability checks fail open.** A target is rejected only when a capability or limit is *known* (discovered, declared or taken from the embedded table) to be insufficient. A new or opaque model with unknown metadata is never blocked; if the upstream rejects the request at runtime, marv falls back or relays the upstream error. A virtual model's `catch_all` is never capability-checked at all, with one exception: a `/v1/responses` request is never sent to a `catch_all` target that cannot serve the Responses API ([responses-api.md](responses-api.md)). This is the opposite of `:local-only`, which fails closed ([privacy.md](privacy.md)).
 
 Checks, applied to each concrete candidate:
 
@@ -94,7 +94,7 @@ providers:
 
 Polls `/v1/models` (plus `llama.cpp` `/props` & `/slots`, `vLLM` `max_model_len` + `/metrics` `vllm:num_requests_waiting`, Anthropic, OpenRouter, Mistral, DeepSeek, xAI, Fireworks, Gemini and Cerebras public-endpoint model-list limits & capability flags — decoded leniently per entry so a foreign field shape can never fail discovery; only a list body that decodes to no entries is treated as a non-answer — and `Ollaya` `/metrics` `ollaya_requests_queued`), merges an offline embedded capability table for well-known models (never querying external APIs; matched on the upstream model ID, never an alias name; overridden by provider defaults, runtime discovery, and per-model config, and its token limits are dropped for `local: true` providers or when any of those sets a limit; `embedded_capabilities: false` on a provider turns it off; its values count as *known*, so they can reject a request). marv records where each capability value came from (`embedded_table`, `provider_default`, `discovery` or `model_config`; for the table, the matched rule and its `source` URL): a capability rejection's error text says when the value is from marv's built-in table and how to override it (per-model `capabilities` or `embedded_capabilities: false`) without naming the provider, upstream model or rule, the decision record's `capability_rejections` lists each rejected target with the field, the check's message and that source, and the dashboard shows it per value. It also supports ordered glob aliasing and wildcard passthrough, handles `429` `Retry-After` backoff gracefully, never spends tokens on health probes, and keeps unhealthy models listed with status annotations.
 
-Precedence, lowest to highest: **embedded table < provider `default_capabilities` < runtime discovery < per-model config.** Each resolved value keeps its provenance (`embedded_table` with the matched rule and `source` URL — plus the `known_as` hint it was looked up under, when one replaced the deployment ID — `provider_default`, `discovery`, `model_config`). Provenance never changes which requests are rejected. A fifth kind, `learned`, is not a configured or discovered layer: marv records `responses_api: false` at request time once a 404/405 from `/v1/responses` has been proved by serving the same request as Chat Completions, as a catalog-owned read-time overlay with a hard-coded 10-minute TTL. It fills only a field no layer stated, prunes a route-needing request like any declared `false`, shows in the dashboard and decision records with an operator-facing note (never sent to clients), and never appears in `/v1/models`; when the TTL lapses the route is asked again. The learned value appears on the concrete target's catalog entry; virtual-model rows do not mirror it (routing checks concrete targets only). It is keyed by provider and upstream model ID, so aliases of the same upstream model (and any other catalog entry for it) share it; a target marv has never proved anything about stays unknown, a model absent from the catalog is never overlaid, and a catch-all is never pruned by it — catch-alls keep asking the route and relay upstream errors.
+Precedence, lowest to highest: **embedded table < provider `default_capabilities` < runtime discovery < per-model config.** Each resolved value keeps its provenance (`embedded_table` with the matched rule and `source` URL — plus the `known_as` hint it was looked up under, when one replaced the deployment ID — `provider_default`, `discovery`, `model_config`). Provenance never changes which requests are rejected.
 
 What each source can supply:
 
@@ -126,7 +126,7 @@ Cross-dialect translation maps a requested thinking level the target does not ac
 ## Seeing why something was rejected
 
 - The client-facing error says when a value came from marv's built-in table and how to override it (per-model `capabilities` or `embedded_capabilities: false`), without naming the provider, upstream model or table rule, since for an aliased model the rule would reveal the upstream ID.
-- The routing decision's `capability_rejections` lists each rejected target with the field, the check's message and the source (including rule, URL and note).
+- The routing decision's `capability_rejections` lists each rejected target with the field, the check's message and the source (including rule and URL).
 - A table value looked up under a `known_as` hint is recorded with the hint as its provenance `via`, and the dashboard badges it "<attribute> from table via known_as" (hover shows the embedded table rule and the hint).
 - The [dashboard](admin.md#capability-gaps) shows the source of every value.
 

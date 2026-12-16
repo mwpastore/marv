@@ -19,10 +19,14 @@ import (
 
 // responsesPath is the OpenAI Responses API endpoint. It is a different API from Chat
 // Completions, not another spelling of it: it is stateful and many OpenAI-compatible
-// servers do not implement it. A request that uses none of its server-held state or
-// built-in tools can be translated (see dialect.TranslateResponsesRequest); any other is
-// passed through unchanged, to a server that implements the endpoint.
+// servers do not implement it. marv only relays it: a request goes unchanged (apart from
+// the model rewrite) to a provider that speaks OpenAI and serves the route, and is never
+// translated into Chat Completions or Anthropic Messages.
 const responsesPath = "/v1/responses"
+
+// responsesRelayOnly is the client-facing reason a model cannot serve a /v1/responses
+// request, appended to the routing error that rejected it.
+const responsesRelayOnly = "/v1/responses requests are relayed only to upstreams that serve the OpenAI Responses API and are not translated; use /v1/chat/completions or /v1/messages for this model"
 
 // errUpstreamResponseFailed marks a Responses API generation that the upstream reported as
 // failed (`response.failed` or an `error` event, or a body with `status: "failed"`) even
@@ -30,44 +34,37 @@ const responsesPath = "/v1/responses"
 var errUpstreamResponseFailed = errors.New("upstream reported the response as failed")
 
 // checkResponsesEgress is the last guard before a /v1/responses request leaves marv. It
-// fails closed both ways: a request sent unchanged must be going to a provider that
-// natively speaks OpenAI at its own /v1/responses route (anywhere else it would lose its
-// `input` and arrive as an empty conversation), and a request translated into another
-// shape must not be going to a /v1/responses route.
-func checkResponsesEgress(endpointPath string, translated bool, p *config.ProviderConfig, upstreamURL string) error {
+// fails closed: the request goes unchanged, so it may only go to a provider that natively
+// speaks OpenAI, at its own /v1/responses route (anywhere else it would lose its `input`
+// and arrive as an empty conversation).
+func checkResponsesEgress(endpointPath string, p *config.ProviderConfig, upstreamURL string) error {
 	if endpointPath != responsesPath {
-		return nil
-	}
-	u, err := url.Parse(upstreamURL)
-	toResponses := err == nil && strings.HasSuffix(u.Path, responsesPath)
-	if translated {
-		if err != nil || toResponses {
-			return fmt.Errorf("%w: a translated %s request may not be sent to an upstream %s route", router.ErrDialectMismatch, responsesPath, responsesPath)
-		}
 		return nil
 	}
 	if p == nil || !p.Speaks("openai") {
 		return fmt.Errorf("%w: %s requires a provider that natively serves the OpenAI Responses API", router.ErrDialectMismatch, responsesPath)
 	}
-	if !toResponses {
+	if u, err := url.Parse(upstreamURL); err != nil || !strings.HasSuffix(u.Path, responsesPath) {
 		return fmt.Errorf("%w: %s request may only be sent to an upstream %s route", router.ErrDialectMismatch, responsesPath, responsesPath)
 	}
 	return nil
 }
 
-// responsesTranslatable reports whether a /v1/responses request can be served by an
-// upstream without the Responses API. State held by the server that created it, an
-// explicit request to store the response, and every tool type but "function" (built-in
-// tools and custom tools alike) cannot be translated.
-func responsesTranslatable(ins tokenest.Inspection) bool {
-	r := ins.Responses
-	return !r.Stateful && !r.Background && !r.StoreRequested && !r.CustomTools && len(r.HostedTools) == 0
+// responsesCandidateError returns why a routed candidate cannot serve a /v1/responses
+// request, or nil when it may be tried. Routing prunes these (a provider that does not
+// speak OpenAI, a model declared responses_api: false); a catch-all target, which is
+// never capability-checked, can still get here.
+func (s *Server) responsesCandidateError(cand router.ResolvedTarget) error {
+	if cand.ProviderCfg.Speaks("openai") {
+		if declared := s.responsesAPIDeclared(cand.CanonicalID); declared == nil || *declared {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s does not serve the OpenAI Responses API: %s", router.ErrDialectMismatch, cand.CanonicalID, responsesRelayOnly)
 }
 
-// responsesAPIDeclared returns the model's capabilities.responses_api as the
-// catalog resolves it — a configured, discovered or tabled value, or a live
-// learned negative from the catalog overlay (provenance kind `learned`) — or
-// nil when no layer states it.
+// responsesAPIDeclared returns the model's capabilities.responses_api as the catalog
+// resolves it, or nil when no layer states it.
 func (s *Server) responsesAPIDeclared(canonicalID string) *bool {
 	if s.catalog == nil {
 		return nil
@@ -78,37 +75,15 @@ func (s *Server) responsesAPIDeclared(canonicalID string) *bool {
 	return nil
 }
 
-// responsesLearnedOnly reports whether the catalog's resolved responses_api
-// value for canonicalID is a learned negative (provenance kind `learned`).
-func (s *Server) responsesLearnedOnly(canonicalID string) bool {
-	if s.catalog == nil {
-		return false
+// responsesRoutingError adds responsesRelayOnly to a routing error that rejected a
+// /v1/responses request because the model does not speak OpenAI natively. (A model
+// declared responses_api: false is rejected by the capability check, whose message
+// already says so.) The error keeps its kind, and so its HTTP status.
+func responsesRoutingError(err error) error {
+	if !errors.Is(err, router.ErrDialectMismatch) {
+		return err
 	}
-	e, ok := s.catalog.Get(canonicalID)
-	if !ok || e == nil || e.Capabilities == nil || e.Capabilities.ResponsesAPI == nil {
-		return false
-	}
-	src := e.CapSources.Source("responses_api")
-	return src != nil && src.Kind == config.SourceLearned
-}
-
-// responsesAPIDeclaredConfigured returns the configured, discovered or tabled
-// responses_api value only: a learned negative reads as absent. The 404/405
-// Chat Completions retry guard uses this, so a negative learned by a
-// concurrent request after this one dispatched cannot suppress the retry —
-// only an explicit responses_api declaration can.
-func (s *Server) responsesAPIDeclaredConfigured(canonicalID string) *bool {
-	if s.catalog == nil {
-		return nil
-	}
-	e, ok := s.catalog.Get(canonicalID)
-	if !ok || e == nil || e.Capabilities == nil || e.Capabilities.ResponsesAPI == nil {
-		return nil
-	}
-	if src := e.CapSources.Source("responses_api"); src != nil && src.Kind == config.SourceLearned {
-		return nil
-	}
-	return e.Capabilities.ResponsesAPI
+	return fmt.Errorf("%w: %s", err, responsesRelayOnly)
 }
 
 // responsesRequestError returns a client-facing reason to reject a /v1/responses request
@@ -163,7 +138,7 @@ func (s *Server) noteResponsesUnsupported(providerID, upstreamURL string, status
 		"provider", providerID,
 		"url", upstreamURL,
 		"status", status,
-		"hint", "the provider does not serve the OpenAI Responses API at this URL (many OpenAI-compatible servers implement only /v1/chat/completions); marv retries a request that needs nothing only the Responses API has as Chat Completions and, when that works, skips the route for that model for 10 minutes; otherwise it tries the next candidate. Declare responses_api: false in the provider's default_capabilities to settle it (an unknown model can also cause this)",
+		"hint", "the provider does not serve the OpenAI Responses API at this URL (many OpenAI-compatible servers implement only /v1/chat/completions); marv tries the next candidate and never translates the request. Declare responses_api: false in the provider's default_capabilities so routing skips it (an unknown model can also cause this)",
 	)
 }
 
