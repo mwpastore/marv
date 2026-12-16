@@ -42,7 +42,8 @@ type responsesRequestOut struct {
 	Metadata             json.RawMessage   `json:"metadata,omitempty"`
 }
 
-// responsesItem is one input item: a message, a function_call or a function_call_output.
+// responsesItem is one input item: a message, a function_call, a function_call_output or
+// the reasoning of an earlier turn.
 // Items carry no IDs: with store: false there is nothing stored for an ID to name.
 type responsesItem struct {
 	Type      string `json:"type"`
@@ -52,6 +53,10 @@ type responsesItem struct {
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
 	Output    any    `json:"output,omitempty"` // string or []responsesPart
+
+	// A reasoning item. Its summary is required, and empty when sent back.
+	EncryptedContent string    `json:"encrypted_content,omitempty"`
+	Summary          *[]string `json:"summary,omitempty"`
 }
 
 type responsesPart struct {
@@ -211,8 +216,15 @@ func openAIToResponsesRequest(body []byte, upstreamModel string, opts *RequestOp
 		if len(opts.ThinkingLevels) > 0 {
 			effort = mapThinkingLevel(opts, effort, nil)
 		}
+		reasoning := map[string]string{}
 		if effort != "" {
-			out.Reasoning = map[string]string{"effort": effort}
+			reasoning["effort"] = effort
+		}
+		if in.Reasoning != nil && in.Reasoning.Summary != "" && opts.ReasoningCarrier.usesBlocks() {
+			reasoning["summary"] = in.Reasoning.Summary
+		}
+		if len(reasoning) > 0 {
+			out.Reasoning = reasoning
 		}
 	}
 
@@ -237,7 +249,7 @@ func openAIToResponsesRequest(body []byte, upstreamModel string, opts *RequestOp
 		return nil, err
 	}
 
-	if out.Input, err = responsesInput(in.Messages); err != nil {
+	if out.Input, err = responsesInput(in.Messages, opts.ReasoningCarrier); err != nil {
 		return nil, err
 	}
 	if len(out.Input) == 0 {
@@ -333,7 +345,7 @@ func responsesToolChoice(raw json.RawMessage) (any, error) {
 	}
 }
 
-func responsesInput(msgs []openAIMessage) ([]responsesItem, error) {
+func responsesInput(msgs []openAIMessage, carrier *ReasoningCarrier) ([]responsesItem, error) {
 	items := make([]responsesItem, 0, len(msgs))
 	for _, m := range msgs {
 		switch m.Role {
@@ -355,6 +367,11 @@ func responsesInput(msgs []openAIMessage) ([]responsesItem, error) {
 			}
 			if content == nil && m.Refusal != "" {
 				content = []responsesPart{{Type: "refusal", Refusal: m.Refusal}}
+			}
+			if content != nil || len(m.ToolCalls) > 0 {
+				for _, enc := range carrier.reasoningFor(m) {
+					items = append(items, responsesItem{Type: "reasoning", EncryptedContent: enc, Summary: &[]string{}})
+				}
 			}
 			if content != nil {
 				items = append(items, responsesItem{Type: "message", Role: "assistant", Content: content})
@@ -478,6 +495,19 @@ type responsesOutputItem struct {
 	Name      string          `json:"name"`
 	Arguments string          `json:"arguments"`
 	Content   []responsesPart `json:"content"`
+
+	// Reasoning items.
+	EncryptedContent string          `json:"encrypted_content"`
+	Summary          []responsesPart `json:"summary"`
+}
+
+// summaryText joins the parts of a reasoning item's summary.
+func (i *responsesOutputItem) summaryText() string {
+	parts := make([]string, 0, len(i.Summary))
+	for _, p := range i.Summary {
+		parts = append(parts, p.Text)
+	}
+	return strings.Join(parts, messageSeparator)
 }
 
 type responsesUsage struct {
@@ -510,9 +540,9 @@ func (u *responsesUsage) toOpenAI() *openAIUsage {
 }
 
 // finishReason maps how a response ended to a Chat Completions finish_reason.
-func (r *responsesResponse) finishReason(hasToolCalls bool) string {
-	if r.Status == "incomplete" {
-		if r.IncompleteDetails != nil && r.IncompleteDetails.Reason == "content_filter" {
+func (in *responsesResponse) finishReason(hasToolCalls bool) string {
+	if in.Status == "incomplete" {
+		if in.IncompleteDetails != nil && in.IncompleteDetails.Reason == "content_filter" {
 			return "content_filter"
 		}
 		return "length" // cut short, whatever the limit was
@@ -524,17 +554,17 @@ func (r *responsesResponse) finishReason(hasToolCalls bool) string {
 }
 
 // failure returns the error a failed or cancelled response reports, or nil.
-func (r *responsesResponse) failure() *UpstreamError {
-	if r.Status != "failed" && r.Status != "cancelled" {
+func (in *responsesResponse) failure() *UpstreamError {
+	if in.Status != "failed" && in.Status != "cancelled" {
 		return nil
 	}
-	e := &UpstreamError{Type: "api_error", Message: "the upstream reported the response as " + r.Status}
-	if r.Error != nil {
-		if r.Error.Code != "" {
-			e.Type = r.Error.Code
+	e := &UpstreamError{Type: "api_error", Message: "the upstream reported the response as " + in.Status}
+	if in.Error != nil {
+		if in.Error.Code != "" {
+			e.Type = in.Error.Code
 		}
-		if r.Error.Message != "" {
-			e.Message = r.Error.Message
+		if in.Error.Message != "" {
+			e.Message = in.Error.Message
 		}
 	}
 	return e
@@ -544,14 +574,61 @@ func (r *responsesResponse) failure() *UpstreamError {
 // commentary message before its final one, and Chat Completions has a single content.
 const messageSeparator = "\n\n"
 
-// responsesToOpenAIResponse translates a Responses API response object into a Chat
-// Completions response. refusalAsText puts a refusal in the content, for a client dialect
-// whose translator does not read the refusal field.
-func responsesToOpenAIResponse(body []byte, responseModel string, refusalAsText bool) ([]byte, error) {
+// TranslateResponsesAnswer translates a Responses API response object into clientDialect's
+// answer. carrier, when not nil, is what takes its encrypted reasoning to the next turn.
+func TranslateResponsesAnswer(clientDialect string, body []byte, responseModel string, carrier *ReasoningCarrier) ([]byte, error) {
 	var in responsesResponse
 	if err := json.Unmarshal(body, &in); err != nil {
 		return nil, fmt.Errorf("decode responses body: %w", err)
 	}
+	switch clientDialect {
+	case OpenAI:
+		return in.toOpenAI(responseModel, false, carrier)
+	case Anthropic:
+		chat, err := in.toOpenAI(responseModel, true, nil)
+		if err != nil {
+			return nil, err
+		}
+		out, err := openAIToAnthropicResponse(chat, responseModel)
+		if err != nil || !carrier.usesBlocks() {
+			return out, err
+		}
+		return in.prependThinking(out, carrier)
+	default:
+		return nil, fmt.Errorf("unsupported response translation %q -> %q", Responses, clientDialect)
+	}
+}
+
+// prependThinking adds a thinking block for each reasoning item to a translated Messages
+// response.
+func (in *responsesResponse) prependThinking(message []byte, carrier *ReasoningCarrier) ([]byte, error) {
+	var content []any
+	for _, item := range in.Output {
+		if summary := item.summaryText(); item.Type == "reasoning" && (item.EncryptedContent != "" || summary != "") {
+			content = append(content, map[string]string{"type": "thinking", "thinking": summary, "signature": carrier.sign(item.EncryptedContent)})
+		}
+	}
+	if len(content) == 0 {
+		return message, nil
+	}
+	var msg map[string]json.RawMessage
+	var rest []any
+	if err := json.Unmarshal(message, &msg); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(msg["content"], &rest); err != nil {
+		return nil, err
+	}
+	var err error
+	if msg["content"], err = marshalNoEscapeHTML(append(content, rest...)); err != nil {
+		return nil, err
+	}
+	return marshalNoEscapeHTML(msg)
+}
+
+// toOpenAI builds the Chat Completions response. refusalAsText puts a refusal in the content, for a client dialect
+// whose translator does not read the refusal field.
+func (in *responsesResponse) toOpenAI(responseModel string, refusalAsText bool, carrier *ReasoningCarrier) ([]byte, error) {
 	if f := in.failure(); f != nil {
 		return nil, f
 	}
@@ -560,9 +637,13 @@ func responsesToOpenAIResponse(body []byte, responseModel string, refusalAsText 
 	}
 
 	msg := openAIResponseMsg{Role: "assistant"}
-	var texts, refusals []string
+	var texts, refusals, reasoning []string
 	for _, item := range in.Output {
 		switch item.Type {
+		case "reasoning":
+			if item.EncryptedContent != "" {
+				reasoning = append(reasoning, item.EncryptedContent)
+			}
 		case "message":
 			var text strings.Builder
 			for _, p := range item.Content {
@@ -584,6 +665,7 @@ func responsesToOpenAIResponse(body []byte, responseModel string, refusalAsText 
 			})
 		}
 	}
+	carrier.record(reasoning, msg.ToolCalls)
 	if refusal := strings.Join(refusals, messageSeparator); refusalAsText {
 		texts = append(texts, refusals...)
 	} else {

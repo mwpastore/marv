@@ -137,6 +137,9 @@ type RequestOptions struct {
 	// OnDroppedParams, when non-nil, is called with the names of the tuning parameters a
 	// translation to the Responses API left out because that API has no such parameter.
 	OnDroppedParams func(names []string)
+	// ReasoningCarrier, for a translation to the Responses API, is where the encrypted
+	// reasoning of earlier turns comes from; nil sends none.
+	ReasoningCarrier *ReasoningCarrier
 }
 
 // Declared request forms, spelled as config.Capabilities spells them.
@@ -236,14 +239,8 @@ func TranslateRequest(fromDialect, toDialect string, body []byte, upstreamModel 
 // the response's `model` field (e.g. for response_model_mode: requested).
 func TranslateResponse(upstreamDialect, clientDialect string, body []byte, responseModel string) ([]byte, error) {
 	switch {
-	case upstreamDialect == Responses && clientDialect == OpenAI:
-		return responsesToOpenAIResponse(body, responseModel, false)
-	case upstreamDialect == Responses && clientDialect == Anthropic:
-		chat, err := responsesToOpenAIResponse(body, responseModel, true)
-		if err != nil {
-			return nil, err
-		}
-		return openAIToAnthropicResponse(chat, responseModel)
+	case upstreamDialect == Responses:
+		return TranslateResponsesAnswer(clientDialect, body, responseModel, nil)
 	case upstreamDialect == Anthropic && clientDialect == OpenAI:
 		return anthropicToOpenAIResponse(body, responseModel)
 	case upstreamDialect == OpenAI && clientDialect == Anthropic:
@@ -293,10 +290,8 @@ func KeepaliveFrame(clientDialect string) []byte {
 // is sent in a separate chunk with empty choices after the finish chunk.
 func NewStreamTranslator(upstreamDialect, clientDialect, responseModel string, includeUsage bool) (StreamTranslator, error) {
 	switch {
-	case upstreamDialect == Responses && clientDialect == OpenAI:
-		return newResponsesToOpenAIStream(responseModel, includeUsage, false), nil
-	case upstreamDialect == Responses && clientDialect == Anthropic:
-		return newResponsesToAnthropicStream(responseModel), nil
+	case upstreamDialect == Responses:
+		return NewResponsesStreamTranslator(clientDialect, responseModel, includeUsage, nil)
 	case upstreamDialect == OpenAI && clientDialect == Anthropic:
 		return newOpenAIToAnthropicStream(responseModel), nil
 	case upstreamDialect == Anthropic && clientDialect == OpenAI:

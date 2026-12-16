@@ -514,8 +514,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 		var rewritten []byte
 		var rewriteErr error
+		var carrier *dialect.ReasoningCarrier // for a translated Responses API request only
 		if translated {
 			rOpts := s.requestOptionsFor(cand.CanonicalID)
+			if upstreamWire == dialect.Responses {
+				carrier = s.newReasoningCarrier(clientDialect, cand.ProviderID, auth.VirtualKeyID)
+				rOpts.ReasoningCarrier = carrier
+			}
 			rOpts.OnThinkingAdjustment = func(requested, effective string) {
 				// Make a level mapping visible: per-attempt record field and debug log.
 				rec.ThinkingMapping = requested + "->" + effective
@@ -540,6 +545,15 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 		} else {
 			rewritten, rewriteErr = rewriteJSONModel(body, cand.UpstreamModel)
+			if upstreamDialect == dialect.Anthropic && rewriteErr == nil {
+				// The conversation may have been with a Responses API model before: its
+				// reasoning is in thinking blocks this upstream would reject.
+				var n int
+				if rewritten, n = dialect.StripCarriedReasoning(rewritten); n > 0 {
+					s.logger.Debug("removed another provider's reasoning from request",
+						"request_id", reqID, "model", cand.CanonicalID, "blocks", n)
+				}
+			}
 		}
 		if rewriteErr != nil {
 			rec.StatusCode = http.StatusBadRequest
@@ -799,7 +813,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				}
 
 				if translated {
-					tr, trErr := dialect.NewStreamTranslator(upstreamWire, clientDialect, rewriteModel, clientWantsStreamUsage(clientDialect, body))
+					var tr dialect.StreamTranslator
+					var trErr error
+					if upstreamWire == dialect.Responses {
+						tr, trErr = dialect.NewResponsesStreamTranslator(clientDialect, rewriteModel, clientWantsStreamUsage(clientDialect, body), carrier)
+					} else {
+						tr, trErr = dialect.NewStreamTranslator(upstreamWire, clientDialect, rewriteModel, clientWantsStreamUsage(clientDialect, body))
+					}
 					if trErr != nil {
 						stopTTFTTimer()
 						upResp.Body.Close()
@@ -1054,6 +1074,23 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				return
 			}
 
+			// The upstream cannot use the reasoning marv sent back for the client (made by
+			// another vendor's server, or altered). The request works without it: ask once
+			// more, with the same candidate, before answering with an error.
+			if is400 && translated && upstreamWire == dialect.Responses && dialect.IsRefusedResponsesReasoning(errorPayload(respBody, upResp.Header.Get("Content-Type"))) {
+				if without, had := dialect.DropResponsesReasoning(rewritten); had {
+					s.logger.Debug("upstream refused earlier reasoning; retrying without it",
+						"request_id", reqID, "model", cand.CanonicalID)
+					rewritten = without
+					candStatus = upResp.StatusCode
+					lastErr = fmt.Errorf("upstream HTTP %d: refused earlier reasoning", upResp.StatusCode)
+					rec.EndUpstreamAttempt(candStatus, lastErr)
+					fbReason = fallbackReason(candStatus, lastErr)
+					keyTry-- // not a failure of the key
+					continue
+				}
+			}
+
 			// Context-overflow 400s (spec §2.3 / §2.6) trigger pre-first-byte fallback to the
 			// next candidate without penalizing model health, API keys, or circuit breakers.
 			if is400 && isContextOverflowError(errorPayload(respBody, upResp.Header.Get("Content-Type"))) {
@@ -1095,6 +1132,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					if clientDialect == dialect.TypeSafe {
 						// The answer is built against the questions the client asked.
 						translatedBody, tErr = dialect.TranslateTypeSafeResponse(upstreamWire, body, respBody, responseModel)
+					} else if upstreamWire == dialect.Responses {
+						translatedBody, tErr = dialect.TranslateResponsesAnswer(clientDialect, respBody, responseModel, carrier)
 					} else {
 						translatedBody, tErr = dialect.TranslateResponse(upstreamWire, clientDialect, respBody, responseModel)
 					}

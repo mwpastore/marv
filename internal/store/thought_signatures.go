@@ -59,6 +59,8 @@ type thoughtSignatureEntry struct {
 type MemoryThoughtSignatures struct {
 	mu         sync.Mutex
 	maxEntries int
+	maxBytes   int // bound on the signatures' total size; 0 means none
+	bytes      int
 	ttl        time.Duration
 	now        func() time.Time
 	ll         *list.List
@@ -84,6 +86,21 @@ func NewMemoryThoughtSignatures(maxEntries int, ttl time.Duration) *MemoryThough
 	}
 }
 
+// DefaultEncryptedReasoningMaxBytes is the default for NewMemoryEncryptedReasoning. Encrypted reasoning grows with how long the model
+// thought: usually a few KB, but with no upper limit, so its total size is bounded too.
+const DefaultEncryptedReasoningMaxBytes = 64 << 20
+
+// NewMemoryEncryptedReasoning returns the store for Store.EncryptedReasoning: thought
+// signature bounds, plus maxBytes in total (the default applies when <= 0).
+func NewMemoryEncryptedReasoning(maxBytes int) *MemoryThoughtSignatures {
+	if maxBytes <= 0 {
+		maxBytes = DefaultEncryptedReasoningMaxBytes
+	}
+	s := NewMemoryThoughtSignatures(0, 0)
+	s.maxBytes = maxBytes
+	return s
+}
+
 func (s *MemoryThoughtSignatures) Get(key ThoughtSignatureKey) (ThoughtSignatureValue, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -94,8 +111,7 @@ func (s *MemoryThoughtSignatures) Get(key ThoughtSignatureKey) (ThoughtSignature
 	}
 	ent := elem.Value.(*thoughtSignatureEntry)
 	if s.now().Sub(ent.at) > s.ttl {
-		s.ll.Remove(elem)
-		delete(s.items, key)
+		s.remove(elem)
 		return ThoughtSignatureValue{}, false
 	}
 	s.ll.MoveToFront(elem)
@@ -106,22 +122,29 @@ func (s *MemoryThoughtSignatures) Set(key ThoughtSignatureKey, val ThoughtSignat
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.maxBytes > 0 && len(val.Signature) > s.maxBytes {
+		return // it would only push everything else out
+	}
+	s.bytes += len(val.Signature)
 	if elem, ok := s.items[key]; ok {
 		ent := elem.Value.(*thoughtSignatureEntry)
+		s.bytes -= len(ent.val.Signature)
 		ent.val = val
 		ent.at = s.now()
 		s.ll.MoveToFront(elem)
-		return
+	} else {
+		s.items[key] = s.ll.PushFront(&thoughtSignatureEntry{key: key, val: val, at: s.now()})
 	}
-	s.items[key] = s.ll.PushFront(&thoughtSignatureEntry{key: key, val: val, at: s.now()})
-	for s.ll.Len() > s.maxEntries {
-		oldest := s.ll.Back()
-		if oldest == nil {
-			break
-		}
-		s.ll.Remove(oldest)
-		delete(s.items, oldest.Value.(*thoughtSignatureEntry).key)
+	for s.ll.Len() > s.maxEntries || (s.maxBytes > 0 && s.bytes > s.maxBytes) {
+		s.remove(s.ll.Back())
 	}
+}
+
+func (s *MemoryThoughtSignatures) remove(elem *list.Element) {
+	ent := elem.Value.(*thoughtSignatureEntry)
+	s.ll.Remove(elem)
+	delete(s.items, ent.key)
+	s.bytes -= len(ent.val.Signature)
 }
 
 // Len counts stored entries, including expired ones not yet evicted by a Get.

@@ -410,6 +410,16 @@ func (r *Router) ResponseStates() store.ResponseStateStore {
 	return r.store.ResponseStates
 }
 
+// EncryptedReasoning returns the store that remembers, for Chat Completions clients, the
+// encrypted reasoning behind a tool call a Responses API upstream made, or nil when the
+// router has no store.
+func (r *Router) EncryptedReasoning() store.ThoughtSignatureStore {
+	if r == nil || r.store == nil {
+		return nil
+	}
+	return r.store.EncryptedReasoning
+}
+
 // ThoughtSignatures returns the store that remembers the Gemini thought
 // signatures upstreams issued for tool calls, scoped per provider and virtual
 // key (issue #105), or nil when the router has no store.

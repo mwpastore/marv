@@ -48,6 +48,7 @@ type openAIStreamOpts struct {
 type openAIReasoning struct {
 	Effort    string `json:"effort,omitempty"`
 	MaxTokens int    `json:"max_tokens,omitempty"`
+	Summary   string `json:"summary,omitempty"`
 }
 
 type openAIMessage struct {
@@ -60,6 +61,10 @@ type openAIMessage struct {
 	FunctionCall     *openAIFunctionCall `json:"function_call,omitempty"`
 	ReasoningContent string              `json:"reasoning_content,omitempty"`
 	Reasoning        string              `json:"reasoning,omitempty"`
+	// MarvReasoning is encrypted reasoning on its way from a Messages request to a
+	// Responses API one (see ReasoningCarrier). It exists only between those two
+	// translators and is never sent anywhere.
+	MarvReasoning []string `json:"marv_reasoning,omitempty"`
 }
 
 type openAIContentPart struct {
@@ -206,6 +211,7 @@ type anthropicToolChoice struct {
 type anthropicThinking struct {
 	Type         string `json:"type"`
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
+	Display      string `json:"display,omitempty"`
 }
 
 type anthropicOutputConfig struct {

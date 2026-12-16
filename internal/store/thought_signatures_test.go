@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -85,4 +86,44 @@ func TestMemoryThoughtSignaturesConcurrent(t *testing.T) {
 	if s.Len() > 50 {
 		t.Fatalf("Len %d exceeds the bound", s.Len())
 	}
+}
+
+// Encrypted reasoning has no size limit of its own, so the store bounds the total.
+func TestMemoryEncryptedReasoningBoundsBytes(t *testing.T) {
+	if d := NewMemoryEncryptedReasoning(0); d.maxBytes != DefaultEncryptedReasoningMaxBytes || d.maxEntries != DefaultThoughtSignatureMaxEntries {
+		t.Fatalf("defaults: bytes=%d entries=%d", d.maxBytes, d.maxEntries)
+	}
+	s := NewMemoryEncryptedReasoning(100)
+	clk := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	s.now = clk.now
+	key := func(id string) ThoughtSignatureKey { return ThoughtSignatureKey{ToolCallID: id} }
+	set := func(id string, n int) { s.Set(key(id), ThoughtSignatureValue{Signature: strings.Repeat("x", n)}) }
+	check := func(when string, bytes int, ids ...string) {
+		t.Helper()
+		if s.bytes != bytes || s.Len() != len(ids) {
+			t.Fatalf("%s: %d bytes in %d entries, want %d in %d", when, s.bytes, s.Len(), bytes, len(ids))
+		}
+		for _, id := range ids {
+			if _, ok := s.items[key(id)]; !ok {
+				t.Fatalf("%s: %s is gone", when, id)
+			}
+		}
+	}
+	set("a", 40)
+	set("b", 60)
+	check("at the bound", 100, "a", "b")
+	s.Get(key("a"))
+	set("c", 10)
+	check("least recently used goes", 50, "a", "c")
+	set("a", 20)
+	check("replacing counts the new size only", 30, "a", "c")
+	set("d", 101)
+	check("larger than the bound is not kept", 30, "a", "c")
+	clk.advance(time.Minute)
+	set("e", 5)
+	clk.advance(DefaultThoughtSignatureTTL + time.Second)
+	if _, ok := s.Get(key("e")); ok {
+		t.Fatal("e outlived its TTL")
+	}
+	check("expired entries give their bytes back when read", 30, "a", "c")
 }
