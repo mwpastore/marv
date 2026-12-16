@@ -76,7 +76,8 @@ func (s *Server) responsesAPIDeclared(canonicalID string) *bool {
 }
 
 // responsesRoutingError adds responsesRelayOnly to a routing error that rejected a
-// /v1/responses request because the model does not speak OpenAI natively. (A model
+// /v1/responses request because the model does not speak OpenAI natively, or is a
+// virtual model none of whose targets serves the API. (A concrete model
 // declared responses_api: false is rejected by the capability check, whose message
 // already says so.) The error keeps its kind, and so its HTTP status.
 func responsesRoutingError(err error) error {

@@ -302,19 +302,31 @@ func stateTargetError(err error) error {
 // server.max_nesting_depth. Classifier routes do not count: they serve the classifier,
 // not the request. It says nothing about health or eligibility.
 func (s *Snapshot) virtualModelRoutesTo(vmID, target string) bool {
-	if s == nil || s.Cfg == nil || target == "" {
+	if target == "" {
 		return false
 	}
-	if _, targetIsVM := s.VirtualModels[target]; targetIsVM {
+	return s.anyConcreteTarget(vmID, true, func(id string, _ bool) bool { return id == target })
+}
+
+// anyConcreteTarget reports whether match holds for any concrete target the virtual
+// model is configured to route to, as virtualModelRoutesTo lists them; local_fallback
+// targets, which routing uses only for local-only requests, count only if localFallbacks
+// is set. match is told whether the target is reached as a catch_all, which routing never
+// capability-checks.
+func (s *Snapshot) anyConcreteTarget(vmID string, localFallbacks bool, match func(id string, isCatchAll bool) bool) bool {
+	if s == nil || s.Cfg == nil {
 		return false
 	}
 	visited := map[string]bool{}
 	var walkVM func(id string, depth int) bool
-	walkRoute := func(route *config.RouteSpec, depth int) bool {
+	walkRoute := func(route *config.RouteSpec, depth int, isCatchAll bool) bool {
 		if route == nil {
 			return false
 		}
-		ids := []string{route.Target, route.LocalFallback}
+		ids := []string{route.Target}
+		if localFallbacks {
+			ids = append(ids, route.LocalFallback)
+		}
 		for _, fb := range route.Fallbacks {
 			ids = append(ids, fb.Target)
 		}
@@ -322,10 +334,11 @@ func (s *Snapshot) virtualModelRoutesTo(vmID, target string) bool {
 			if id == "" {
 				continue
 			}
-			if id == target {
-				return true
-			}
-			if _, isVM := s.VirtualModels[id]; isVM && walkVM(id, depth) {
+			if _, isVM := s.VirtualModels[id]; isVM {
+				if walkVM(id, depth) {
+					return true
+				}
+			} else if match(id, isCatchAll) {
 				return true
 			}
 		}
@@ -337,17 +350,54 @@ func (s *Snapshot) virtualModelRoutesTo(vmID, target string) bool {
 			return false
 		}
 		visited[id] = true
-		if walkRoute(vm.Route, depth+1) || walkRoute(vm.CatchAll, depth+1) {
+		// Config lets a route name only complex virtual models, whose classes are
+		// capability-checked even when the model itself is reached as a catch_all.
+		if walkRoute(vm.Route, depth+1, false) || walkRoute(vm.CatchAll, depth+1, true) {
 			return true
 		}
 		for _, cls := range vm.Classes {
-			if walkRoute(cls.Route, depth+1) {
+			if walkRoute(cls.Route, depth+1, false) {
 				return true
 			}
 		}
 		return false
 	}
 	return walkVM(vmID, 0)
+}
+
+// responsesUnservableError explains an empty plan for a Responses API request to a
+// virtual model when config or known capabilities, not health, are the reason: none of
+// its targets serves the API, or none that does supports the built-in tools the request
+// uses. Retrying cannot help, so these are client errors; nil means some target may be able
+// to serve the request once it is available. The check errs that way: it does not see that
+// routing drops a whole class whose primary lacks a hosted tool its fallback has.
+// Local-only requests fail with their own error and never get here. vmID is named only
+// when the client asked for it.
+func (r *Router) responsesUnservableError(s *Snapshot, vmID string, req Request, named bool) error {
+	if !req.Capabilities.ResponsesAPI {
+		return nil
+	}
+	if _, isVM := s.VirtualModels[vmID]; !isVM {
+		return nil
+	}
+	api := catalog.RequestCapabilities{ResponsesAPI: true}
+	servesAPI := func(id string, _ bool) bool {
+		return r.isTargetDialectCompatible(s, id, req.Dialect, req.RequireNativeDialect) && r.checkTargetCapabilities(id, api) == nil
+	}
+	subject := "the model this request is routed to"
+	if named {
+		subject = fmt.Sprintf("virtual model %q", vmID)
+	}
+	if !s.anyConcreteTarget(vmID, false, servesAPI) {
+		return fmt.Errorf("%w: no target of %s serves the OpenAI Responses API", ErrDialectMismatch, subject)
+	}
+	tools := catalog.RequestCapabilities{ResponsesAPI: true, HostedTools: req.Capabilities.HostedTools}
+	if !s.anyConcreteTarget(vmID, false, func(id string, isCatchAll bool) bool {
+		return servesAPI(id, isCatchAll) && (isCatchAll || r.checkTargetCapabilities(id, tools) == nil)
+	}) {
+		return fmt.Errorf("%w: no target of %s supports all the hosted tools this request uses", ErrCapabilityMismatch, subject)
+	}
+	return nil
 }
 
 // ResponseStates returns the store that maps Responses API state to the upstream holding it.
@@ -686,6 +736,11 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	// 6. Resolve target (real or virtual DAG) with visited-set and max_nesting_depth guard.
 	visited := make(map[string]bool)
 	plan, err := r.resolveTarget(ctx, s, targetID, req, dec, visited, 0, false, preferredPin, escalatedPin)
+	if errors.Is(err, ErrNoEligibleTarget) {
+		if unservable := r.responsesUnservableError(s, targetID, req, targetID == baseModel); unservable != nil {
+			return dec, unservable
+		}
+	}
 	if err != nil {
 		return dec, err
 	}
