@@ -122,15 +122,15 @@ func TestMemoryResponseStatesSweepAndEvictions(t *testing.T) {
 	set("e") // replacing an entry neither grows the map nor evicts
 	check("replaced", 3, 1)
 
-	set("b") // replacing also counts as use, so d is now the least recently used
+	set("d") // the least recently used until now: replacing counts as use, so b is next
 	set("f")
-	if _, ok := s.Get(respKey("d")); ok {
-		t.Fatalf("d outlived a more recently written entry")
+	if _, ok := s.Get(respKey("b")); ok {
+		t.Fatalf("b outlived a more recently written entry")
 	}
 	check("evicted after a replace", 3, 2)
 
 	clk.advance(45 * time.Minute)
-	set("e") // b and f are 45m
+	set("e") // d and f are 45m
 	clk.advance(30 * time.Minute)
 	check("two expired, nothing read since", 1, 2)
 	clk.advance(time.Hour)
