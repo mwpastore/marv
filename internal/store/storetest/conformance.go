@@ -129,6 +129,39 @@ func SessionStore(t *testing.T, newStore func(maxEntries int, ttl time.Duration)
 			t.Errorf("a zero UpdatedAt was not stamped with the current time: %+v", got)
 		}
 	})
+	t.Run("update", func(t *testing.T) {
+		s, keys := newStore(100, testTTL), sessionKeys()
+		update := func(k store.SessionKey, target string) (cur store.SessionPin, found bool) {
+			s.Update(ctx, k, func(c store.SessionPin, f bool) store.SessionPin {
+				cur, found = c, f
+				return pin(target, time.Time{})
+			})
+			return cur, found
+		}
+		if cur, found := update(keys[0], "p/a"); found || !reflect.DeepEqual(cur, store.SessionPin{}) {
+			t.Errorf("a missing pin was given as %+v, %v", cur, found)
+		}
+		if cur, found := update(keys[0], "p/b"); !found || cur.TargetID != "p/a" || cur.UpdatedAt.IsZero() {
+			t.Errorf("the stored pin was given as %+v, %v", cur, found)
+		}
+		if got, ok := s.Get(ctx, keys[0]); !ok || got.TargetID != "p/b" || got.UpdatedAt.IsZero() {
+			t.Errorf("after Update: %+v, %v", got, ok)
+		}
+		s.Set(ctx, keys[1], pin("p/old", time.Now().Add(-testTTL-time.Minute)))
+		if cur, found := update(keys[1], "p/new"); found || cur.TargetID != "" {
+			t.Errorf("an expired pin was given as %+v, %v", cur, found)
+		}
+		// Atomic: no increment is lost.
+		hammer(func(_, _ int) {
+			s.Update(ctx, keys[2], func(c store.SessionPin, _ bool) store.SessionPin {
+				c.ClassIndex++
+				return store.SessionPin{TargetID: "p/m", ClassIndex: c.ClassIndex}
+			})
+		})
+		if got, _ := s.Get(ctx, keys[2]); got.ClassIndex != 8*50 {
+			t.Errorf("%d updates counted, want %d", got.ClassIndex, 8*50)
+		}
+	})
 	t.Run("bound", func(t *testing.T) {
 		s, keys := newStore(2, testTTL), sessionKeys()
 		s.Set(ctx, keys[0], pin("p/m", time.Time{}))

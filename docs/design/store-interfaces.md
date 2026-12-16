@@ -41,6 +41,7 @@ Sketch only; names are open to review.
 type SessionStore interface {
     Get(ctx context.Context, key SessionKey) (SessionPin, bool)
     Set(ctx context.Context, key SessionKey, pin SessionPin)
+    Update(ctx context.Context, key SessionKey, next func(cur SessionPin, found bool) SessionPin) // atomic in this process (issue #40)
     Delete(ctx context.Context, key SessionKey)
     Approx() int // replaces Len(): never does I/O; exact for memory, local view otherwise
 }
@@ -109,8 +110,9 @@ With a single replica, Postgres is the durable copy for overrides, drains, versi
 2. **Boot loads only the newest N rows.** `LoadRecent(n)` returns the `n` most recently updated unexpired rows, with `n` equal to the memory store's cap (10,000 and 50,000), so the in-memory set at boot is exactly what the LRU would have kept. Boot never loads a whole table.
 3. **Response states read through; sessions do not.** On a memory miss the response-state adapter asks the backend (50 ms timeout, error means miss) and, on a hit, repopulates memory. This is what keeps a continuation working after its entry was evicted, which is the failure that matters: the upstream still holds the state and marv would otherwise route the continuation to the wrong place. It also covers a restart, since the warm-up is capped. Sessions never read through on a single replica, because a miss is the normal first turn; they would read through only with a shared Valkey backend and several replicas.
 4. **Sessions are not persisted by default.** A pin expires after 45 minutes, so persistence only helps across a restart, and it costs a write per turn on the hottest path. The default is memory; operators can turn it on with `state.stores.sessions: postgres`. Response states, overrides, drains, versions and audit persist by default when `state.postgres` is set.
-5. **Conformance.** The shared suite (WI-08) gains tests for TTL expiry, `Prune` over the cap deleting the oldest rows first, and `LoadRecent` ordering and limit, and runs against every backend.
-6. **Privacy (P1).** Rows hold the virtual-key ID, base model, a hashed session ID, target IDs and key fingerprints: routing metadata only, so the store-locality rule permits a non-local database.
+5. **`Update` is atomic per process.** The router merges a session's escalation floors into the current pin when a turn commits. The adapter does that on the pin in memory and then writes the result, which is enough for one replica. With a shared backend and several replicas (15(c)) two replicas could still overwrite each other's floor, so `SessionBackend` will need a compare-and-swap then.
+6. **Conformance.** The shared suite (WI-08) gains tests for TTL expiry, `Prune` over the cap deleting the oldest rows first, and `LoadRecent` ordering and limit, and runs against every backend.
+7. **Privacy (P1).** Rows hold the virtual-key ID, base model, a hashed session ID, target IDs and key fingerprints: routing metadata only, so the store-locality rule permits a non-local database.
 
 **Choices for R5 (all decided)**
 1. **Retention in the backend contract:** `expires_at` on every row, and `Prune` removing expired rows and then the oldest over a cap (default 10 times the memory cap), every 10 minutes; memory evictions are not mirrored.

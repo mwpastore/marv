@@ -74,6 +74,8 @@ Hard triggers escalate a session immediately and re-run classification: the cont
 
 A turn served by a complex model's `catch_all` reaches no class: the next turn reclassifies, and under `high_water_mark` the floor still applies.
 
+Turns of one session can overlap: parallel tool calls, subagents, or a retry sent while the first attempt still streams. The turn that finishes last decides the pinned target, but each raised floor is kept, whichever finishes first. If that leaves the pin on a class below the floor, the next turn classifies again (`escalation_reason` `below_high_water_mark`) and settles at or above it.
+
 ## Circuit breakers and load-aware spillover
 
 marv is "sticky until saturated": it tracks live saturation and latency per provider and, when a target trips, spills to a fallback (or, for a complex model, re-classifies without the saturated target).

@@ -141,6 +141,19 @@ func (p *persistedSessions) Set(ctx context.Context, key SessionKey, pin Session
 	p.link.enqueue(OpWrite, func(ctx context.Context) error { return p.backend.Set(ctx, key, pin) })
 }
 
+// Update queues the write while memory is still locked, so that the backend sees the
+// updates of a key in the order memory did.
+func (p *persistedSessions) Update(ctx context.Context, key SessionKey, next func(SessionPin, bool) SessionPin) {
+	p.SessionStore.Update(ctx, key, func(cur SessionPin, found bool) SessionPin {
+		pin := next(cur, found)
+		if pin.UpdatedAt.IsZero() {
+			pin.UpdatedAt = time.Now()
+		}
+		p.link.enqueue(OpWrite, func(ctx context.Context) error { return p.backend.Set(ctx, key, pin) })
+		return pin
+	})
+}
+
 func (p *persistedSessions) Delete(ctx context.Context, key SessionKey) {
 	p.SessionStore.Delete(ctx, key)
 	p.link.enqueue(OpDelete, func(ctx context.Context) error { return p.backend.Delete(ctx, key) })
