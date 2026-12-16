@@ -9,7 +9,7 @@ import "github.com/mwpastore/marv/internal/config"
 // entry itself is named by that list (listed); manual otherwise. A nil caps
 // pointer reports all 8 attributes as missing. The request-form fields
 // (thinking_form, sampling_params, output_limit_field) and the Responses API
-// fields (responses_api, hosted_tools) are never gaps: the former have two
+// fields (chat_completions, responses_api, hosted_tools) are never gaps: the former have two
 // fallbacks — the model-name rule, run against the known_as identity hint when
 // the deployment declares one — and the latter only matter to providers that
 // serve /v1/responses, where unknown is found out at request time.

@@ -495,7 +495,16 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 			upstreamPath = dialect.EndpointPath(upstreamDialect)
 		}
-		translated := upstreamDialect != clientDialect
+		// upstreamWire is the format of the upstream request and answer. It is the dialect,
+		// except for a model whose Chat Completions traffic goes through the Responses API:
+		// that is still an OpenAI-dialect provider (its URL, its key header), but every
+		// client's request is translated.
+		upstreamWire := upstreamDialect
+		if endpointPath != responsesPath && upstreamDialect == dialect.OpenAI && s.chatViaResponses(cand.CanonicalID) {
+			upstreamWire = dialect.Responses
+			upstreamPath = responsesPath
+		}
+		translated := upstreamWire != clientDialect && endpointPath != responsesPath
 		rec.UpstreamDialect = upstreamDialect
 		rec.Translated = translated
 		// Cleared per candidate alongside the dialect fields: a mapping recorded for an
@@ -514,14 +523,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					"request_id", reqID, "model", cand.CanonicalID,
 					"requested", requested, "effective", effective)
 			}
-			rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamDialect, body, cand.UpstreamModel, rOpts)
+			rOpts.OnDroppedParams = func(names []string) {
+				s.logger.Debug("dropped parameters the Responses API does not take",
+					"request_id", reqID, "model", cand.CanonicalID, "fields", strings.Join(names, ","))
+			}
+			rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamWire, body, cand.UpstreamModel, rOpts)
 			if rewriteErr != nil {
 				// Specific to this candidate's dialect: a later candidate (possibly one that
 				// speaks the client's dialect natively) may still take the request unchanged.
 				if lastErr == nil || lastErr == lastTranslateErr || lastErr == lastNoTranslationErr {
-					lastErr = fmt.Errorf("failed to translate %s request to %s for %s: %w", clientDialect, upstreamDialect, cand.CanonicalID, rewriteErr)
+					lastErr = fmt.Errorf("failed to translate %s request to %s for %s: %w", clientDialect, upstreamWire, cand.CanonicalID, rewriteErr)
 					lastTranslateErr = lastErr
-					translateClientMsg = fmt.Sprintf("failed to translate %s request to %s: %v", clientDialect, upstreamDialect, rewriteErr)
+					translateClientMsg = fmt.Sprintf("failed to translate %s request to %s: %v", clientDialect, upstreamWire, rewriteErr)
 				}
 				continue
 			}
@@ -669,8 +682,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			}
 
 			// Fail closed: a /v1/responses request goes unchanged, and only to a native
-			// upstream /v1/responses route.
-			if egressErr := checkResponsesEgress(endpointPath, cand.ProviderCfg, upReq.URL.String()); egressErr != nil {
+			// upstream /v1/responses route; a request translated to it is stateless.
+			if egressErr := checkResponsesEgress(endpointPath, translated, rewritten, cand.ProviderCfg, upReq.URL.String()); egressErr != nil {
 				attemptCancel()
 				candOutcome = router.OutcomeNeutral
 				candFailReason = ""
@@ -786,7 +799,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				}
 
 				if translated {
-					tr, trErr := dialect.NewStreamTranslator(upstreamDialect, clientDialect, rewriteModel, clientWantsStreamUsage(clientDialect, body))
+					tr, trErr := dialect.NewStreamTranslator(upstreamWire, clientDialect, rewriteModel, clientWantsStreamUsage(clientDialect, body))
 					if trErr != nil {
 						stopTTFTTimer()
 						upResp.Body.Close()
@@ -1054,7 +1067,8 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				break
 			}
 
-			if upstreamPath == responsesPath && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && isFailedResponseBody(respBody) {
+			// (A translated answer that failed is caught by the translation below.)
+			if !translated && upstreamPath == responsesPath && upResp.StatusCode >= 200 && upResp.StatusCode < 300 && isFailedResponseBody(respBody) {
 				// A 2xx whose body says `status: "failed"` is a model failure: nothing has
 				// been written yet, so fall back, and relay this body only if none succeeds.
 				lastRespStatus = upResp.StatusCode
@@ -1080,21 +1094,22 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					var tErr error
 					if clientDialect == dialect.TypeSafe {
 						// The answer is built against the questions the client asked.
-						translatedBody, tErr = dialect.TranslateTypeSafeResponse(upstreamDialect, body, respBody, responseModel)
+						translatedBody, tErr = dialect.TranslateTypeSafeResponse(upstreamWire, body, respBody, responseModel)
 					} else {
-						translatedBody, tErr = dialect.TranslateResponse(upstreamDialect, clientDialect, respBody, responseModel)
+						translatedBody, tErr = dialect.TranslateResponse(upstreamWire, clientDialect, respBody, responseModel)
 					}
 					if tErr != nil {
 						// Nothing has been written downstream: treat a malformed or
 						// untranslatable 2xx as this candidate's failure and fall back.
 						candOutcome = router.OutcomeModelError
 						candFailReason = "response_translation_error"
-						lastErr = fmt.Errorf("failed to translate %s response to %s: %w", upstreamDialect, clientDialect, tErr)
+						lastErr = fmt.Errorf("failed to translate %s response to %s: %w", upstreamWire, clientDialect, tErr)
 						retryErr = lastErr
 						break
 					}
 					respBody = translatedBody
-				} else {
+				} else if upstreamDialect != clientDialect {
+					// The Responses API reports errors in the OpenAI envelope.
 					respBody = dialect.TranslateError(upstreamDialect, clientDialect, upResp.StatusCode, respBody)
 				}
 			}
@@ -1102,7 +1117,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
 				s.router.CommitSessionPin(dec, cand.CanonicalID)
-				if upstreamPath == responsesPath {
+				if endpointPath == responsesPath {
 					obs := &responsesStateObserver{}
 					obs.noteBody(respBody)
 					s.rememberResponsesState(auth.VirtualKeyID, ins, obs, cand, upKey)

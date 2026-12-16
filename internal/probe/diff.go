@@ -132,6 +132,8 @@ func value(c *config.Capabilities, field string) any {
 		return b(c.SamplingParams)
 	case "output_limit_field":
 		return s(c.OutputLimitField)
+	case "chat_completions":
+		return b(c.ChatCompletions)
 	case "responses_api":
 		return b(c.ResponsesAPI)
 	case "hosted_tools":
@@ -184,6 +186,8 @@ func pick(observed, resolved *config.Capabilities, fields []string) *config.Capa
 			out.SamplingParams = c.SamplingParams
 		case "output_limit_field":
 			out.OutputLimitField = c.OutputLimitField
+		case "chat_completions":
+			out.ChatCompletions = c.ChatCompletions
 		case "responses_api":
 			out.ResponsesAPI = c.ResponsesAPI
 		case "hosted_tools":

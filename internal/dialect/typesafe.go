@@ -296,6 +296,12 @@ func openAIToTypeSafeResponse(requestBody, body []byte, responseModel string) ([
 func TranslateTypeSafeResponse(upstreamDialect string, requestBody, body []byte, responseModel string) ([]byte, error) {
 	switch upstreamDialect {
 	case OpenAI:
+	case Responses:
+		chat, err := responsesToOpenAIResponse(body, "", false)
+		if err != nil {
+			return nil, err
+		}
+		body = chat
 	case Anthropic:
 		chat, err := anthropicToOpenAIResponse(body, "")
 		if err != nil {

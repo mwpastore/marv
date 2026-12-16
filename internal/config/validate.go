@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"regexp"
@@ -89,6 +90,7 @@ func Validate(cfg *Config) error {
 			continue
 		}
 		errs = append(errs, ValidateCapabilities(fmt.Sprintf("provider %q: default_capabilities", id), p.DefaultCapabilities)...)
+		errs = append(errs, validateChatCompletions(id, p)...)
 		for m, mv := range p.Models {
 			if mv == nil {
 				continue
@@ -512,6 +514,35 @@ func ValidateCapabilities(path string, caps *Capabilities) []error {
 		if ok {
 			slices.Sort(normalized)
 			caps.HostedTools = &normalized
+		}
+	}
+	return errs
+}
+
+// validateChatCompletions checks chat_completions: false against what it relies on, per
+// model as resolved from the provider default and the model's own block: the provider has
+// to speak openai and the model must not be declared responses_api: false, or no route to
+// the model would be left.
+func validateChatCompletions(id string, p *ProviderConfig) []error {
+	var errs []error
+	check := func(path string, caps *Capabilities) {
+		if caps == nil || caps.ChatCompletions == nil || *caps.ChatCompletions {
+			return
+		}
+		if !p.Speaks("openai") {
+			errs = append(errs, fmt.Errorf("provider %q: %s: chat_completions: false needs a provider that speaks openai", id, path))
+		}
+		if caps.ResponsesAPI != nil && !*caps.ResponsesAPI {
+			errs = append(errs, fmt.Errorf("provider %q: %s: chat_completions: false and responses_api: false leave no way to reach the model", id, path))
+		}
+	}
+	check("default_capabilities", p.DefaultCapabilities)
+	for _, m := range slices.Sorted(maps.Keys(p.Models)) {
+		if p.Models[m] == nil {
+			continue
+		}
+		if own := p.Models[m].Capabilities; own != nil && (own.ChatCompletions != nil || own.ResponsesAPI != nil) {
+			check("models."+m+".capabilities", p.DefaultCapabilities.Merge(own))
 		}
 	}
 	return errs

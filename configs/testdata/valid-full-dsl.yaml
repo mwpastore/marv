@@ -90,6 +90,7 @@ providers:
           thinking_form: adaptive
           sampling_params: false
           output_limit_field: max_tokens
+          chat_completions: true
           responses_api: false
           hosted_tools: []
 
