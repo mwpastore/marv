@@ -46,12 +46,16 @@ type ResponseState struct {
 type ResponseStateStore interface {
 	Get(key ResponseStateKey) (ResponseState, bool)
 	Set(key ResponseStateKey, st ResponseState)
+	// Len counts the entries that have not expired.
 	Len() int
+	// Evictions counts the entries dropped, since the store was created, to stay within
+	// its size bound while they were still live. Expiry is not an eviction.
+	Evictions() uint64
 }
 
-// Defaults for NewMemoryResponseStates. OpenAI keeps a stored response for 30 days, so
-// an entry is kept as long; the size bound is what limits memory (an entry is a few
-// hundred bytes).
+// Defaults for NewMemoryResponseStates, and for the responses_state config section.
+// OpenAI keeps a stored response for 30 days, so an entry is kept as long; the size bound
+// is what limits memory (an entry is a few hundred bytes).
 const (
 	DefaultResponseStateTTL        = 30 * 24 * time.Hour
 	DefaultResponseStateMaxEntries = 50000
@@ -60,6 +64,8 @@ const (
 type responseStateEntry struct {
 	key ResponseStateKey
 	st  ResponseState
+	// The entry's places in MemoryResponseStates.byUse and byAge.
+	use, age *list.Element
 }
 
 // MemoryResponseStates is a bounded, thread-safe LRU + TTL in-memory ResponseStateStore.
@@ -68,8 +74,10 @@ type MemoryResponseStates struct {
 	maxEntries int
 	ttl        time.Duration
 	now        func() time.Time
-	ll         *list.List
-	items      map[ResponseStateKey]*list.Element
+	byUse      *list.List // most recently used first: the back is evicted at the bound
+	byAge      *list.List // most recently set first: the back expires first
+	items      map[ResponseStateKey]*responseStateEntry
+	evictions  uint64
 }
 
 // NewMemoryResponseStates holds at most maxEntries entries, evicting the least recently
@@ -85,8 +93,9 @@ func NewMemoryResponseStates(maxEntries int, ttl time.Duration) *MemoryResponseS
 		maxEntries: maxEntries,
 		ttl:        ttl,
 		now:        time.Now,
-		ll:         list.New(),
-		items:      make(map[ResponseStateKey]*list.Element),
+		byUse:      list.New(),
+		byAge:      list.New(),
+		items:      make(map[ResponseStateKey]*responseStateEntry),
 	}
 }
 
@@ -94,17 +103,15 @@ func (s *MemoryResponseStates) Get(key ResponseStateKey) (ResponseState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	elem, ok := s.items[key]
+	ent, ok := s.items[key]
 	if !ok {
 		return ResponseState{}, false
 	}
-	ent := elem.Value.(*responseStateEntry)
-	if s.now().Sub(ent.st.UpdatedAt) > s.ttl {
-		s.ll.Remove(elem)
-		delete(s.items, key)
+	if s.expired(ent) {
+		s.remove(ent)
 		return ResponseState{}, false
 	}
-	s.ll.MoveToFront(elem)
+	s.byUse.MoveToFront(ent.use)
 	return ent.st, true
 }
 
@@ -115,25 +122,54 @@ func (s *MemoryResponseStates) Set(key ResponseStateKey, st ResponseState) {
 	if st.UpdatedAt.IsZero() {
 		st.UpdatedAt = s.now()
 	}
-	if elem, ok := s.items[key]; ok {
-		elem.Value.(*responseStateEntry).st = st
-		s.ll.MoveToFront(elem)
+	if ent, ok := s.items[key]; ok {
+		ent.st = st
+		s.byUse.MoveToFront(ent.use)
+		s.byAge.MoveToFront(ent.age)
 		return
 	}
-	s.items[key] = s.ll.PushFront(&responseStateEntry{key: key, st: st})
-	for s.ll.Len() > s.maxEntries {
-		oldest := s.ll.Back()
-		if oldest == nil {
-			break
-		}
-		s.ll.Remove(oldest)
-		delete(s.items, oldest.Value.(*responseStateEntry).key)
+	ent := &responseStateEntry{key: key, st: st}
+	ent.use, ent.age = s.byUse.PushFront(ent), s.byAge.PushFront(ent)
+	s.items[key] = ent
+	// Expired entries make room first, so only a live entry counts as evicted.
+	s.sweep()
+	for len(s.items) > s.maxEntries {
+		s.remove(s.byUse.Back().Value.(*responseStateEntry))
+		s.evictions++
 	}
 }
 
-// Len counts stored entries, including expired ones not yet evicted by a Get.
 func (s *MemoryResponseStates) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ll.Len()
+	s.sweep()
+	return len(s.items)
+}
+
+func (s *MemoryResponseStates) Evictions() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.evictions
+}
+
+func (s *MemoryResponseStates) expired(ent *responseStateEntry) bool {
+	return s.now().Sub(ent.st.UpdatedAt) > s.ttl
+}
+
+// sweep removes expired entries from the old end. An entry Set with an UpdatedAt out of
+// order may be missed until newer ones expire; Get still never returns it.
+func (s *MemoryResponseStates) sweep() {
+	for e := s.byAge.Back(); e != nil; e = s.byAge.Back() {
+		ent := e.Value.(*responseStateEntry)
+		if !s.expired(ent) {
+			return
+		}
+		s.remove(ent)
+	}
+}
+
+func (s *MemoryResponseStates) remove(ent *responseStateEntry) {
+	s.byUse.Remove(ent.use)
+	s.byAge.Remove(ent.age)
+	delete(s.items, ent.key)
 }

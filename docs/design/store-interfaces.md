@@ -44,7 +44,7 @@ type SessionStore interface {
     Delete(ctx context.Context, key SessionKey)
     Approx() int // replaces Len(): never does I/O; exact for memory, local view otherwise
 }
-// Same shape for ResponseStateStore (Get, Set, Approx).
+// Same shape for ResponseStateStore (Get, Set, Approx, and its Evictions counter).
 
 // DrainStore and OverrideStore are UNCHANGED (synchronous, no context, infallible). They stay
 // the in-memory read models. DrainStore is called under the breaker lock. Everything the
@@ -101,7 +101,7 @@ With a single replica, Postgres is the durable copy for overrides, drains, versi
 
 ### Retention, eviction and boot loading (decided; resolves review finding R5)
 
-**The problem.** The memory stores are bounded: sessions at 10,000 entries (45-minute TTL) and response states at 50,000 (30-day TTL), both LRU, with expiry applied lazily on `Get`. A backend that only receives `Set` never learns about evictions or expiry. It would grow without limit and hold rows nothing can read, and the design text "memory is the full working set, loaded at boot" was wrong once the memory cap is smaller than the table.
+**The problem.** The memory stores are bounded: sessions at 10,000 entries (45-minute TTL) and response states at 50,000 (30-day TTL) by default, both LRU. Expiry is applied lazily on `Get` for sessions; response states are also swept on `Set` and `Len`. A backend that only receives `Set` never learns about evictions or expiry. It would grow without limit and hold rows nothing can read, and the design text "memory is the full working set, loaded at boot" was wrong once the memory cap is smaller than the table.
 
 **Design.**
 

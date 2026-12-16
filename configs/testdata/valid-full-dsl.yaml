@@ -41,6 +41,10 @@ sessions:
   max_entries: 10000
   escalation_policy: high_water_mark # default; on a trigger, never step down to an earlier-declared class. reclassify_on_trigger: any eligible class, so sessions can move down (and oscillate)
 
+responses_state:
+  ttl: 720h
+  max_entries: 50000
+
 circuit_breakers:
   default:
     ttft_threshold: 5s

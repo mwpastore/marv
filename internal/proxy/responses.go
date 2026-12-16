@@ -96,12 +96,28 @@ func responsesRequestError(ins tokenest.Inspection) string {
 	return ""
 }
 
+// responsesStateRefusal returns why a routed /v1/responses request that continues
+// upstream-held state must be refused, as a telemetry.StateRefusal* value and a
+// client-facing message, or "" when it may proceed. The state is held by the one upstream
+// that created it, and a request routed through a virtual model may go elsewhere. pin is
+// what marv knows about the state, nil if nothing.
+func responsesStateRefusal(ins tokenest.Inspection, dec *router.Decision, pin *store.ResponseState) (reason, msg string) {
+	if !ins.Responses.Stateful || dec == nil || len(dec.VirtualPath) == 0 {
+		return "", ""
+	}
+	if ins.Responses.ItemReference && ins.Responses.PreviousResponseID == "" && ins.Responses.ConversationID == "" {
+		return telemetry.StateRefusalItemReference, "input refers to stored items by item_reference, and marv does not track which upstream holds them: set store: false and send the items themselves, or name a concrete model"
+	}
+	reason = telemetry.StateRefusalUnknown
+	if pin != nil {
+		reason = telemetry.StateRefusalNotRouted
+	}
+	return reason, "requests that use previous_response_id, conversation or item_reference must name a concrete model unless marv knows which upstream holds that state and the requested virtual model routes to it: the state is held by the one upstream that created it, and a virtual model may send the request elsewhere. marv knows only responses and conversations it relayed for this virtual key since it started, and nothing named only by an item_reference"
+}
+
 // responsesRouteError returns a client-facing reason to reject a routed /v1/responses
 // request, with the HTTP status to use, or "" when it may proceed.
 func responsesRouteError(ins tokenest.Inspection, dec *router.Decision) (int, string) {
-	if ins.Responses.Stateful && dec != nil && len(dec.VirtualPath) > 0 {
-		return http.StatusBadRequest, "requests that use previous_response_id, conversation or item_reference must name a concrete model unless marv knows which upstream holds that state and the requested virtual model routes to it: the state is held by the one upstream that created it, and a virtual model may send the request elsewhere. marv knows only responses and conversations it relayed for this virtual key since it started, and nothing named only by an item_reference"
-	}
 	if dec != nil && dec.LocalOnly && len(ins.Responses.NetworkTools) > 0 {
 		return http.StatusForbidden, fmt.Sprintf("local-only requests may not use hosted tools that make the upstream contact the network (%s)", strings.Join(ins.Responses.NetworkTools, ", "))
 	}

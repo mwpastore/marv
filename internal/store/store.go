@@ -32,14 +32,15 @@ type Store struct {
 	ThoughtSignatures ThoughtSignatureStore
 }
 
-// NewMemory returns the default pure in-memory store. maxSessions and
-// sessionTTL bound the session pins (defaults apply when <= 0).
-func NewMemory(maxSessions int, sessionTTL time.Duration) *Store {
+// NewMemory returns the default pure in-memory store. maxSessions and sessionTTL bound
+// the session pins, maxResponseStates and responseStateTTL the map of Responses API state
+// (defaults apply when <= 0).
+func NewMemory(maxSessions int, sessionTTL time.Duration, maxResponseStates int, responseStateTTL time.Duration) *Store {
 	return &Store{
 		Sessions:          NewMemorySessions(maxSessions, sessionTTL),
 		Drains:            NewMemoryDrains(),
 		Overrides:         NewMemoryOverrides(),
-		ResponseStates:    NewMemoryResponseStates(0, 0),
+		ResponseStates:    NewMemoryResponseStates(maxResponseStates, responseStateTTL),
 		ThoughtSignatures: NewMemoryThoughtSignatures(0, 0),
 	}
 }

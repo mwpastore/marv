@@ -344,14 +344,21 @@ func TestResponsesStateFollowUpOnVirtualModel(t *testing.T) {
 // and on a concrete model the request goes out as before and the upstream answers.
 func TestResponsesStateUnknownIsHandledAsBefore(t *testing.T) {
 	h := newStateHarness(t)
-	for _, body := range []string{
-		`{"model":"virtual/auto","input":"hi","previous_response_id":"resp_elsewhere"}`,
-		`{"model":"virtual/auto","input":"hi","conversation":"conv_elsewhere"}`,
-		`{"model":"virtual/auto","input":[{"type":"item_reference","id":"msg_1"}]}`,
+	const unknown = "must name a concrete model"
+	for _, tc := range []struct{ rest, errHas, refusal string }{
+		{`"input":"hi","previous_response_id":"resp_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
+		{`"input":"hi","conversation":"conv_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
+		// Named only by an item_reference, the client is told how to do without.
+		{`"input":[{"type":"item_reference","id":"msg_1"}]}`, "set store: false", telemetry.StateRefusalItemReference},
+		{`"input":[{"type":"item_reference","id":"msg_1"}],"previous_response_id":"resp_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
+		{`"input":[{"type":"item_reference","id":"msg_1"}],"conversation":"conv_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
 	} {
-		a := h.post("vk-a", body)
-		if a.status != http.StatusBadRequest || !strings.Contains(a.body, "must name a concrete model") {
-			t.Fatalf("%s: %d %s", body, a.status, a.body)
+		a := h.post("vk-a", `{"model":"virtual/auto",`+tc.rest)
+		if a.status != http.StatusBadRequest || !strings.Contains(a.body, tc.errHas) {
+			t.Fatalf("%s: %d %s", tc.rest, a.status, a.body)
+		}
+		if got := h.lastRecord().StateRefusal; got != tc.refusal {
+			t.Fatalf("%s: state_refusal = %q, want %q", tc.rest, got, tc.refusal)
 		}
 	}
 	if n := h.multi.hits() + h.other.hits(); n != 0 {
@@ -361,8 +368,8 @@ func TestResponsesStateUnknownIsHandledAsBefore(t *testing.T) {
 	if a.status != http.StatusBadRequest || !strings.Contains(a.body, "previous_response_not_found") {
 		t.Fatalf("concrete model: expected the upstream's own answer, got %d %s", a.status, a.body)
 	}
-	if rec := h.lastRecord(); rec.StatePin != "" {
-		t.Fatalf("unknown state is not pinned: %q", rec.StatePin)
+	if rec := h.lastRecord(); rec.StatePin != "" || rec.StateRefusal != "" {
+		t.Fatalf("unknown state on a concrete model is neither pinned nor refused by marv: %q %q", rec.StatePin, rec.StateRefusal)
 	}
 	// A failed request teaches nothing about the response it named.
 	if _, ok := h.state("a", store.ResponseStateResponse, "resp_elsewhere"); ok {
@@ -458,8 +465,8 @@ func TestResponsesStateDoesNotLeaveTheVirtualModel(t *testing.T) {
 	if h.multi.hits() != multiBefore || h.other.hits() != otherBefore {
 		t.Fatalf("the refused request reached an upstream")
 	}
-	if rec := h.lastRecord(); rec.StatePin != "" {
-		t.Fatalf("record state_pin = %q", rec.StatePin)
+	if rec := h.lastRecord(); rec.StatePin != "" || rec.StateRefusal != telemetry.StateRefusalNotRouted {
+		t.Fatalf("record state_pin = %q, state_refusal = %q", rec.StatePin, rec.StateRefusal)
 	}
 	// The virtual model that does route there still follows the state.
 	if b := h.post("vk-a", fmt.Sprintf(`{"model":"virtual/auto","input":"more","previous_response_id":%q}`, first.id)); b.status != http.StatusOK || b.model != "other/m" {

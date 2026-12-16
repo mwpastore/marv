@@ -388,7 +388,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	}
 
 	if endpointPath == responsesPath {
-		if status, msg := responsesRouteError(ins, dec); msg != "" {
+		status, msg := http.StatusBadRequest, ""
+		if rec.StateRefusal, msg = responsesStateRefusal(ins, dec, statePin); msg == "" {
+			status, msg = responsesRouteError(ins, dec)
+		}
+		if msg != "" {
 			rec.StatusCode = status
 			rec.Error = msg
 			rec.DurationMs = time.Since(start).Milliseconds()

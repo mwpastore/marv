@@ -10,10 +10,10 @@ import (
 )
 
 func TestNewMemoryValidates(t *testing.T) {
-	if err := NewMemory(0, 0).Validate(); err != nil {
+	if err := NewMemory(0, 0, 0, 0).Validate(); err != nil {
 		t.Fatalf("NewMemory: %v", err)
 	}
-	full := NewMemory(1, time.Minute)
+	full := NewMemory(1, time.Minute, 0, 0)
 	for name, st := range map[string]*Store{
 		"nil store":             nil,
 		"no sessions":           {Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates},

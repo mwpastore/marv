@@ -94,11 +94,16 @@ func gather(t *testing.T, rt *Router) map[string]float64 {
 	}
 	out := make(map[string]float64)
 	for _, fam := range fams {
-		if fam.GetType() != dto.MetricType_GAUGE {
-			t.Fatalf("%s: want gauge, got %v", fam.GetName(), fam.GetType())
+		want := dto.MetricType_GAUGE
+		if strings.HasSuffix(fam.GetName(), "_total") {
+			want = dto.MetricType_COUNTER
+		}
+		if fam.GetType() != want {
+			t.Fatalf("%s: want %v, got %v", fam.GetName(), want, fam.GetType())
 		}
 		for _, m := range fam.GetMetric() {
-			out[seriesKey(fam.GetName(), m.GetLabel())] = m.GetGauge().GetValue()
+			// A nil Gauge or Counter reads as 0, so the sum is the value of either type.
+			out[seriesKey(fam.GetName(), m.GetLabel())] = m.GetGauge().GetValue() + m.GetCounter().GetValue()
 		}
 	}
 	return out
@@ -440,7 +445,35 @@ func TestStateCollectorResponseStates(t *testing.T) {
 	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateConversation, ID: "conv_1"}, st)
 	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: "resp_1"}, st) // update, not a new entry
 
-	if got := gather(t, rt); got[key] != 2 {
-		t.Errorf("%s = %v, want 2", key, got[key])
+	evictions := seriesKey("marv_response_state_evictions_total", nil)
+	got := gather(t, rt)
+	if v, ok := got[evictions]; got[key] != 2 || !ok || v != 0 {
+		t.Errorf("%s = %v, want 2; %s = %v (present %v), want 0", key, got[key], evictions, v, ok)
+	}
+}
+
+// responses_state bounds the map: at max_entries the oldest entry is evicted and counted,
+// and an entry older than ttl is gone. The defaults are the store's own.
+func TestResponsesStateConfigBoundsTheMap(t *testing.T) {
+	rt, _, _ := newMetricsTestRouter(t, metricsTestYAML)
+	if c := rt.Snapshot().Cfg.ResponsesState; c.MaxEntries != store.DefaultResponseStateMaxEntries || c.TTL.Duration != store.DefaultResponseStateTTL {
+		t.Fatalf("config defaults %+v differ from the store's", c)
+	}
+
+	rt, _, _ = newMetricsTestRouter(t, metricsTestYAML+"\nresponses_state: { max_entries: 2, ttl: 1h }\n")
+	states := rt.ResponseStates()
+	key := func(id string) store.ResponseStateKey {
+		return store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: id}
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		states.Set(key(id), store.ResponseState{TargetID: "cloud/m3"})
+	}
+	got := gather(t, rt)
+	if n, ev := got[seriesKey("marv_response_states", nil)], got[seriesKey("marv_response_state_evictions_total", nil)]; n != 2 || ev != 1 {
+		t.Fatalf("max_entries: 2 after 3 entries: size %v evictions %v, want 2 and 1", n, ev)
+	}
+	states.Set(key("stale"), store.ResponseState{TargetID: "cloud/m3", UpdatedAt: time.Now().Add(-61 * time.Minute)})
+	if _, ok := states.Get(key("stale")); ok {
+		t.Fatalf("an entry older than ttl: 1h was returned")
 	}
 }

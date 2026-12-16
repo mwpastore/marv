@@ -62,6 +62,12 @@ func Validate(cfg *Config) error {
 	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
 		errs = append(errs, fmt.Errorf("sessions.escalation_policy must be 'high_water_mark' or 'reclassify_on_trigger', got %q", cfg.Sessions.EscalationPolicy))
 	}
+	if ttl := cfg.ResponsesState.TTL.Duration; ttl < 0 {
+		errs = append(errs, fmt.Errorf("responses_state.ttl must not be negative (0 means the default), got %s", ttl))
+	}
+	if n := cfg.ResponsesState.MaxEntries; n < 0 {
+		errs = append(errs, fmt.Errorf("responses_state.max_entries must not be negative (0 means the default), got %d", n))
+	}
 	errs = append(errs, validateQueueDepth("circuit_breakers.default", cfg.CircuitBreakers.Default, nil)...)
 	for poolName, pol := range cfg.CircuitBreakers.Pools {
 		errs = append(errs, validateQueueDepth(fmt.Sprintf("circuit_breakers.pools.%s", poolName), cfg.CircuitBreakers.Default, &pol)...)
