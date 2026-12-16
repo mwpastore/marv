@@ -340,8 +340,9 @@ type Capabilities struct {
 	// on /v1/chat/completions. False sends every Chat Completions, Messages and
 	// /v1/systemone request marv would send there to /v1/responses instead,
 	// translated and stateless (store: false); it is for models that need the
-	// Responses API, at all or to call tools while reasoning. It never rejects
-	// a request and is never found out at request time: unset means true.
+	// Responses API, at all or to call tools while reasoning. It never prunes
+	// a target (though a request the Responses API cannot express moves on from
+	// it) and is never found out at request time: unset means true.
 	ChatCompletions *bool `yaml:"chat_completions,omitempty" json:"chat_completions,omitempty"`
 	// ResponsesAPI says whether the model can be reached through the OpenAI
 	// Responses API (POST /v1/responses) on its provider. /v1/responses is

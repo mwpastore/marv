@@ -1104,6 +1104,12 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 						candOutcome = router.OutcomeModelError
 						candFailReason = "response_translation_error"
 						lastErr = fmt.Errorf("failed to translate %s response to %s: %w", upstreamWire, clientDialect, tErr)
+						var upErr *dialect.UpstreamError
+						if errors.As(tErr, &upErr) {
+							// A well-formed answer that says the model failed.
+							candFailReason = "response_failed"
+							lastErr = fmt.Errorf("%w: %s", errUpstreamResponseFailed, upErr.Message)
+						}
 						retryErr = lastErr
 						break
 					}

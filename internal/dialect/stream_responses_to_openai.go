@@ -80,10 +80,11 @@ func (s *responsesToOpenAIStream) Feed(_ string, data []byte) ([][]byte, bool, e
 	switch ev.Type {
 	case "response.output_item.added":
 		// The model has started, so the answer can be committed. Earlier events
-		// (response.created, response.in_progress) arrive before it does any work.
+		// (response.created, response.in_progress) arrive before it does any work. Only a
+		// tool call is content by itself: reasoning and messages start empty.
 		frames := s.role()
 		if ev.Item == nil {
-			return frames, true, nil
+			return frames, false, nil
 		}
 		switch ev.Item.Type {
 		case "message":
@@ -97,8 +98,9 @@ func (s *responsesToOpenAIStream) Feed(_ string, data []byte) ([][]byte, bool, e
 				Type:     "function",
 				Function: openAIFunctionCall{Name: ev.Item.Name, Arguments: ev.Item.Arguments},
 			}}}, nil))
+			return frames, true, nil
 		}
-		return frames, true, nil
+		return frames, false, nil
 
 	case "response.output_text.delta", "response.refusal.delta":
 		if ev.Delta == "" {

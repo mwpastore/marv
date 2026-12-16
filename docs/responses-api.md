@@ -10,8 +10,9 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 providers:
   <name>:
     default_capabilities:          # or models.<id>.capabilities
-      chat_completions: true | false  # false: Chat Completions and Messages clients are served
-                                      # through /v1/responses; unset (default) or true: they are not
+      chat_completions: true | false  # false: requests marv would send to the model's
+                                      # /v1/chat/completions go to /v1/responses instead;
+                                      # unset (default) or true: they do not
       responses_api: true | false  # false: never sent /v1/responses; unset (default): asked
       hosted_tools: [web_search, ...]   # built-in tool types (web_search also covers
                                         # web_search_preview, ...); [] means none;
@@ -54,13 +55,13 @@ providers:
           chat_completions: false   # or in default_capabilities, for every model
 ```
 
-- **One route.** Every request marv would send to the model's `/v1/chat/completions` goes to `/v1/responses` instead, whether or not it uses tools, so a conversation never changes route. marv acts only on the declaration: it does not try one route and then the other. `/v1/responses` clients are relayed as before.
+- **One route.** Every request marv would send to the model's `/v1/chat/completions` goes to `/v1/responses` instead, whether or not it uses tools, so a conversation never changes route. (A Messages client is still passed through to a provider that also speaks `anthropic`.) marv acts only on the declaration: it does not try one route and then the other. `/v1/responses` clients are relayed as before.
 - **Stateless.** marv always sends `store: false`, whatever the client asked, and refuses to send a translated request without it. The state memory below never learns anything from these requests.
-- **Refused.** `n` above 1, `stop` (and Anthropic `stop_sequences`), audio output, `logprobs`, `web_search_options`, tools other than functions and the legacy `functions` fields have no equivalent, and leaving one out would change what the client gets back. Like any request that cannot be translated, it moves on to the next candidate and gets `400` if none can take it.
+- **Refused.** `n` above 1, `stop` (and Anthropic `stop_sequences`), audio input and output, `logprobs`, `web_search_options`, tools, tool choices and response formats of other types than functions, text and JSON, and the legacy `functions` fields and `function` role have no equivalent, and leaving one out would change what the client gets back. Like any request that cannot be translated, it moves on to the next candidate and gets `400` if none can take it.
 - **Dropped.** `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias` and `prediction` only tune an answer. They are left out, with a debug log line.
 - **Adjusted.** An output limit below 16 is raised to 16, the API's minimum. `temperature` and `top_p` are left out at their default of 1, which some models reject; other values are sent unless `sampling_params: false`. `strict` is sent as `false` where a tool or schema leaves it unset, as Chat Completions means it. A `user` or tool-call ID over 64 characters is replaced by a hash.
 - **Reasoning is not carried between turns.** OpenAI returns it encrypted, for the client to send back with tool results, and neither client format has a field marv uses for it yet. Tool loops work without it, but each step starts without the reasoning of the one before.
-- **Needs** a provider that speaks `openai`. `chat_completions: false` with `responses_api: false` is a config error. Such a model cannot be a virtual model's classifier, which is asked on Chat Completions.
+- **Needs** a provider that speaks `openai`. `chat_completions: false` with `responses_api: false` is a config error. It cannot be set on a virtual model, only on its targets. Classifier calls ignore it and still go to `/v1/chat/completions`, so use a classifier model that is served there.
 
 ## Only `POST /v1/responses` is served
 

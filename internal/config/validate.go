@@ -345,6 +345,9 @@ func Validate(cfg *Config) error {
 			errs = append(errs, fmt.Errorf("virtual model %q: response_model_mode must be 'requested' or 'upstream'", fullID))
 		}
 		errs = append(errs, ValidateCapabilities(fmt.Sprintf("virtual model %q: capabilities", fullID), vm.Capabilities)...)
+		if vm.Capabilities != nil && vm.Capabilities.ChatCompletions != nil {
+			errs = append(errs, fmt.Errorf("virtual model %q: capabilities: chat_completions says how a provider serves a model; declare it on the target", fullID))
+		}
 		switch vm.Type {
 		case "simple":
 			validateRoute(fullID+".route", vm.Route, false)
@@ -520,8 +523,8 @@ func ValidateCapabilities(path string, caps *Capabilities) []error {
 }
 
 // validateChatCompletions checks chat_completions: false against what it relies on, per
-// model as resolved from the provider default and the model's own block: the provider has
-// to speak openai and the model must not be declared responses_api: false, or no route to
+// model as resolved from the provider default, the model's variant bases and its own
+// block: the provider has to speak openai and the model must not be declared responses_api: false, or no route to
 // the model would be left.
 func validateChatCompletions(id string, p *ProviderConfig) []error {
 	var errs []error
@@ -542,7 +545,17 @@ func validateChatCompletions(id string, p *ProviderConfig) []error {
 			continue
 		}
 		if own := p.Models[m].Capabilities; own != nil && (own.ChatCompletions != nil || own.ResponsesAPI != nil) {
-			check("models."+m+".capabilities", p.DefaultCapabilities.Merge(own))
+			chain := []*Capabilities{own}
+			for base, ok := SplitVariantSuffix(m); ok; base, ok = SplitVariantSuffix(base) {
+				if b := p.Models[base]; b != nil {
+					chain = append(chain, b.Capabilities)
+				}
+			}
+			resolved := p.DefaultCapabilities
+			for _, caps := range slices.Backward(chain) {
+				resolved = resolved.Merge(caps)
+			}
+			check("models."+m+".capabilities", resolved)
 		}
 	}
 	return errs

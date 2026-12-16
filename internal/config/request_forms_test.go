@@ -176,3 +176,19 @@ func TestChatCompletionsValidation(t *testing.T) {
 		}
 	}
 }
+
+// A variant inherits its base's block, and chat_completions is about a provider's route,
+// so it means nothing on a virtual model.
+func TestChatCompletionsValidationElsewhere(t *testing.T) {
+	const head = "version: 2\nserver: { allow_anonymous: true }\nproviders:\n  p:\n    endpoint: { base_url: http://127.0.0.1:1 }\n    passthrough: ['*']\n"
+	for name, tc := range map[string]struct{ rest, errHas string }{
+		"variant inherits responses_api: false": {"    models: { m: { capabilities: { responses_api: false } }, 'm:v': { capabilities: { chat_completions: false } } }\n", "models.m:v.capabilities"},
+		"variant overrides it":                  {"    models: { m: { capabilities: { responses_api: false } }, 'm:v': { capabilities: { chat_completions: false, responses_api: true } } }\n", ""},
+		"virtual model":                         {"virtual_providers: { virtual: { models: { x: { type: simple, route: { target: p/m }, capabilities: { chat_completions: false } } } } }\n", "declare it on the target"},
+	} {
+		_, err := Load([]byte(head+tc.rest), LoadOptions{})
+		if tc.errHas == "" && err != nil || tc.errHas != "" && (err == nil || !strings.Contains(err.Error(), tc.errHas)) {
+			t.Errorf("%s: got %v, want %q", name, err, tc.errHas)
+		}
+	}
+}

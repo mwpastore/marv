@@ -46,7 +46,8 @@
 # purely from runtime discovery.
 #
 # The request-form and Responses API fields (`thinking_form`,
-# `sampling_params`, `output_limit_field`, `responses_api`, `hosted_tools`)
+# `sampling_params`, `output_limit_field`, `chat_completions`,
+# `responses_api`, `hosted_tools`)
 # are deliberately not carried as table values (issue #83 gap 3, declined
 # 2026-12-14): the name rules in internal/dialect stay the documented last
 # resort for the request forms — they apply only when the field is unset at
@@ -55,6 +56,8 @@
 # wrong (it now covers Anthropic-dialect providers on the Anthropic wire),
 # and `responses_api: false` is an operator declaration (a 404/405 from
 # /v1/responses moves the request on) rather than asserted per model.
+# `chat_completions: false` is one too: chat clients reach the rows marked
+# "Responses API only" below when an operator declares it.
 # Restating these fields here would
 # need a vendor source per value and would trigger the whole-table
 # re-check obligation below, for values the higher layers or the probe

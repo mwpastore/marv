@@ -39,8 +39,8 @@ func TestOpenAIToResponsesRequest(t *testing.T) {
 		"tool_choice":{"type":"function","function":{"name":"f"}},
 		"response_format":{"type":"json_schema","json_schema":{"name":"s","schema":{"type":"object"}}},
 		"messages":[
-			{"role":"system","content":"sys"},
-			{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"http://i","detail":"low"}},{"type":"file","file":{"filename":"a.pdf","file_data":"data:x"}}]},
+			{"role":"developer","content":"sys"},
+			{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"http://i","detail":"low"}},{"type":"file","file":{"filename":"a.pdf","file_data":"data:x"}}]},
 			{"role":"assistant","content":"calling","reasoning_content":"secret","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":""}},{"id":"`+longID+`","type":"function","function":{"name":"g","arguments":"{\"a\":1}"}}]},
 			{"role":"tool","tool_call_id":"call_1","content":""},
 			{"role":"tool","tool_call_id":"`+longID+`","content":[{"type":"text","text":"r"}]},
@@ -62,7 +62,7 @@ func TestOpenAIToResponsesRequest(t *testing.T) {
 		"tools":[{"type":"function","name":"f","description":"d","parameters":{"type":"object"},"strict":false},{"type":"function","name":"g","parameters":{"type":"object","properties":{}},"strict":true}],
 		"tool_choice":{"type":"function","name":"f"}}`)
 	wantJSON(t, "input", input, `[
-		{"type":"message","role":"system","content":"sys"},
+		{"type":"message","role":"developer","content":"sys"},
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"http://i","detail":"low"},{"type":"input_file","filename":"a.pdf","file_data":"data:x"}]},
 		{"type":"message","role":"assistant","content":"calling"},
 		{"type":"function_call","call_id":"call_1","name":"f","arguments":"{}"},
@@ -98,6 +98,13 @@ func TestOpenAIToResponsesRequestVariants(t *testing.T) {
 		{"text format", `{"response_format":{"type":"text"},`, nil, "text", ""},
 		{"not streaming", `{`, nil, "stream_options", ""},
 		{"long user", `{"user":"` + strings.Repeat("u", 65) + `",`, nil, "user", `"` + strings.Trim(string(responsesUser(json.RawMessage(`"`+strings.Repeat("u", 65)+`"`))), `"`) + `"`},
+		{"user at the limit", `{"user":"` + strings.Repeat("u", 64) + `",`, nil, "user", `"` + strings.Repeat("u", 64) + `"`},
+		{"safety_identifier", `{"safety_identifier":"s",`, nil, "safety_identifier", `"s"`},
+		{"prompt_cache_retention", `{"prompt_cache_retention":"24h",`, nil, "prompt_cache_retention", `"24h"`},
+		{"reasoning_effort wins over reasoning.effort", `{"reasoning_effort":"low","reasoning":{"effort":"high"},`, nil, "reasoning", `{"effort":"low"}`},
+		{"tool without a type", `{"tools":[{"function":{"name":"f","strict":false}}],`, nil, "tools", `[{"type":"function","name":"f","parameters":{"type":"object","properties":{}},"strict":false}]`},
+		{"strict schema with description", `{"response_format":{"type":"json_schema","json_schema":{"name":"s","description":"d","strict":true,"schema":{"type":"object"}}},`, nil, "text",
+			`{"format":{"type":"json_schema","name":"s","description":"d","strict":true,"schema":{"type":"object"}}}`},
 		{"store is never the client's", `{"store":true,`, nil, "store", `false`},
 	} {
 		got, present := toResponses(t, OpenAI, tc.body+msgs, tc.opts)[tc.field]
@@ -130,9 +137,22 @@ func TestOpenAIToResponsesRequestUnsupported(t *testing.T) {
 		"input_audio":        `{"messages":[{"role":"user","content":[{"type":"input_audio"}]}]}`,
 		`role "function"`:    `{"messages":[{"role":"function","name":"f","content":"x"}]}`,
 		"no non-empty":       `{"messages":[{"role":"user","content":""}]}`,
+		"logprobs is":        `{"top_logprobs":2,` + msgs,
+		"function_call":      `{"function_call":"auto",` + msgs,
+		"tool_calls":         `{"messages":[{"role":"assistant","function_call":{"name":"f","arguments":"{}"}}]}`,
+		`call type "custom"`: `{"messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"custom"}]}]}`,
+		"allows a tool":      `{"tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"custom"}]}},` + msgs,
+		`tool_choice type`:   `{"tool_choice":{"type":"custom"},` + msgs,
+		`type "image_url"`:   `{"messages":[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"u"}}]}]}`,
+		`type "file"`:        `{"messages":[{"role":"assistant","content":[{"type":"file","file":{"file_id":"f"}}]}]}`,
+		`type "refusal"`:     `{"messages":[{"role":"user","content":[{"type":"refusal","refusal":"r"}]}]}`,
+		"empty parts":        `{"messages":[{"role":"user","content":[{"type":"text","text":""}]}]}`,
 		"json_thing":         `{"response_format":{"type":"json_thing"},` + msgs,
 	} {
 		_, err := TranslateRequest(OpenAI, Responses, []byte(body), "up", nil)
+		if name == "empty parts" {
+			name = "no non-empty"
+		}
 		if !errors.Is(err, ErrUntranslatable) || !strings.Contains(err.Error(), name) {
 			t.Errorf("%s: got %v, want an untranslatable error naming it", body, err)
 		}
@@ -147,10 +167,19 @@ func TestOpenAIToResponsesRequestUnsupported(t *testing.T) {
 	if len(got) != 3 { // model, input, store
 		t.Errorf("unexpected fields in %v", got)
 	}
-	dropped = nil
-	toResponses(t, OpenAI, `{"presence_penalty":0,"logit_bias":{},"seed":null,`+msgs, opts)
-	if dropped != nil {
-		t.Errorf("defaults were reported as dropped: %v", dropped)
+	called := false
+	opts.OnDroppedParams = func([]string) { called = true }
+	toResponses(t, OpenAI, `{"presence_penalty":0,"frequency_penalty":0,"logit_bias":{},"seed":null,`+msgs, opts)
+	if called {
+		t.Errorf("defaults were reported as dropped")
+	}
+
+	// Messages clients meet the same refusals, and a long user_id is shortened for them.
+	if _, err := TranslateRequest(Anthropic, Responses, []byte(`{"max_tokens":9,"stop_sequences":["x"],`+msgs), "up", nil); !errors.Is(err, ErrUntranslatable) {
+		t.Errorf("stop_sequences: got %v", err)
+	}
+	if u, _ := toResponses(t, Anthropic, `{"max_tokens":9,"metadata":{"user_id":"`+strings.Repeat("u", 191)+`"},`+msgs, nil)["user"].(string); len(u) != 64 {
+		t.Errorf("user from a long user_id = %q", u)
 	}
 }
 
@@ -227,6 +256,9 @@ func TestResponsesToClientResponse(t *testing.T) {
 	var up *UpstreamError
 	if _, err := translate(OpenAI, `{"id":"r","status":"failed","error":{"code":"server_error","message":"boom"}}`, ""); !errors.As(err, &up) || up.Type != "server_error" || up.Message != "boom" {
 		t.Errorf("failed response: got %v", err)
+	}
+	if _, err := translate(OpenAI, `{"id":"r","status":"cancelled"}`, ""); !errors.As(err, &up) || !strings.Contains(up.Message, "cancelled") {
+		t.Errorf("cancelled response: got %v", err)
 	}
 	for _, body := range []string{`{}`, `{"error":{"message":"x"}}`, `{"id":"r","status":"in_progress"}`} {
 		if _, err := translate(Anthropic, body, ""); !errors.Is(err, ErrMalformedResponse) {
@@ -371,6 +403,63 @@ func TestResponsesToAnthropicStream(t *testing.T) {
 	}
 	if in, outTok, ok := tr.Usage(); !ok || in != 10 || outTok != 5 {
 		t.Errorf("Usage = %d %d %v", in, outTok, ok)
+	}
+}
+
+// Tool-call arguments are sent once, whichever events carry them, and only output counts
+// as content.
+func TestResponsesStreamDetails(t *testing.T) {
+	added := func(args string) string {
+		return `{"type":"response.output_item.added","output_index":7,"item":{"type":"function_call","call_id":"c","name":"f","arguments":"` + args + `"}}`
+	}
+	const argsDone = `{"type":"response.function_call_arguments.done","output_index":7,"arguments":"{}"}`
+	const itemDone = `{"type":"response.output_item.done","output_index":7,"item":{"type":"function_call","arguments":"{}"}}`
+	const completed = `{"type":"response.completed","response":{"status":"in_progress"}}` // the event decides
+	for name, events := range map[string][]string{
+		"with the item":            {added("{}"), argsDone, itemDone, completed},
+		"only when done":           {added(""), argsDone, itemDone, completed},
+		"only with the done item":  {added(""), itemDone, completed},
+		"nothing after the finish": {added("{}"), completed, `{"type":"response.output_text.delta","delta":"late"}`, `[DONE]`},
+		"empty deltas": {added(""), `{"type":"response.function_call_arguments.delta","output_index":7,"delta":""}`,
+			`{"type":"response.output_text.delta","delta":""}`, argsDone, completed},
+	} {
+		tr, _ := NewStreamTranslator(Responses, OpenAI, "", false)
+		out, err := feedAll(t, tr, events...)
+		if err != nil || strings.Count(out, `"arguments":"{}"`) != 1 || strings.Count(out, "[DONE]") != 1 || strings.Contains(out, `"content"`) {
+			t.Errorf("%s: err %v\n%s", name, err, out)
+		}
+	}
+
+	tr, _ := NewStreamTranslator(Responses, OpenAI, "", false)
+	if frames, err := tr.Finish(); frames != nil || err != nil {
+		t.Errorf("Finish before any event: %q %v", frames, err)
+	}
+	if _, _, err := tr.Feed("", []byte(argsDone)); err == nil {
+		t.Errorf("arguments for an unknown item were accepted")
+	}
+
+	tr, _ = NewStreamTranslator(Responses, OpenAI, "", false)
+	for _, step := range []struct {
+		event   string
+		content bool
+	}{
+		{`{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}`, false},
+		{`{"type":"response.output_item.added","output_index":1,"item":{"type":"message"}}`, false},
+		{`{"type":"response.output_text.delta","output_index":1,"delta":"x"}`, true},
+		{added(""), true},
+	} {
+		if _, content, err := tr.Feed("", []byte(step.event)); content != step.content || err != nil {
+			t.Errorf("%s: content %v err %v, want %v", step.event, content, err, step.content)
+		}
+	}
+
+	for _, ev := range []string{`{"type":"error"}`, `{"type":"response.cancelled","response":{"status":"completed"}}`, `{"type":"response.failed"}`} {
+		tr, _ := NewStreamTranslator(Responses, OpenAI, "", false)
+		_, err := feedAll(t, tr, ev)
+		var up *UpstreamError
+		if !errors.As(err, &up) || up.Type == "" || up.Message == "" {
+			t.Errorf("%s: got %v, want an upstream error with a type and message", ev, err)
+		}
 	}
 }
 

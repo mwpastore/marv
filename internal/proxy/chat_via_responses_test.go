@@ -3,6 +3,8 @@ package proxy
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,7 +28,7 @@ func newChatViaResponsesHarness(t *testing.T) (h *countHarness, only, gone, chat
 	vm := func(name, target string) string {
 		return "      " + name + ": { type: simple, route: { target: " + target + ", fallbacks: [{ target: chat/m, weight: 100 }] } }\n"
 	}
-	h = newCountHarness(t, "version: 2\nserver: { allow_anonymous: true }\nproviders:\n"+
+	h = newCountHarness(t, "version: 2\nserver: { allow_anonymous: true }\ncircuit_breakers: { default: { consecutive_errors: 100 } }\nproviders:\n"+
 		provider("only", only, "chat_completions: false")+provider("gone", gone, "chat_completions: false")+provider("chat", chat, "")+
 		"virtual_providers:\n  virtual:\n    models:\n"+vm("only-first", "only/m")+vm("gone-first", "gone/m"), nil)
 	return h, only, gone, chat
@@ -120,6 +122,18 @@ func TestChatViaResponsesFallback(t *testing.T) {
 	if res := chat("only/m", `"messages":[{"role":"user","content":"fail-body"}]`); res.status != http.StatusBadGateway || strings.Contains(res.body, `"object":"response"`) {
 		t.Errorf("failed body alone: %d %s", res.status, res.body)
 	}
+	if rec := h.tel.RingBuffer().Recent(1)[0]; !strings.Contains(rec.Error, "failed: boom") || strings.Contains(rec.Error, "translate") {
+		t.Errorf("failed body recorded as %q", rec.Error)
+	}
+
+	// After output the failure reaches the client as an error, and the record.
+	for path, clean := range map[string]string{"/v1/chat/completions": `"finish_reason":"`, "/v1/messages": "message_stop"} {
+		res := h.post(t, path, "", `{"model":"only/m","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"fail-after-output"}]}`, nil)
+		rec := h.tel.RingBuffer().Recent(1)[0]
+		if !strings.Contains(res.body, "partial") || !strings.Contains(res.body, `"error"`) || strings.Contains(res.body, clean) || rec.StatusCode != http.StatusBadGateway {
+			t.Errorf("%s failed after output: recorded %d, %s", path, rec.StatusCode, res.body)
+		}
+	}
 }
 
 // An upstream 400 keeps its code and param for Chat clients and becomes the Messages
@@ -144,5 +158,62 @@ func TestChatViaResponsesUpstreamError(t *testing.T) {
 		if res.status != http.StatusBadRequest || !strings.Contains(res.body, want) || !strings.Contains(res.body, "bad temperature") {
 			t.Errorf("%s: %d %s", path, res.status, res.body)
 		}
+	}
+}
+
+// The declaration moves only what would have gone to Chat Completions: a provider that
+// speaks the client's dialect still gets its request unchanged, and true changes nothing.
+func TestChatViaResponsesOnlyReplacesChatCompletions(t *testing.T) {
+	both, on := newResponsesMock(t, "both", true), newResponsesMock(t, "on", true)
+	both.serveChat.Store(true)
+	on.serveChat.Store(true)
+	var logs strings.Builder
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	h := newCountHarness(t, "version: 2\nserver: { allow_anonymous: true }\nproviders:\n"+
+		"  both:\n    endpoint: { dialects: [openai, anthropic], base_url: "+both.srv.URL+" }\n    keys: [k]\n    passthrough: [m]\n    default_capabilities: { chat_completions: false }\n"+
+		"  on:\n    endpoint: { base_url: "+on.srv.URL+" }\n    keys: [k]\n    passthrough: [m]\n    default_capabilities: { chat_completions: true }\n",
+		nil, func(s *Server) { s.logger = logger })
+	for _, tc := range []struct {
+		path, model string
+		mock        *responsesMock
+		want        string
+	}{
+		{"/v1/messages", "both/m", both, "/v1/messages"},
+		{"/v1/chat/completions", "both/m", both, responsesPath},
+		{"/v1/chat/completions", "on/m", on, "/v1/chat/completions"},
+		{"/v1/messages", "on/m", on, "/v1/chat/completions"},
+	} {
+		tc.mock.resetPaths()
+		res := h.post(t, tc.path, "", `{"model":"`+tc.model+`","max_tokens":50,"seed":1,"messages":[{"role":"user","content":"q"}]}`, nil)
+		if p := tc.mock.pathsSeen(); res.status != http.StatusOK || len(p) != 1 || p[0] != tc.want {
+			t.Errorf("%s %s: %d, upstream asked %v, want %s", tc.path, tc.model, res.status, p, tc.want)
+		}
+	}
+	if n := strings.Count(logs.String(), "fields=seed"); n != 1 {
+		t.Errorf("the dropped seed was logged %d times, want once (the translated request): %s", n, logs.String())
+	}
+}
+
+// A /v1/systemone request is answered through the Responses API too.
+func TestSystemOneViaResponses(t *testing.T) {
+	var sent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != responsesPath {
+			_, _ = w.Write([]byte(`{"data":[{"id":"m"}]}`))
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		sent = string(b)
+		_, _ = w.Write([]byte(`{"id":"r","model":"m","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"q\":{\"yes\":90,\"no\":10}}"}]}],"usage":{"input_tokens":3,"output_tokens":2}}`))
+	}))
+	t.Cleanup(srv.Close)
+	h := newCountHarness(t, "version: 2\nserver: { allow_anonymous: true }\nproviders:\n  p:\n    endpoint: { base_url: "+srv.URL+" }\n    keys: [k]\n    passthrough: [m]\n    default_capabilities: { chat_completions: false }\n", nil)
+	res := h.post(t, systemOnePath, "", `{"model":"p/m","state":"s","questions":{"q":{"type":"choice","instructions":"i","criteria":{"yes":"y","no":"n"}}}}`, nil)
+	if res.status != http.StatusOK || !strings.Contains(res.body, `"choice":"yes"`) || !strings.Contains(res.body, `"input_tokens":3`) {
+		t.Errorf("answer: %d %s", res.status, res.body)
+	}
+	if !strings.Contains(sent, `"store":false`) || !strings.Contains(sent, `"input":[`) {
+		t.Errorf("upstream request: %s", sent)
 	}
 }

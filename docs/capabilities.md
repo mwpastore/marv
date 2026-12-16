@@ -28,8 +28,9 @@ providers:
       sampling_params: <bool>
       output_limit_field: max_tokens | max_completion_tokens
       # OpenAI APIs the model is served on
-      chat_completions: <bool>     # false: Chat Completions, Messages and /v1/systemone requests
-                                   # go to /v1/responses, translated; unset or true: they do not
+      chat_completions: <bool>     # false: requests marv would send to the model's
+                                   # /v1/chat/completions go to /v1/responses instead,
+                                   # translated; unset or true: they do not
       responses_api: <bool>        # false: never sent /v1/responses; unset: marv tries the route
       hosted_tools: [<tool type>, ...]   # any type but function and custom; [] = none,
                                          # unset = unknown (upstream decides)
