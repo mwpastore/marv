@@ -54,6 +54,8 @@ type ResponsesFeatures struct {
 	// item. Such state lives with one provider (and one account/project), and its size is
 	// invisible here, so EstimatedInputTokens is a lower bound only.
 	Stateful bool
+	// ItemReference is set when input names a stored item by an item_reference.
+	ItemReference bool
 	// PreviousResponseID and ConversationID are the stored response and conversation
 	// the request continues, "" when it names none. (`conversation` may be the ID
 	// itself or an object carrying it.)
@@ -217,6 +219,7 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 				for _, itemRaw := range items {
 					if isItemReference(itemRaw) {
 						ins.Responses.Stateful = true
+						ins.Responses.ItemReference = true
 					}
 					toks, imgs, role, turnText := e.inspectMessageOrItem(itemRaw)
 					estTokens += toks

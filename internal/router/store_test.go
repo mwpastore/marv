@@ -18,7 +18,7 @@ func TestNewWithStoreUsesGivenStore(t *testing.T) {
 		t.Fatal("NewWithStore accepted a store with no backends")
 	}
 
-	st := store.NewMemory(10, time.Hour)
+	st := store.NewMemory(10, time.Hour, 0, 0)
 	wants := []string{"mid"}
 	rt, err := NewWithStore(cfg, cat, preferFirst(&wants), st)
 	if err != nil {

@@ -58,8 +58,8 @@ func TestMemoryResponseStates(t *testing.T) {
 	if got, ok := s.Get(respKey("c")); !ok || got.TargetID != "q/m" {
 		t.Fatalf("c after replace: %+v, %v", got, ok)
 	}
-	if s.Len() != 2 {
-		t.Fatalf("an expired entry is removed when it is read: Len=%d", s.Len())
+	if s.Len() != 1 { // d is 65m old and was never read
+		t.Fatalf("expired entries are not counted: Len=%d", s.Len())
 	}
 }
 
@@ -83,4 +83,56 @@ func TestMemoryResponseStatesConcurrent(t *testing.T) {
 	if s.Len() > 50 {
 		t.Fatalf("Len %d exceeds the bound", s.Len())
 	}
+}
+
+// Expired entries are not counted and make room for new ones, wherever they are in
+// recency order; only a live entry pushed out by the bound counts as evicted.
+func TestMemoryResponseStatesSweepAndEvictions(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	s := NewMemoryResponseStates(3, time.Hour)
+	s.now = clk.now
+	set := func(id string) { s.Set(respKey(id), ResponseState{TargetID: "p/m"}) }
+	check := func(when string, n int, evicted uint64) {
+		t.Helper()
+		if s.Len() != n || s.Evictions() != evicted || len(s.items) != n || s.byUse.Len() != n || s.byAge.Len() != n {
+			t.Fatalf("%s: Len=%d evictions=%d (items %d, lists %d/%d), want %d and %d", when, s.Len(), s.Evictions(), len(s.items), s.byUse.Len(), s.byAge.Len(), n, evicted)
+		}
+	}
+
+	set("old")
+	clk.advance(40 * time.Minute)
+	set("b")
+	set("c")
+	s.Get(respKey("old")) // most recently used, but still the first to expire
+	check("full", 3, 0)
+
+	clk.advance(30 * time.Minute) // old is 70m, b and c are 30m
+	set("d")
+	if _, ok := s.Get(respKey("b")); !ok {
+		t.Fatalf("b was evicted although an expired entry could make room")
+	}
+	check("expired entry replaced", 3, 0)
+
+	set("e") // all live: c is the least recently used
+	if _, ok := s.Get(respKey("c")); ok {
+		t.Fatalf("c was kept past the bound")
+	}
+	check("live entry evicted", 3, 1)
+
+	set("e") // replacing an entry neither grows the map nor evicts
+	check("replaced", 3, 1)
+
+	set("b") // replacing also counts as use, so d is now the least recently used
+	set("f")
+	if _, ok := s.Get(respKey("d")); ok {
+		t.Fatalf("d outlived a more recently written entry")
+	}
+	check("evicted after a replace", 3, 2)
+
+	clk.advance(45 * time.Minute)
+	set("e") // b and f are 45m
+	clk.advance(30 * time.Minute)
+	check("two expired, nothing read since", 1, 2)
+	clk.advance(time.Hour)
+	check("all expired", 0, 2)
 }

@@ -18,6 +18,7 @@ type Config struct {
 	ControlPlane      ControlPlaneConfig          `yaml:"control_plane"`
 	Dashboard         DashboardConfig             `yaml:"dashboard"`
 	Sessions          SessionsConfig              `yaml:"sessions"`
+	ResponsesState    ResponsesStateConfig        `yaml:"responses_state"`
 	CircuitBreakers   CircuitBreakersConfig       `yaml:"circuit_breakers"`
 	Providers         map[string]*ProviderConfig  `yaml:"providers"`
 	VirtualKeys       map[string]*VirtualKey      `yaml:"virtual_keys"`
@@ -146,6 +147,17 @@ type SessionsConfig struct {
 	// "reclassify_on_trigger" offers every eligible class, so a session can move to a smaller
 	// model after a trigger and oscillate across triggers. Between triggers both stay pinned.
 	EscalationPolicy string `yaml:"escalation_policy"`
+}
+
+// ResponsesStateConfig bounds the in-memory map from Responses API state (stored responses
+// and conversations) to the target and provider key holding it. It is read at startup.
+type ResponsesStateConfig struct {
+	// TTL is how long an entry is kept after it was last written. Default 720h (30 days,
+	// as long as OpenAI keeps a stored response).
+	TTL Duration `yaml:"ttl"`
+	// MaxEntries bounds the map; at the bound the least recently used entry is dropped.
+	// Default 50000.
+	MaxEntries int `yaml:"max_entries"`
 }
 
 type CircuitBreakersConfig struct {

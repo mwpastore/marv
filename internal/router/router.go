@@ -239,7 +239,9 @@ type Router struct {
 
 // New builds a router over the default pure in-memory store.
 func New(cfg *config.Config, cat *catalog.Catalog, clf Classifier) (*Router, error) {
-	return NewWithStore(cfg, cat, clf, store.NewMemory(cfg.Sessions.MaxEntries, cfg.Sessions.TTL.Duration))
+	return NewWithStore(cfg, cat, clf, store.NewMemory(
+		cfg.Sessions.MaxEntries, cfg.Sessions.TTL.Duration,
+		cfg.ResponsesState.MaxEntries, cfg.ResponsesState.TTL.Duration))
 }
 
 // NewWithStore builds a router whose sticky sessions and drains live in st. The

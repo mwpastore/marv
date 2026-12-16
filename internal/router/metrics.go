@@ -80,7 +80,12 @@ var (
 	)
 	responseStatesDesc = prometheus.NewDesc(
 		"marv_response_states",
-		"Entries in the map from Responses API state (stored responses and conversations, per virtual key) to the target and provider key holding it. Expired entries are removed only when looked up, so the count includes them and tends toward the map's bound; it is not a measure of live state.",
+		"Entries in the map from Responses API state (stored responses and conversations, per virtual key) to the target and provider key holding it. Expired entries are not counted. Bounded by responses_state.max_entries.",
+		nil, nil,
+	)
+	responseStateEvictionsDesc = prometheus.NewDesc(
+		"marv_response_state_evictions_total",
+		"Entries dropped from the Responses API state map before they expired, because it was full (responses_state.max_entries). A later request continuing such state is handled as state marv does not know.",
 		nil, nil,
 	)
 )
@@ -110,8 +115,8 @@ func (cb *CircuitBreaker) ProviderSlotSnapshot() []ProviderSlotStatus {
 }
 
 // StateCollector is a prometheus.Collector exporting circuit-breaker state,
-// per-provider slot utilization and queue depth, and the size of the Responses API
-// state map, read from the router's live state at scrape time.
+// per-provider slot utilization and queue depth, and the size and evictions of the
+// Responses API state map, read from the router's live state at scrape time.
 type StateCollector struct {
 	r *Router
 }
@@ -136,12 +141,14 @@ func (c *StateCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- providerQueueSaturatedDesc
 	ch <- providerQueueThresholdDesc
 	ch <- responseStatesDesc
+	ch <- responseStateEvictionsDesc
 }
 
 // Collect implements prometheus.Collector.
 func (c *StateCollector) Collect(ch chan<- prometheus.Metric) {
 	if states := c.r.ResponseStates(); states != nil {
 		ch <- prometheus.MustNewConstMetric(responseStatesDesc, prometheus.GaugeValue, float64(states.Len()))
+		ch <- prometheus.MustNewConstMetric(responseStateEvictionsDesc, prometheus.CounterValue, float64(states.Evictions()))
 	}
 	cfg := c.r.Snapshot().Cfg
 	cb := c.r.Breaker()

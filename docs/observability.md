@@ -45,7 +45,7 @@ telemetry:
 Every request produces a structured `slog` JSON `routing_decision` record: the matched rule, virtual-model traversal, pruning reasons (`capability_rejections`), classifier outcome and latency, fallback and circuit-breaker triggers, thinking-level mappings, and the final upstream. Records also carry:
 
 - `client_dialect`, `upstream_dialect`, `translated` and `upstream_host`: where the request went and whether cross-dialect translation ran ([dialects.md](dialects.md));
-- `endpoint`, to tell Responses and Chat Completions traffic apart, and `state_pin` (`key`, `target` or `target+key`) when server-held state steered the request ([responses-api.md](responses-api.md));
+- `endpoint`, to tell Responses and Chat Completions traffic apart, and `state_pin` (`key`, `target` or `target+key`) when server-held state steered the request, or `state_refusal` (`unknown`, `not_routed` or `item_reference`) when it made marv refuse it ([responses-api.md](responses-api.md));
 - `trace_id` and `span_id`, for Loki to Tempo correlation.
 
 Recent decisions are kept in a **byte-capped** in-memory ring buffer, so RAM stays bounded even under multimodal traffic, and are readable through the [control plane](admin.md#control-plane-rest-and-mcp) with prompt and response bodies stripped.
@@ -71,8 +71,10 @@ Served on the admin listener at `/metrics` (unauthenticated, so keep that listen
 | `marv_provider_slots`, `_slots_busy`, `_slots_saturated`, `_slots_utilization_threshold_ratio`, `_slots_last_poll_timestamp_seconds` | `provider` | llama.cpp slot occupancy and the breaker threshold |
 | `marv_provider_queue_requests` | `provider`, `state` (`waiting`, `running`) | vLLM request queue |
 | `marv_provider_queue_saturated`, `_queue_depth_threshold`, `_queue_last_poll_timestamp_seconds` | `provider` | Queue saturation, its threshold, and the last poll time |
-| `marv_response_states` | | Size of the Responses API state map. Expired entries are removed only when looked up, so this tends toward the map's bound and does not measure live state |
+| `marv_response_states` | | Live entries in the Responses API state map, bounded by `responses_state.max_entries` |
+| `marv_response_state_evictions_total` | | Entries dropped from that map before they expired because it was full; raise `responses_state.max_entries` if it keeps growing |
 | `marv_response_state_pinned_requests_total` | `state_pin` (`key`, `target`, `target+key`) | Requests steered by known Responses API state, including ones then refused or blocked before reaching an upstream |
+| `marv_response_state_refused_requests_total` | `reason` (`unknown`, `not_routed`, `item_reference`) | Requests for a virtual model refused with `400` because marv cannot route to the Responses API state they continue ([responses-api.md](responses-api.md)) |
 | `marv_declared_dialect_unsupported_total` | | Upstream `404`/`405` to a declared non-primary dialect ([dialects.md](dialects.md)) |
 | `marv_count_tokens_total` | `source`, `reason` | `count_tokens` requests, which are otherwise kept out of the request series ([dialects.md](dialects.md#token-counting)) |
 | `marv_otlp_spans_total` | `outcome` (`exported`, `rejected`, `failed`, `dropped`) | OTLP span accounting |

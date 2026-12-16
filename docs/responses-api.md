@@ -21,7 +21,9 @@ server:
                                    # "model" inside response.* events
   allow_anonymous: false           # default false; anonymous callers share one state memory
 
-# no other settings: state memory holds up to 50,000 entries for 30 days, in process
+responses_state:                   # read at startup
+  ttl: 720h                        # default 720h (30 days, as long as OpenAI keeps a stored response)
+  max_entries: 50000               # default 50000; an entry is a few hundred bytes
 ```
 
 ## Overview
@@ -48,9 +50,13 @@ Speaking `openai` does not imply it: many OpenAI-compatible servers serve only C
 - **Same key.** On a provider with several `keys`, the follow-up uses the key that created the state, even while that key is cooling down, and no other key is tried. The state belongs to the key, not the model, so a follow-up that names another model of the same provider is pinned too.
 - **Virtual models.** A follow-up that asks for a virtual model (or that a rule or `routing.catch_all` sends to one) goes straight to the target that holds its state: no classification, no fallbacks, and the sticky session is neither read nor written. This happens only when that virtual model is configured to route to the target (as a primary, fallback or local fallback of its route, `catch_all` or classes, or of a virtual model those name). State therefore never reaches a target the requested model could not, so removing a model from a key's `allowed_models` also ends follow-ups to its targets through other models, and switching mid-conversation to a virtual model without that target gets the `400` below instead of being sent back. `allowed_models`, `:local-only`, and the capability checks on the target still apply.
 - **No other target can serve it.** When that target is unhealthy or its key is rate limited, the client gets that failure rather than another target's answer. A `:local-only` follow-up to state held by a non-local target is refused with `403`. These errors do not name the target.
-- **What marv does not know.** The memory holds up to 50,000 entries for 30 days, in process, and is lost on restart. It is learned only from answers marv relayed (a response's ID, unless the response was not stored or failed; its conversation; and a `previous_response_id` or `conversation` an upstream accepted), and never from an `item_reference`. A request that continues state marv does not know is handled as it always was: on a virtual model it is refused with `400` (as is state whose target the virtual model does not route to), and on a concrete model it goes out with the provider's keys in rotation, so keys of a provider used that way should belong to one upstream account/project.
+- **What marv does not know.** The memory is in process, bounded by `responses_state`, and lost on restart. It is learned only from answers marv relayed (a response's ID, unless the response was not stored or failed; its conversation; and a `previous_response_id` or `conversation` an upstream accepted), and never from an `item_reference`. A request that continues state marv does not know is handled as it always was: on a virtual model it is refused with `400` (as is state whose target the virtual model does not route to), and on a concrete model it goes out with the provider's keys in rotation, so keys of a provider used that way should belong to one upstream account/project.
 - **Anonymous access.** With `allow_anonymous: true` every unauthenticated caller is the same virtual key, so they share one memory: any of them that knows a response ID is routed by it.
 - **First-token deadline.** marv's token estimate cannot see the stored history. When the upstream reported the size of the state being continued, that size is added to the visible estimate. Otherwise the deadline assumes the target's input window when that is known, capped at 128k tokens (at most 64s more at the default `ttft_per_1k_tokens`, so a stalled model still falls back), or the visible estimate if that is larger.
+
+An entry's `responses_state.ttl` restarts each time it is written. At `max_entries` the least recently used entry is dropped, and a follow-up to that state is then state marv does not know; `marv_response_state_evictions_total` counts these. `0` means the default for either setting.
+
+Clients that send `item_reference` (the Vercel AI SDK does by default) work through a virtual model only if they resend the items themselves: set `store: false`, for that SDK as `providerOptions.openai.store`.
 
 ## Streaming
 
@@ -66,4 +72,4 @@ Also rewrites the `model` nested in `response.*` SSE events.
 
 ## Audit
 
-Decision records carry `endpoint`, so Responses and Chat Completions traffic (both `client_dialect=openai`) can be told apart. A request steered by server-held state carries `state_pin`: `key`, `target` or `target+key`.
+Decision records carry `endpoint`, so Responses and Chat Completions traffic (both `client_dialect=openai`) can be told apart. A request steered by server-held state carries `state_pin`: `key`, `target` or `target+key`. One refused because marv cannot route to its state carries `state_refusal`: `unknown`, `not_routed` (marv knows the target, but the virtual model does not route to it) or `item_reference`. Both are also counted ([observability.md](observability.md)).

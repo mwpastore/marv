@@ -238,6 +238,12 @@ func applyDefaults(cfg *Config) {
 	if cfg.Sessions.MaxEntries == 0 {
 		cfg.Sessions.MaxEntries = 10000
 	}
+	if cfg.ResponsesState.TTL.Duration == 0 {
+		cfg.ResponsesState.TTL.Duration = 30 * 24 * time.Hour
+	}
+	if cfg.ResponsesState.MaxEntries == 0 {
+		cfg.ResponsesState.MaxEntries = 50000
+	}
 	if cfg.Sessions.EscalationPolicy == "" {
 		cfg.Sessions.EscalationPolicy = "high_water_mark"
 	}

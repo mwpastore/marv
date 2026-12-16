@@ -155,3 +155,25 @@ func TestCollectorCountsStatePinnedRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectorCountsStateRefusals(t *testing.T) {
+	col := New(config.TelemetryConfig{RingBufferMaxBytes: 4096}, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	for _, reason := range []string{"", StateRefusalUnknown, StateRefusalUnknown, StateRefusalNotRouted, StateRefusalItemReference, "resp_abc123"} {
+		col.RecordDecision(DecisionRecord{VirtualKeyID: "k1", RouteModel: "virtual/m", StatusCode: 400, StateRefusal: reason})
+	}
+	mfs, err := col.Registry().Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		if mf.GetName() == "marv_response_state_refused_requests_total" {
+			for _, m := range mf.GetMetric() {
+				got[m.GetLabel()[0].GetValue()] = m.GetCounter().GetValue()
+			}
+		}
+	}
+	if len(got) != 3 || got["unknown"] != 2 || got["not_routed"] != 1 || got["item_reference"] != 1 {
+		t.Fatalf("series = %v, want unknown 2, not_routed 1, item_reference 1 and nothing else", got)
+	}
+}
