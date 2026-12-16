@@ -466,7 +466,8 @@ func TestAdapterCloseWritesWhatIsQueued(t *testing.T) {
 	}
 }
 
-// The backend ends up with what memory has, however many turns update a pin at once.
+// The backend ends up with what memory has when many turns update a pin at once. (That the
+// writes are queued in memory's order is by construction: the window is too short to test.)
 func TestAdapterUpdatesInOrder(t *testing.T) {
 	ctx, backend := context.Background(), storetest.NewSessionBackend(time.Hour)
 	s := store.NewMemory(0, 0, 0, 0).WithBackends(store.Backends{Sessions: backend}, store.AdapterOptions{QueueSize: 10000})

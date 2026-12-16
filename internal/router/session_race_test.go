@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/mwpastore/marv/internal/catalog"
+	"github.com/mwpastore/marv/internal/config"
 )
 
 // overlappingTurns routes one turn per wanted class from the same starting pin, as requests
@@ -60,8 +61,7 @@ func TestOverlappingTurnsKeepTheHigherFloor(t *testing.T) {
 	}
 }
 
-// Overlapping turns in two virtual models each leave their floor, and neither is applied to
-// the other model.
+// Overlapping turns in two virtual models each leave their floor.
 func TestOverlappingTurnsKeepFloorsOfBothModels(t *testing.T) {
 	const a, b = "virtual/escalation-lab", "virtual/inner-lab"
 	for name, reverse := range map[string]bool{"in order": false, "in reverse": true} {
@@ -154,24 +154,65 @@ func TestMergeFloors(t *testing.T) {
 	}
 }
 
-// Many turns at once, under -race: the highest class any reached is the floor.
+// Many turns at once, under -race: the highest class any reached is the floor. Each turn
+// commits once, so that a floor lost on the way is not put back by the next commit.
 func TestOverlappingTurnsConcurrentCommits(t *testing.T) {
-	wants := []string{}
-	rt, _, key := newPolicyRouter(t, "high_water_mark", preferFirst(&wants))
-	classes := []string{"lite", "mid", "lite", "big", "mid", "lite", "lite", "mid"}
-	decs := overlappingTurns(t, rt, policyRequest(key, policyLabVM), &wants, classes...)
-	var wg sync.WaitGroup
-	for _, dec := range decs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for range 50 {
+	for range 50 {
+		wants := []string{}
+		rt, _, key := newPolicyRouter(t, "high_water_mark", preferFirst(&wants))
+		decs := overlappingTurns(t, rt, policyRequest(key, policyLabVM), &wants, "lite", "mid", "lite", "big", "mid", "lite", "lite", "mid")
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, dec := range decs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				commit(rt, dec)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if pin, _ := rt.Sessions().Get(context.Background(), decs[0].sessionKey); pin.Floors[policyLabVM] != "big" {
+			t.Fatalf("floors %v, want big", pin.Floors)
+		}
+	}
+}
+
+// A config change can make a pin's floor meaningless: the pin is then followed, or given up
+// for what is really wrong with it.
+func TestPinBelowFloorAfterConfigChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*config.Config)
+		hit    bool
+	}{
+		{"policy without floors", func(c *config.Config) { c.Sessions.EscalationPolicy = "reclassify_on_trigger" }, true},
+		{"pinned class removed", func(c *config.Config) {
+			vm := c.VirtualProviders["virtual"].Models["escalation-lab"]
+			vm.Classes = vm.Classes[1:] // lite
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wants := []string{}
+			rt, _, key := newPolicyRouter(t, "high_water_mark", preferFirst(&wants))
+			req := policyRequest(key, policyLabVM)
+			for _, dec := range overlappingTurns(t, rt, req, &wants, "mid", "lite") {
 				commit(rt, dec)
 			}
-		}()
-	}
-	wg.Wait()
-	if pin, _ := rt.Sessions().Get(context.Background(), decs[0].sessionKey); pin.Floors[policyLabVM] != "big" {
-		t.Errorf("floors %v, want big", pin.Floors)
+			cfg := rt.Snapshot().Cfg.Clone()
+			tc.change(cfg)
+			if err := rt.SwapConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			wants = []string{"big"}
+			dec, err := rt.Route(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec.SessionHit != tc.hit || dec.SessionEscalated {
+				t.Errorf("hit %v, escalated %v (%q), want hit %v and no escalation", dec.SessionHit, dec.SessionEscalated, dec.EscalationReason, tc.hit)
+			}
+		})
 	}
 }

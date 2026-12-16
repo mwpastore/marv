@@ -23,9 +23,11 @@ type SessionPin struct {
 	ClassName      string    `json:"class_name,omitempty"`
 	ClassIndex     int       `json:"class_index"` // index within complex model classes (-1 if N/A)
 	UpdatedAt      time.Time `json:"updated_at"`
-	// Floors maps each complex virtual model the session has been classified in to the
-	// class it last reached there; high_water_mark never classifies below it. It is carried
-	// across turns served by a catch_all, and is never mutated once stored (copy-on-write).
+	// Floors maps each complex virtual model the session has been classified in to a class:
+	// under high_water_mark the highest any of its turns reached, below which it is never
+	// classified again; under reclassify_on_trigger the last one, for a later change of
+	// policy. It is carried across turns served by a catch_all, and is never mutated once
+	// stored (copy-on-write).
 	Floors map[string]string `json:"floors,omitempty"`
 }
 
