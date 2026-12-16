@@ -1,6 +1,7 @@
 package dialect
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -202,6 +203,40 @@ func TestDeclaredReasoningFalseDropsReasoningEffort(t *testing.T) {
 		}
 		if fired != "xhigh->high" {
 			t.Fatalf("reasoning nil/true, effort xhigh must fire OnThinkingAdjustment xhigh->high, got %q", fired)
+		}
+	}
+}
+
+// The same declaration toward an Anthropic upstream: neither thinking nor an effort is
+// sent, in either thinking form, and what thinking would have displaced (temperature, the
+// max_tokens default) is left as if no reasoning had been asked for.
+func TestDeclaredReasoningFalseDropsThinking(t *testing.T) {
+	yes, no := true, false
+	for _, model := range []string{"claude-sonnet-4-6", "claude-sonnet-4-5"} {
+		for _, reasoning := range []string{`"reasoning_effort":"xhigh"`, `"reasoning":{"effort":"high"}`, `"reasoning":{"max_tokens":5000}`} {
+			const rest = `"model":"x","temperature":0.5,"messages":[{"role":"user","content":"q"}]}`
+			translate := func(body string, opts *RequestOptions) map[string]any {
+				t.Helper()
+				out, err := TranslateRequest(OpenAI, Anthropic, []byte(body), model, opts)
+				if err != nil {
+					t.Fatalf("translate: %v", err)
+				}
+				return decodeTranslatable(t, out)
+			}
+			body := `{` + reasoning + `,` + rest
+			adjusted := ""
+			got := translate(body, &RequestOptions{Reasoning: &no, OnThinkingAdjustment: func(requested, effective string) { adjusted = requested + "->" + effective }})
+			if want := translate(`{`+rest, nil); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s %s: reasoning: false sent\n%v\nwant the request without reasoning\n%v", model, reasoning, got, want)
+			}
+			if adjusted != "" {
+				t.Errorf("%s %s: a dropped effort was recorded as an adjustment: %s", model, reasoning, adjusted)
+			}
+			for _, opts := range []*RequestOptions{nil, {Reasoning: &yes}} {
+				if translate(body, opts)["thinking"] == nil {
+					t.Errorf("%s %s: reasoning nil/true must still send thinking", model, reasoning)
+				}
+			}
 		}
 	}
 }
