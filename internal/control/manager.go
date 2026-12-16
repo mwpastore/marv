@@ -668,7 +668,7 @@ func (m *Manager) stateLocked() StateSnapshot {
 	}
 	sessions := 0
 	if m.router.Sessions() != nil {
-		sessions = m.router.Sessions().Len()
+		sessions = m.router.Sessions().Approx()
 	}
 	return StateSnapshot{
 		Version:        m.version,

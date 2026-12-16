@@ -160,6 +160,11 @@ type stateHarness struct {
 // virtual/auto prefers multi and falls back to other.
 func newStateHarness(t *testing.T) *stateHarness {
 	t.Helper()
+	return newStateHarnessWithStore(t, store.NewMemory(0, 0, 0, 0))
+}
+
+func newStateHarnessWithStore(t *testing.T, st *store.Store) *stateHarness {
+	t.Helper()
 	h := &stateHarness{t: t, multi: newStateUpstream(t, "multi"), other: newStateUpstream(t, "other"), home: newStateUpstream(t, "home")}
 	cfg, err := config.Load([]byte(`
 version: 2
@@ -210,7 +215,7 @@ virtual_providers:
 		t.Fatalf("catalog: %v", err)
 	}
 	cat.RefreshAll(context.Background())
-	rt, err := router.New(cfg, cat, nil)
+	rt, err := router.NewWithStore(cfg, cat, nil, st)
 	if err != nil {
 		t.Fatalf("router: %v", err)
 	}
@@ -259,7 +264,7 @@ func (h *stateHarness) lastRecord() telemetry.DecisionRecord {
 }
 
 func (h *stateHarness) state(virtualKeyID, kind, id string) (store.ResponseState, bool) {
-	return h.server.router.ResponseStates().Get(store.ResponseStateKey{VirtualKeyID: virtualKeyID, Kind: kind, ID: id})
+	return h.server.router.ResponseStates().Get(context.Background(), store.ResponseStateKey{VirtualKeyID: virtualKeyID, Kind: kind, ID: id})
 }
 
 // A chain of turns on a provider with several keys stays on the key that created the
@@ -515,7 +520,7 @@ func TestResponsesStateNotRememberedWhenUnusable(t *testing.T) {
 			t.Errorf("%s: response %s was remembered", body, a.id)
 		}
 	}
-	if n := h.server.router.ResponseStates().Len(); n != 0 {
+	if n := h.server.router.ResponseStates().Approx(); n != 0 {
 		t.Fatalf("store has %d entries, want none", n)
 	}
 }
@@ -618,12 +623,12 @@ func TestResponsesStateObserver(t *testing.T) {
 	} {
 		obs := &responsesStateObserver{}
 		obs.noteBody([]byte(body))
-		h.server.rememberResponsesState("a", tokenest.Inspection{}, obs, cand, "ko")
+		h.server.rememberResponsesState(context.Background(), "a", tokenest.Inspection{}, obs, cand, "ko")
 	}
 	failedStream := &responsesStateObserver{}
 	failedStream.noteLine([]byte(`data: {"type":"response.created","response":{"id":"resp_s","status":"in_progress","store":true}}`))
 	failedStream.noteLine([]byte(`data: {"type":"response.failed","response":{"id":"resp_s"}}`))
-	h.server.rememberResponsesState("a", tokenest.Inspection{}, failedStream, cand, "ko")
+	h.server.rememberResponsesState(context.Background(), "a", tokenest.Inspection{}, failedStream, cand, "ko")
 	// A cancelled stream: the event decides even though its response object says nothing.
 	cancelled := &responsesStateObserver{}
 	cancelled.noteLine([]byte(`data: {"type":"response.created","response":{"id":"resp_x","status":"in_progress","store":true}}`))
@@ -631,13 +636,13 @@ func TestResponsesStateObserver(t *testing.T) {
 	if !cancelled.failed {
 		t.Fatalf("response.cancelled was not seen: %+v", *cancelled)
 	}
-	h.server.rememberResponsesState("a", tokenest.Inspection{}, cancelled, cand, "ko")
-	if n := h.server.router.ResponseStates().Len(); n != 0 {
+	h.server.rememberResponsesState(context.Background(), "a", tokenest.Inspection{}, cancelled, cand, "ko")
+	if n := h.server.router.ResponseStates().Approx(); n != 0 {
 		t.Fatalf("%d failed or cancelled responses were remembered", n)
 	}
 	ok := &responsesStateObserver{}
 	ok.noteBody([]byte(`{"id":"resp_ok","status":"completed","store":true}`))
-	h.server.rememberResponsesState("a", tokenest.Inspection{}, ok, cand, "ko")
+	h.server.rememberResponsesState(context.Background(), "a", tokenest.Inspection{}, ok, cand, "ko")
 	if _, known := h.state("a", store.ResponseStateResponse, "resp_ok"); !known {
 		t.Fatalf("a completed response was not remembered")
 	}
@@ -649,7 +654,7 @@ func TestResponsesStateObserver(t *testing.T) {
 	} {
 		obs := &responsesStateObserver{}
 		obs.noteBody([]byte(body))
-		h.server.rememberResponsesState("a", tokenest.Inspection{}, obs, cand, "ko")
+		h.server.rememberResponsesState(context.Background(), "a", tokenest.Inspection{}, obs, cand, "ko")
 	}
 	if st, _ := h.state("a", store.ResponseStateConversation, "conv_k"); st.Tokens != 640 {
 		t.Fatalf("conversation size after a turn without usage = %d, want 640", st.Tokens)

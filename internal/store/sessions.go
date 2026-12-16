@@ -2,6 +2,7 @@ package store
 
 import (
 	"container/list"
+	"context"
 	"sync"
 	"time"
 )
@@ -36,11 +37,16 @@ type SessionPin struct {
 // UpdatedAt is older than their TTL: Get never returns an expired pin, and Set
 // stamps a zero UpdatedAt with the current time. Pins are values; Floors is
 // shared, never mutated, so implementations may keep it without copying.
+//
+// No call fails: one that cannot be served is a miss or a lost write. ctx bounds how long a
+// caller is willing to wait; the in-memory store never does.
 type SessionStore interface {
-	Get(key SessionKey) (SessionPin, bool)
-	Set(key SessionKey, pin SessionPin)
-	Delete(key SessionKey)
-	Len() int
+	Get(ctx context.Context, key SessionKey) (SessionPin, bool)
+	Set(ctx context.Context, key SessionKey, pin SessionPin)
+	Delete(ctx context.Context, key SessionKey)
+	// Approx is about how many pins are stored, as far as this process knows. It never
+	// does I/O.
+	Approx() int
 }
 
 type lruEntry struct {
@@ -76,7 +82,7 @@ func NewMemorySessions(maxEntries int, ttl time.Duration) *MemorySessions {
 	}
 }
 
-func (s *MemorySessions) Get(key SessionKey) (SessionPin, bool) {
+func (s *MemorySessions) Get(_ context.Context, key SessionKey) (SessionPin, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -94,7 +100,7 @@ func (s *MemorySessions) Get(key SessionKey) (SessionPin, bool) {
 	return ent.pin, true
 }
 
-func (s *MemorySessions) Set(key SessionKey, pin SessionPin) {
+func (s *MemorySessions) Set(_ context.Context, key SessionKey, pin SessionPin) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -120,7 +126,7 @@ func (s *MemorySessions) Set(key SessionKey, pin SessionPin) {
 	}
 }
 
-func (s *MemorySessions) Delete(key SessionKey) {
+func (s *MemorySessions) Delete(_ context.Context, key SessionKey) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if elem, ok := s.items[key]; ok {
@@ -129,8 +135,8 @@ func (s *MemorySessions) Delete(key SessionKey) {
 	}
 }
 
-// Len counts stored pins, including expired ones not yet evicted by a Get.
-func (s *MemorySessions) Len() int {
+// Approx counts stored pins, including expired ones not yet evicted by a Get.
+func (s *MemorySessions) Approx() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ll.Len()

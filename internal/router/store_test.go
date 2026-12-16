@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -35,7 +36,7 @@ func TestNewWithStoreUsesGivenStore(t *testing.T) {
 		Capabilities:     catalog.RequestCapabilities{EstimatedInputTokens: 500},
 	}
 	dec := routeAndCommit(t, rt, req)
-	pin, ok := st.Sessions.Get(dec.sessionKey)
+	pin, ok := st.Sessions.Get(context.Background(), dec.sessionKey)
 	if !ok || pin.TargetID != "local/mid-text-16k" || pin.Floors[policyLabVM] != "mid" {
 		t.Fatalf("committed pin not in the given store: %+v, %v", pin, ok)
 	}

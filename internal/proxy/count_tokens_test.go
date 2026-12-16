@@ -553,7 +553,7 @@ virtual_providers:
 	if !strings.Contains(res.header.Get("X-Marv-Route"), "catch_all=true") {
 		t.Fatalf("expected the route header to show the catch_all, got %q", res.header.Get("X-Marv-Route"))
 	}
-	if n := h.rt.Sessions().Len(); n != 0 {
+	if n := h.rt.Sessions().Approx(); n != 0 {
 		t.Fatalf("count_tokens must not create a sticky-session pin, got %d", n)
 	}
 
@@ -562,8 +562,8 @@ virtual_providers:
 	if res := h.post(t, "/v1/messages", "", msg, session); res.status != http.StatusOK {
 		t.Fatalf("expected /v1/messages to succeed, got %d %s", res.status, res.body)
 	}
-	if clf.calls.Load() != 1 || h.rt.Sessions().Len() != 1 {
-		t.Fatalf("control: expected /v1/messages to classify once and pin, got calls=%d pins=%d", clf.calls.Load(), h.rt.Sessions().Len())
+	if clf.calls.Load() != 1 || h.rt.Sessions().Approx() != 1 {
+		t.Fatalf("control: expected /v1/messages to classify once and pin, got calls=%d pins=%d", clf.calls.Load(), h.rt.Sessions().Approx())
 	}
 }
 

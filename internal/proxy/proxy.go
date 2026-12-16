@@ -321,7 +321,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	// A request that continues upstream-held state goes back to where marv saw it created.
 	var statePin *store.ResponseState
 	if endpointPath == responsesPath && ins.Responses.Stateful {
-		if st, ok := s.lookupResponsesState(auth.VirtualKeyID, ins); ok {
+		if st, ok := s.lookupResponsesState(r.Context(), auth.VirtualKeyID, ins); ok {
 			statePin = &st
 		}
 	}
@@ -872,7 +872,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					// First translated SSE frame arrived — commit boundary reached!
 					if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 						s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
-						s.router.CommitSessionPin(dec, cand.CanonicalID)
+						s.router.CommitSessionPin(context.WithoutCancel(r.Context()), dec, cand.CanonicalID)
 					}
 					rec.UpstreamProvider = cand.ProviderID
 					rec.UpstreamModel = cand.UpstreamModel
@@ -958,7 +958,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				// First SSE event arrived — commit boundary reached!
 				if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 					s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
-					s.router.CommitSessionPin(dec, cand.CanonicalID)
+					s.router.CommitSessionPin(context.WithoutCancel(r.Context()), dec, cand.CanonicalID)
 				}
 				rec.UpstreamProvider = cand.ProviderID
 				rec.UpstreamModel = cand.UpstreamModel
@@ -1004,7 +1004,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				} else {
 					releaseBreaker(finalTTFT, router.OutcomeSuccess, "")
 					if usage.state != nil && upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
-						s.rememberResponsesState(auth.VirtualKeyID, ins, usage.state, cand, upKey)
+						s.rememberResponsesState(context.WithoutCancel(r.Context()), auth.VirtualKeyID, ins, usage.state, cand, upKey)
 					}
 				}
 				rec.DurationMs = time.Since(start).Milliseconds()
@@ -1164,11 +1164,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 			if upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
 				s.catalog.RecordSuccess(cand.ProviderID, cand.UpstreamModel, keyIdx)
-				s.router.CommitSessionPin(dec, cand.CanonicalID)
+				s.router.CommitSessionPin(context.WithoutCancel(r.Context()), dec, cand.CanonicalID)
 				if endpointPath == responsesPath {
 					obs := &responsesStateObserver{}
 					obs.noteBody(respBody)
-					s.rememberResponsesState(auth.VirtualKeyID, ins, obs, cand, upKey)
+					s.rememberResponsesState(context.WithoutCancel(r.Context()), auth.VirtualKeyID, ins, obs, cand, upKey)
 				}
 				// Remember the real thought signatures this gemini answer carries with
 				// its tool calls, for a later turn of the conversation (issue #105).

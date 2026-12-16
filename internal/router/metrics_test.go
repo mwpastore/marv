@@ -441,9 +441,9 @@ func TestStateCollectorResponseStates(t *testing.T) {
 
 	states := rt.ResponseStates()
 	st := store.ResponseState{TargetID: "cloud/m3", ProviderID: "cloud"}
-	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: "resp_1"}, st)
-	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateConversation, ID: "conv_1"}, st)
-	states.Set(store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: "resp_1"}, st) // update, not a new entry
+	states.Set(context.Background(), store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: "resp_1"}, st)
+	states.Set(context.Background(), store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateConversation, ID: "conv_1"}, st)
+	states.Set(context.Background(), store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: "resp_1"}, st) // update, not a new entry
 
 	evictions := seriesKey("marv_response_state_evictions_total", nil)
 	got := gather(t, rt)
@@ -466,14 +466,14 @@ func TestResponsesStateConfigBoundsTheMap(t *testing.T) {
 		return store.ResponseStateKey{VirtualKeyID: "k1", Kind: store.ResponseStateResponse, ID: id}
 	}
 	for _, id := range []string{"a", "b", "c"} {
-		states.Set(key(id), store.ResponseState{TargetID: "cloud/m3"})
+		states.Set(context.Background(), key(id), store.ResponseState{TargetID: "cloud/m3"})
 	}
 	got := gather(t, rt)
 	if n, ev := got[seriesKey("marv_response_states", nil)], got[seriesKey("marv_response_state_evictions_total", nil)]; n != 2 || ev != 1 {
 		t.Fatalf("max_entries: 2 after 3 entries: size %v evictions %v, want 2 and 1", n, ev)
 	}
-	states.Set(key("stale"), store.ResponseState{TargetID: "cloud/m3", UpdatedAt: time.Now().Add(-61 * time.Minute)})
-	if _, ok := states.Get(key("stale")); ok {
+	states.Set(context.Background(), key("stale"), store.ResponseState{TargetID: "cloud/m3", UpdatedAt: time.Now().Add(-61 * time.Minute)})
+	if _, ok := states.Get(context.Background(), key("stale")); ok {
 		t.Fatalf("an entry older than ttl: 1h was returned")
 	}
 }

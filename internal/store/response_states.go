@@ -2,6 +2,7 @@ package store
 
 import (
 	"container/list"
+	"context"
 	"sync"
 	"time"
 )
@@ -43,11 +44,17 @@ type ResponseState struct {
 // their TTL: Get never returns an expired entry, and Set stamps a zero UpdatedAt with
 // the current time. An entry that is gone is not an error for the caller: the upstream
 // still holds the state, marv just no longer knows where.
+//
+// As for SessionStore, no call fails and ctx only bounds how long the caller may wait.
 type ResponseStateStore interface {
-	Get(key ResponseStateKey) (ResponseState, bool)
-	Set(key ResponseStateKey, st ResponseState)
-	// Len counts the entries that have not expired.
-	Len() int
+	Get(ctx context.Context, key ResponseStateKey) (ResponseState, bool)
+	Set(ctx context.Context, key ResponseStateKey, st ResponseState)
+	// SetIfAbsent stores st unless the key has an unexpired entry, which counts as used.
+	// It reports whether it stored it.
+	SetIfAbsent(ctx context.Context, key ResponseStateKey, st ResponseState) bool
+	// Approx is about how many unexpired entries there are, as far as this process knows.
+	// It never does I/O.
+	Approx() int
 	// Evictions counts the entries dropped, since the store was created, to stay within
 	// its size bound while they were still live. Expiry is not an eviction.
 	Evictions() uint64
@@ -99,10 +106,13 @@ func NewMemoryResponseStates(maxEntries int, ttl time.Duration) *MemoryResponseS
 	}
 }
 
-func (s *MemoryResponseStates) Get(key ResponseStateKey) (ResponseState, bool) {
+func (s *MemoryResponseStates) Get(_ context.Context, key ResponseStateKey) (ResponseState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.get(key)
+}
 
+func (s *MemoryResponseStates) get(key ResponseStateKey) (ResponseState, bool) {
 	ent, ok := s.items[key]
 	if !ok {
 		return ResponseState{}, false
@@ -115,10 +125,23 @@ func (s *MemoryResponseStates) Get(key ResponseStateKey) (ResponseState, bool) {
 	return ent.st, true
 }
 
-func (s *MemoryResponseStates) Set(key ResponseStateKey, st ResponseState) {
+func (s *MemoryResponseStates) Set(_ context.Context, key ResponseStateKey, st ResponseState) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.set(key, st)
+}
 
+func (s *MemoryResponseStates) SetIfAbsent(_ context.Context, key ResponseStateKey, st ResponseState) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.get(key); ok {
+		return false
+	}
+	s.set(key, st)
+	return true
+}
+
+func (s *MemoryResponseStates) set(key ResponseStateKey, st ResponseState) {
 	if st.UpdatedAt.IsZero() {
 		st.UpdatedAt = s.now()
 	}
@@ -139,7 +162,7 @@ func (s *MemoryResponseStates) Set(key ResponseStateKey, st ResponseState) {
 	}
 }
 
-func (s *MemoryResponseStates) Len() int {
+func (s *MemoryResponseStates) Approx() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweep()

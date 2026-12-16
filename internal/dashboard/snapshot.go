@@ -57,7 +57,7 @@ func (d *Dashboard) buildState() *StateView {
 	if d.control == nil {
 		version = snap.Version
 		if d.router.Sessions() != nil {
-			activeSessions = d.router.Sessions().Len()
+			activeSessions = d.router.Sessions().Approx()
 		}
 		breakers = d.router.Breaker().Snapshot()
 		drains = d.router.Breaker().ListDrains()

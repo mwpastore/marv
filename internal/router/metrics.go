@@ -90,6 +90,19 @@ var (
 	)
 )
 
+var (
+	storeErrorsDesc = prometheus.NewDesc(
+		"marv_store_errors_total",
+		"Calls to a store's durable backend that failed or timed out, by store (sessions, response_states) and op (read, write, delete). A failed read is a miss and a failed write is tried once more. Absent for a store kept only in memory.",
+		[]string{"store", "op"}, nil,
+	)
+	storeQueueDroppedDesc = prometheus.NewDesc(
+		"marv_store_queue_dropped_total",
+		"Writes that never reached a store's durable backend because too many were waiting (the oldest is dropped) or marv was shutting down. Absent for a store kept only in memory.",
+		[]string{"store"}, nil,
+	)
+)
+
 var breakerStates = [...]BreakerState{BreakerClosed, BreakerOpen, BreakerHalfOpen}
 
 // ProviderSlotStatus is a read-only copy of the breaker's per-provider
@@ -142,13 +155,23 @@ func (c *StateCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- providerQueueThresholdDesc
 	ch <- responseStatesDesc
 	ch <- responseStateEvictionsDesc
+	ch <- storeErrorsDesc
+	ch <- storeQueueDroppedDesc
 }
 
 // Collect implements prometheus.Collector.
 func (c *StateCollector) Collect(ch chan<- prometheus.Metric) {
 	if states := c.r.ResponseStates(); states != nil {
-		ch <- prometheus.MustNewConstMetric(responseStatesDesc, prometheus.GaugeValue, float64(states.Len()))
+		ch <- prometheus.MustNewConstMetric(responseStatesDesc, prometheus.GaugeValue, float64(states.Approx()))
 		ch <- prometheus.MustNewConstMetric(responseStateEvictionsDesc, prometheus.CounterValue, float64(states.Evictions()))
+	}
+	if st := c.r.Store(); st != nil {
+		for _, b := range st.BackendStats() {
+			for op, n := range b.Errors {
+				ch <- prometheus.MustNewConstMetric(storeErrorsDesc, prometheus.CounterValue, float64(n), b.Store, op.String())
+			}
+			ch <- prometheus.MustNewConstMetric(storeQueueDroppedDesc, prometheus.CounterValue, float64(b.Dropped), b.Store)
+		}
 	}
 	cfg := c.r.Snapshot().Cfg
 	cb := c.r.Breaker()

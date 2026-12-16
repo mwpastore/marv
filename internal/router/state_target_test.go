@@ -42,20 +42,20 @@ func TestStateTargetBypassesVirtualModel(t *testing.T) {
 		t.Fatalf("the classifier was called %d times", clf.called)
 	}
 	// Neither reads nor writes the session's pin.
-	rt.CommitSessionPin(dec, "local/catchall")
-	if n := rt.Sessions().Len(); n != 0 || dec.SessionHit || dec.SessionEscalated {
+	rt.CommitSessionPin(context.Background(), dec, "local/catchall")
+	if n := rt.Sessions().Approx(); n != 0 || dec.SessionHit || dec.SessionEscalated {
 		t.Fatalf("sticky session touched: %d pins, hit=%v escalated=%v", n, dec.SessionHit, dec.SessionEscalated)
 	}
 
 	// An ordinary turn pins the session; a state-target turn after it leaves the pin alone.
 	pinned := routeAndCommit(t, rt, base)
-	before, _ := rt.Sessions().Get(pinned.sessionKey)
+	before, _ := rt.Sessions().Get(context.Background(), pinned.sessionKey)
 	dec, err = rt.Route(context.Background(), req)
 	if err != nil {
 		t.Fatalf("route: %v", err)
 	}
-	rt.CommitSessionPin(dec, "local/catchall")
-	if after, ok := rt.Sessions().Get(pinned.sessionKey); !ok || after.TargetID != before.TargetID || after.ClassName != before.ClassName {
+	rt.CommitSessionPin(context.Background(), dec, "local/catchall")
+	if after, ok := rt.Sessions().Get(context.Background(), pinned.sessionKey); !ok || after.TargetID != before.TargetID || after.ClassName != before.ClassName {
 		t.Fatalf("session pin changed by a state-target turn: %+v -> %+v", before, after)
 	}
 

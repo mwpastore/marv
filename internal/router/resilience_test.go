@@ -36,7 +36,7 @@ func TestStickySessionsPrivacyIsolationAndGracefulEscalation(t *testing.T) {
 	if clf.called != 1 || dec1.Candidates[0].CanonicalID != "local/tiny-16k" {
 		t.Fatalf("expected turn 1 classified to local/tiny-16k, got called=%d cands=%+v", clf.called, dec1.Candidates)
 	}
-	rt.CommitSessionPin(dec1, dec1.Candidates[0].CanonicalID)
+	rt.CommitSessionPin(context.Background(), dec1, dec1.Candidates[0].CanonicalID)
 
 	// Turn 2 (small prompt, same session): MUST hit sticky cache and skip classifier!
 	dec2, err := rt.Route(context.Background(), Request{
@@ -51,7 +51,7 @@ func TestStickySessionsPrivacyIsolationAndGracefulEscalation(t *testing.T) {
 	if !dec2.SessionHit || clf.called != 1 || dec2.Candidates[0].CanonicalID != "local/tiny-16k" {
 		t.Fatalf("expected sticky hit skipping classifier, got hit=%v called=%d cands=%+v", dec2.SessionHit, clf.called, dec2.Candidates)
 	}
-	rt.CommitSessionPin(dec2, dec2.Candidates[0].CanonicalID)
+	rt.CommitSessionPin(context.Background(), dec2, dec2.Candidates[0].CanonicalID)
 
 	// Turn 3: Prompt grows to 20k tokens (> 14k max_input_tokens on local/tiny-16k) ->
 	// MUST gracefully escalate (break pin, re-classify, and pin higher class `tools-text`)!
@@ -68,7 +68,7 @@ func TestStickySessionsPrivacyIsolationAndGracefulEscalation(t *testing.T) {
 	if !dec3.SessionEscalated || clf.called != 2 || dec3.Candidates[0].CanonicalID != "local/mid-64k-tools" {
 		t.Fatalf("expected escalation to local/mid-64k-tools, got esc=%v called=%d cands=%+v", dec3.SessionEscalated, clf.called, dec3.Candidates)
 	}
-	rt.CommitSessionPin(dec3, dec3.Candidates[0].CanonicalID)
+	rt.CommitSessionPin(context.Background(), dec3, dec3.Candidates[0].CanonicalID)
 
 	// Turn 4: Image arrives -> `local/mid-64k-tools` has vision=false -> escalates to `vision-local`!
 	// Also verifies high_water_mark prevented downgrading back to index 0 (`small-text`).
@@ -103,7 +103,7 @@ func TestStickySessionLocalOnlyNeverLeaksCloudPin(t *testing.T) {
 	if err != nil || dec1.Candidates[0].CanonicalID != "cloud-openai/gpt-5" {
 		t.Fatalf("expected turn 1 cloud pin, got dec=%+v err=%v", dec1, err)
 	}
-	rt.CommitSessionPin(dec1, dec1.Candidates[0].CanonicalID)
+	rt.CommitSessionPin(context.Background(), dec1, dec1.Candidates[0].CanonicalID)
 
 	// Turn 2: same session switches to `:local-only` -> MUST NOT reuse cloud pin!
 	dec2, err := rt.Route(context.Background(), Request{
@@ -171,7 +171,7 @@ virtual_providers:
 	if err != nil || len(dec1.Candidates) != 2 || dec1.Candidates[0].CanonicalID != "cloud/a" {
 		t.Fatalf("turn 1 unexpected: dec=%+v err=%v", dec1, err)
 	}
-	rt.CommitSessionPin(dec1, "cloud/a")
+	rt.CommitSessionPin(context.Background(), dec1, "cloud/a")
 
 	// Turn 2 (sticky hit): MUST keep fallback cloud/b AND VM's response_model_mode="upstream"!
 	dec2, err := rt.Route(context.Background(), Request{

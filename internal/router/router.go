@@ -626,7 +626,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		}
 		dec.sessionKey = sessKey
 		dec.sessionsActive = true
-		if pin, ok := r.sessions.Get(sessKey); ok {
+		if pin, ok := r.sessions.Get(ctx, sessKey); ok {
 			dec.sessionFloors = pin.Floors
 			if pinOK, reason := r.validateStickyPin(s, pin, req, localOnly); pinOK {
 				pCopy := pin
@@ -790,14 +790,14 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 // CommitSessionPin writes (or refreshes) the sticky session pin AFTER an upstream candidate
 // actually served the request, ensuring failed primaries never get pinned over the fallback
 // that actually holds the KV cache.
-func (r *Router) CommitSessionPin(dec *Decision, actualTargetID string) {
+func (r *Router) CommitSessionPin(ctx context.Context, dec *Decision, actualTargetID string) {
 	if r == nil || r.sessions == nil || dec == nil || !dec.sessionsActive {
 		return
 	}
 	if actualTargetID == "" || len(dec.VirtualPath) == 0 {
 		return
 	}
-	r.sessions.Set(dec.sessionKey, SessionPin{
+	r.sessions.Set(ctx, dec.sessionKey, SessionPin{
 		TargetID:       actualTargetID,
 		VirtualModelID: dec.chosenVM,
 		ClassName:      dec.ClassifierChoice,

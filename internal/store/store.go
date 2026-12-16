@@ -1,12 +1,13 @@
 // Package store holds marv's mutable runtime state behind small interfaces:
 // sticky-session pins, control-plane route overrides, target drains, where
-// Responses API state lives, and the Gemini thought signatures upstreams issued
-// for tool calls.
+// Responses API state lives, and the Gemini thought signatures and encrypted
+// reasoning upstreams issued for tool calls.
 //
 // v1 ships only the in-memory implementations here (spec §4: single replica,
-// state resets on restart). The interfaces are shaped by how internal/router
-// and internal/control use that state today, so a persistent or shared backend
-// could be slotted in later without touching their call sites.
+// state resets on restart). Memory serves every request; WithBackends adds a
+// durable copy of the sessions and the Responses API state behind it, whose
+// failures callers never see (docs/design/store-interfaces.md). No backend
+// exists yet outside storetest.
 //
 // This package is a leaf: it imports nothing from marv except internal/config,
 // so router and control can both depend on it without a cycle. The value types

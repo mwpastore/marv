@@ -1,6 +1,6 @@
 # Design: store interfaces for durable state (WI-08)
 
-**Status:** draft for review. Covers WI-08 and prepares WI-09 (both in [work-items-now.md](../work-items-now.md)) (Postgres) and roadmap 15(c) (Valkey). Read from `internal/store` and its callers on 2026-12-05.
+**Status:** WI-08 is implemented (sections 3, 5 for sessions and response states, 6 and 7); WI-08b and WI-09 are not. Covers WI-08 and prepares WI-09 (both in [work-items-now.md](../work-items-now.md)) (Postgres) and roadmap 15(c) (Valkey). Read from `internal/store` and its callers on 2026-12-05.
 
 ## 1. What the code does today
 
@@ -44,7 +44,7 @@ type SessionStore interface {
     Delete(ctx context.Context, key SessionKey)
     Approx() int // replaces Len(): never does I/O; exact for memory, local view otherwise
 }
-// Same shape for ResponseStateStore (Get, Set, Approx, and its Evictions counter).
+// Same shape for ResponseStateStore (Get, Set, SetIfAbsent, Approx, and its Evictions counter).
 
 // DrainStore and OverrideStore are UNCHANGED (synchronous, no context, infallible). They stay
 // the in-memory read models. DrainStore is called under the breaker lock. Everything the
@@ -241,7 +241,7 @@ One table, implemented only in the adapters.
 | Drains | n/a (memory only) | **Returns an error to the admin caller**; nothing applied, because the backend write comes first. | **Refuse to start.** A drain is a safety control, so it must not silently come back empty. |
 | Overrides | n/a (memory only) | **Returns an error to the admin caller**; nothing applied. | **Refuse to start.** Starting empty would drop live route overrides. |
 
-Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` (labels are fixed enums, so bounded). A store that fails repeatedly is skipped for a cooldown rather than retried on every request.
+Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` (labels are fixed enums, so bounded). A store that fails repeatedly (5 times in a row) is skipped for a cooldown (10 s) rather than retried on every request; writes wait in the queue meanwhile. Every failed write is tried once more, for sessions too, since the writer is the same.
 
 **Boot policy (decided): fail closed only for drains, overrides and keys.** If `state.postgres` is configured and Postgres is unreachable at startup, marv retries the connection and the initial load for a bounded window (`state.connect_timeout`, default 30 s, so a database that starts a few seconds after marv in Kubernetes does not cause a crash loop). It then exits non-zero with an error naming the DSN host, **if any of drains, overrides or database-mode keys depend on it**, because starting with those empty would silently lift drains, drop route overrides or reject every key. Sessions, response states and the ledger never block startup: they start empty or in memory, retry in the background and catch up when the database returns (`marv_store_up{store}` shows which are degraded). There is no global `degrade` mode in v1. A deployment with no `state.postgres` is unaffected and stays memory-only.
 
@@ -266,7 +266,7 @@ At boot, `Load` runs before the listeners start and each unexpired entry is inst
 
 ## 6. Conformance suite
 
-Add `internal/store/storetest`, a table of behavioural tests that any implementation of each backend interface must pass: TTL and expiry, overwrite, delete, bounded size, concurrent access under `-race`, and context cancellation. The memory implementations run it now; the Postgres backend runs the same suite in WI-09, and Valkey later. A `FaultyBackend` test double (configurable latency, errors, hangs) drives the adapter tests.
+Add `internal/store/storetest`, a table of behavioural tests that any implementation of each backend interface must pass: TTL and expiry, overwrite, delete, bounded size, concurrent access under `-race`, and context cancellation. The memory implementations run it now; the Postgres backend runs the same suite in WI-09, and Valkey later. A fault-injecting wrapper (`storetest.Fault`, with configurable latency, errors and hangs) drives the adapter tests.
 
 ## 7. Call-site changes
 

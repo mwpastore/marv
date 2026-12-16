@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 
@@ -23,7 +24,7 @@ import (
 
 // lookupResponsesState returns where the state a /v1/responses request continues is held,
 // if marv knows. A previous response is the more specific reference, so it wins.
-func (s *Server) lookupResponsesState(virtualKeyID string, ins tokenest.Inspection) (store.ResponseState, bool) {
+func (s *Server) lookupResponsesState(ctx context.Context, virtualKeyID string, ins tokenest.Inspection) (store.ResponseState, bool) {
 	states := s.router.ResponseStates()
 	if states == nil {
 		return store.ResponseState{}, false
@@ -35,7 +36,7 @@ func (s *Server) lookupResponsesState(virtualKeyID string, ins tokenest.Inspecti
 		if ref.id == "" {
 			continue
 		}
-		if st, ok := states.Get(store.ResponseStateKey{VirtualKeyID: virtualKeyID, Kind: ref.kind, ID: ref.id}); ok {
+		if st, ok := states.Get(ctx, store.ResponseStateKey{VirtualKeyID: virtualKeyID, Kind: ref.kind, ID: ref.id}); ok {
 			return st, true
 		}
 	}
@@ -151,7 +152,9 @@ func (o *responsesStateObserver) noteLine(line []byte) {
 //   - the response it returned, unless it was not stored or failed;
 //   - the conversation it belongs to;
 //   - the previous response the request named, which that key has now shown it can see.
-func (s *Server) rememberResponsesState(virtualKeyID string, ins tokenest.Inspection, o *responsesStateObserver, cand router.ResolvedTarget, upstreamKey string) {
+//
+// It runs once the client has its answer, so ctx must not end with the request.
+func (s *Server) rememberResponsesState(ctx context.Context, virtualKeyID string, ins tokenest.Inspection, o *responsesStateObserver, cand router.ResolvedTarget, upstreamKey string) {
 	states := s.router.ResponseStates()
 	if states == nil || o == nil || o.failed {
 		return
@@ -166,7 +169,7 @@ func (s *Server) rememberResponsesState(virtualKeyID string, ins tokenest.Inspec
 		return store.ResponseStateKey{VirtualKeyID: virtualKeyID, Kind: kind, ID: id}
 	}
 	if o.id != "" && !o.notStored {
-		states.Set(key(store.ResponseStateResponse, o.id), st)
+		states.Set(ctx, key(store.ResponseStateResponse, o.id), st)
 	}
 	conversation := o.conversation
 	if conversation == "" {
@@ -176,18 +179,17 @@ func (s *Server) rememberResponsesState(virtualKeyID string, ins tokenest.Inspec
 		convState := st
 		if convState.Tokens == 0 {
 			// This turn reported no size: keep the last one known for the conversation.
-			if known, ok := states.Get(key(store.ResponseStateConversation, conversation)); ok {
+			if known, ok := states.Get(ctx, key(store.ResponseStateConversation, conversation)); ok {
 				convState.Tokens = known.Tokens
 			}
 		}
-		states.Set(key(store.ResponseStateConversation, conversation), convState)
+		states.Set(ctx, key(store.ResponseStateConversation, conversation), convState)
 	}
 	if prev := ins.Responses.PreviousResponseID; prev != "" {
-		if _, known := states.Get(key(store.ResponseStateResponse, prev)); !known {
-			// Its size is not this response's, and was never reported to marv.
-			prevState := st
-			prevState.Tokens = 0
-			states.Set(key(store.ResponseStateResponse, prev), prevState)
-		}
+		// Its size is not this response's, and was never reported to marv, so it must not
+		// replace an entry that has one.
+		prevState := st
+		prevState.Tokens = 0
+		states.SetIfAbsent(ctx, key(store.ResponseStateResponse, prev), prevState)
 	}
 }
