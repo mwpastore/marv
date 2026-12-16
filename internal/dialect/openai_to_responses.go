@@ -40,6 +40,9 @@ type responsesRequestOut struct {
 	PromptCacheRetention json.RawMessage   `json:"prompt_cache_retention,omitempty"`
 	ServiceTier          json.RawMessage   `json:"service_tier,omitempty"`
 	Metadata             json.RawMessage   `json:"metadata,omitempty"`
+
+	// There is no include: reasoning.encrypted_content. OpenAI returns it without being
+	// asked when store is false, and asking a model that does not reason is a 400.
 }
 
 // responsesItem is one input item: a message, a function_call, a function_call_output or

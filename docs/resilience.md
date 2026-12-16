@@ -98,6 +98,7 @@ circuit_breakers:
 - **Scopes:** per model, or shared across a `gpu_pool` so a spillover never lands on the same saturated GPU. Hysteresis (`open`/`close` thresholds) prevents flapping, and recovery goes through a single canary request (half-open).
 - **Queue depth is a preference, not a gate.** A saturated vLLM or Ollaya is demoted behind every other candidate but is still used when nothing else is eligible, so queue saturation alone never causes a `503` or `403`. A sticky pin on it escalates. `queue_depth_open` defaults to `8` and `queue_depth_close` to `4` (half of open); `0` disables. A reading stays valid for `2 × discover_interval` plus the probe timeout.
 - **Context-overflow `400`s** fall back to the next candidate without counting against health or breakers.
+- **Refused reasoning.** A `400` `invalid_encrypted_content` for reasoning marv sent back to the Responses API ([responses-api.md](responses-api.md#models-that-need-the-responses-api)) is retried once on the same candidate without it, and counts against nothing.
 - Breaker and drain state is keyed by model and provider, **not** by dialect: an error on one dialect opens the breaker for the other, and draining one drains both.
 - Operators can drain a provider or model live through the [control plane](admin.md#control-plane-rest-and-mcp).
 

@@ -10,6 +10,7 @@ import (
 const reasoningAnswer = `{"id":"r","status":"completed","output":[
 	{"type":"reasoning","encrypted_content":"ENC1","summary":[{"type":"summary_text","text":"a"},{"type":"summary_text","text":"b"}]},
 	{"type":"reasoning","encrypted_content":"ENC2","summary":[]},
+	{"type":"reasoning","summary":[]},
 	{"type":"function_call","call_id":"call_1","name":"f","arguments":"{\"a\": 1}"},
 	{"type":"function_call","call_id":"call_2","name":"g","arguments":"{}"}]}`
 
@@ -45,6 +46,9 @@ func TestReasoningCarriedInThinkingBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	content := decodeTranslatable(t, out)["content"].([]any)
+	if len(content) != 4 {
+		t.Errorf("want two thinking blocks and two tool calls, none for empty reasoning: %s", out)
+	}
 	wantJSON(t, "thinking", content[:2], `[
 		{"type":"thinking","thinking":"a\n\nb","signature":"marv.reasoning.1.tag1.ENC1"},
 		{"type":"thinking","thinking":"","signature":"marv.reasoning.1.tag1.ENC2"}]`)
@@ -76,6 +80,11 @@ func TestReasoningCarriedInThinkingBlocks(t *testing.T) {
 			t.Errorf("signature %q: sent %v", sig, enc)
 		}
 	}
+	// Text alone is enough to go with.
+	withText := `{"max_tokens":50,"messages":[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"marv.reasoning.1.tag1.E"},{"type":"text","text":"t"}]},{"role":"user","content":"q"}]}`
+	if types, enc := inputTypes(t, toResponses(t, Anthropic, withText, &RequestOptions{ReasoningCarrier: c})); !reflect.DeepEqual(types, []string{"message", "reasoning", "message", "message"}) || enc[0] != "E" {
+		t.Errorf("reasoning before text: input %v %v", types, enc)
+	}
 	// Reasoning alone, from a turn that was cut short, has nothing to go with.
 	alone := `{"max_tokens":50,"messages":[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"marv.reasoning.1.tag1.E"}]},{"role":"user","content":"q"}]}`
 	if types, _ := inputTypes(t, toResponses(t, Anthropic, alone, &RequestOptions{ReasoningCarrier: c})); !reflect.DeepEqual(types, []string{"message", "message"}) {
@@ -92,6 +101,7 @@ func TestReasoningCarriedByToolCall(t *testing.T) {
 		`{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}`,
 		`{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"ENC1"}}`,
 		`{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","encrypted_content":"ENC2"}}`,
+		`{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning"}}`,
 		`{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","call_id":"call_1","name":"f","arguments":""}}`,
 		`{"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","call_id":"call_2","name":"g","arguments":""}}`,
 		`{"type":"response.function_call_arguments.delta","output_index":3,"delta":"{}"}`,
@@ -133,10 +143,20 @@ func TestReasoningCarriedByToolCall(t *testing.T) {
 		}
 	}
 
+	// A text-only turn has no call to look it up by, and asking for a summary would get a
+	// Chat client nothing.
+	c, _ := memoryCarrier()
+	got := toResponses(t, OpenAI, `{"reasoning":{"effort":"low","summary":"auto"},"messages":[{"role":"user","content":"q"},{"role":"assistant","content":"a"},{"role":"user","content":"q"}]}`, &RequestOptions{ReasoningCarrier: c})
+	if types, _ := inputTypes(t, got); !reflect.DeepEqual(types, []string{"message", "message", "message"}) {
+		t.Errorf("text-only turn: input %v", types)
+	}
+	wantJSON(t, "reasoning", got["reasoning"], `{"effort":"low"}`)
+
 	// Nothing to file it under, or nothing to file.
 	for _, body := range []string{
 		`{"status":"completed","output":[{"type":"reasoning","encrypted_content":"E"},{"type":"message","content":[{"type":"output_text","text":"t"}]}]}`,
 		`{"status":"completed","output":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}]}`,
+		`{"status":"completed","output":[{"type":"reasoning","encrypted_content":"E"},{"type":"function_call","name":"f","arguments":"{}"}]}`,
 	} {
 		c, stored := memoryCarrier()
 		if _, err := TranslateResponsesAnswer(OpenAI, []byte(body), "", c); err != nil || len(stored) != 0 {
@@ -156,6 +176,7 @@ func TestReasoningSummaryRequested(t *testing.T) {
 	}{
 		{`{"thinking":{"type":"adaptive","display":"summarized"},`, &RequestOptions{ReasoningCarrier: c}, `{"effort":"medium","summary":"auto"}`},
 		{`{"thinking":{"type":"adaptive","display":"omitted"},`, &RequestOptions{ReasoningCarrier: c}, `{"effort":"medium"}`},
+		{`{"thinking":{"type":"adaptive"},`, &RequestOptions{ReasoningCarrier: c}, `{"effort":"medium"}`},
 		{`{"thinking":{"type":"disabled","display":"summarized"},`, &RequestOptions{ReasoningCarrier: c}, ``},
 		{`{"thinking":{"type":"adaptive","display":"summarized"},`, &RequestOptions{ReasoningCarrier: c, Reasoning: &no}, ``},
 		{`{"thinking":{"type":"adaptive","display":"summarized"},`, nil, `{"effort":"medium"}`},
@@ -192,10 +213,12 @@ func TestReasoningStreamedAsThinking(t *testing.T) {
 			`{"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":1,"delta":"two"}`,
 			`{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"E"}}`, text, end},
 			"start:thinking think:one think:\n\n think:two sign:marv.reasoning.1.t.E stop start:text text:hi stop"},
-		"no summary":         {[]string{added, `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"E"}}`, text, end}, "start:thinking sign:marv.reasoning.1.t.E stop start:text text:hi stop"},
-		"nothing to carry":   {[]string{added, `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning"}}`, text, end}, "start:text text:hi stop"},
-		"item never done":    {[]string{added, `{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"one"}`, text, end}, "start:thinking think:one sign:marv.reasoning.1.t. stop start:text text:hi stop"},
-		"between two texts":  {[]string{text, `{"type":"response.output_item.done","output_index":2,"item":{"type":"reasoning","encrypted_content":"E"}}`, text, end}, "start:text text:hi stop start:thinking sign:marv.reasoning.1.t.E stop start:text text:hi stop"},
+		"no summary":        {[]string{added, `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"E"}}`, text, end}, "start:thinking sign:marv.reasoning.1.t.E stop start:text text:hi stop"},
+		"nothing to carry":  {[]string{added, `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning"}}`, text, end}, "start:text text:hi stop"},
+		"item never done":   {[]string{added, `{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"one"}`, text, end}, "start:thinking think:one sign:marv.reasoning.1.t. stop start:text text:hi stop"},
+		"between two texts": {[]string{text, `{"type":"response.output_item.done","output_index":2,"item":{"type":"reasoning","encrypted_content":"E"}}`, text, end}, "start:text text:hi stop start:thinking sign:marv.reasoning.1.t.E stop start:text text:hi stop"},
+		"after a tool call": {[]string{`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}}`,
+			`{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","encrypted_content":"E"}}`, text, end}, "start:tool_use stop start:thinking sign:marv.reasoning.1.t.E stop start:text text:hi stop"},
 		"text about summary": {[]string{`{"type":"response.output_text.delta","output_index":1,"delta":"reasoning"}`, end}, "start:text text:reasoning stop"},
 	} {
 		tr, err := NewResponsesStreamTranslator(Anthropic, "", false, &ReasoningCarrier{Tag: "t"})
@@ -257,6 +280,9 @@ func TestStripCarriedReasoning(t *testing.T) {
 		{"mentioned in text only", `{"messages":[{"role":"user","content":"what is marv.reasoning.1. about?"}, {"role":"user","content":[{"type":"text","text":"marv.reasoning.1."}]}]}`, "", 0},
 		{"mixed with others", `{"model":"m", "messages":[{"role":"user","content":"q"},{"role":"assistant", "content":[` + mine + `, ` + claude + `,` + mine + `,{"type":"text","text":"t"}]}], "x":1.0}`,
 			`{"model":"m", "messages":[{"role":"user","content":"q"},{"role":"assistant", "content":[` + claude + `,{"type":"text","text":"t"}]}], "x":1.0}`, 2},
+		{"escaped", `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"\u006darv\u002ereasoning.1.t.E"},{"type":"text","text":"t"}]}]}`,
+			`{"messages":[{"role":"assistant","content":[{"type":"text","text":"t"}]}]}`, 1},
+		{"escapes elsewhere", `{"messages":[{"role":"assistant","content":[ {"type":"thinking","thinking":"\u00e9","signature":"EqQB"} ]}]}`, "", 0},
 		{"message left empty", `{"messages":[{"role":"user","content":"q"},{"role":"assistant","content":[` + mine + `]},{"role":"user","content":"r"}]}`,
 			`{"messages":[{"role":"user","content":"q"},{"role":"user","content":"r"}]}`, 1},
 		{"not JSON", `marv.reasoning.1.`, "", 0},

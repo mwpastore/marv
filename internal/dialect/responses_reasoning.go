@@ -121,11 +121,11 @@ func IsRefusedResponsesReasoning(body []byte) bool {
 }
 
 // StripCarriedReasoning removes the thinking blocks marv made from an Anthropic Messages
-// request that is about to go to a Messages upstream, which would reject their signatures.
+// request that is about to go to an Anthropic upstream, which would reject their signatures.
 // Everything else keeps its exact bytes, and a request without such blocks is returned as
 // it is. It reports how many blocks were removed.
 func StripCarriedReasoning(body []byte) ([]byte, int) {
-	if !bytes.Contains(body, []byte(carriedSignaturePrefix)) {
+	if !mayHoldCarriedReasoning(body) {
 		return body, 0
 	}
 	var req struct {
@@ -150,6 +150,13 @@ func StripCarriedReasoning(body []byte) ([]byte, int) {
 	return bytes.Replace(body, req.Messages, joinJSONArray(kept), 1), removed
 }
 
+// mayHoldCarriedReasoning is a cheap check that rules out nearly every body. A client may
+// write any character of the prefix as a \u escape.
+func mayHoldCarriedReasoning(raw []byte) bool {
+	return bytes.Contains(raw, []byte(carriedSignaturePrefix)) ||
+		(bytes.Contains(raw, []byte(`\u`)) && bytes.Contains(raw, []byte(`"signature"`)))
+}
+
 // stripCarriedBlocks removes marv's thinking blocks from one message. empty reports that
 // nothing else was in it: Anthropic rejects a message without content.
 func stripCarriedBlocks(raw json.RawMessage) (msg []byte, removed int, empty bool) {
@@ -157,7 +164,7 @@ func stripCarriedBlocks(raw json.RawMessage) (msg []byte, removed int, empty boo
 		Content json.RawMessage `json:"content"`
 	}
 	var blocks []json.RawMessage
-	if !bytes.Contains(raw, []byte(carriedSignaturePrefix)) || json.Unmarshal(raw, &m) != nil || json.Unmarshal(m.Content, &blocks) != nil {
+	if !mayHoldCarriedReasoning(raw) || json.Unmarshal(raw, &m) != nil || json.Unmarshal(m.Content, &blocks) != nil {
 		return raw, 0, false
 	}
 	kept := make([][]byte, 0, len(blocks))

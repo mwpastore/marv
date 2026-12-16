@@ -14,6 +14,9 @@ func TestNewMemoryValidates(t *testing.T) {
 		t.Fatalf("NewMemory: %v", err)
 	}
 	full := NewMemory(1, time.Minute, 0, 0)
+	if r, ok := full.EncryptedReasoning.(*MemoryThoughtSignatures); !ok || r.maxBytes != DefaultEncryptedReasoningMaxBytes || full.EncryptedReasoning == full.ThoughtSignatures {
+		t.Errorf("encrypted reasoning needs its own store, bounded in bytes")
+	}
 	for name, st := range map[string]*Store{
 		"nil store":              nil,
 		"no sessions":            {Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates},

@@ -6,6 +6,11 @@ import (
 	"time"
 )
 
+// The types in this file back two stores: Store.ThoughtSignatures, which they are written
+// for and describe, and Store.EncryptedReasoning, where Signature holds the encrypted
+// reasoning behind a tool call made through the Responses API (a JSON array of blobs of a
+// few KB each) and a miss means the request goes without it.
+
 // ThoughtSignatureKey names one Gemini tool-call thought signature. It is scoped
 // by provider AND virtual key, so a signature Gemini issued for one provider's
 // tool call is never attached to another provider's request, and one virtual
@@ -37,6 +42,7 @@ type ThoughtSignatureValue struct {
 type ThoughtSignatureStore interface {
 	Get(key ThoughtSignatureKey) (ThoughtSignatureValue, bool)
 	Set(key ThoughtSignatureKey, val ThoughtSignatureValue)
+	Delete(key ThoughtSignatureKey)
 	Len() int
 }
 
@@ -137,6 +143,14 @@ func (s *MemoryThoughtSignatures) Set(key ThoughtSignatureKey, val ThoughtSignat
 	}
 	for s.ll.Len() > s.maxEntries || (s.maxBytes > 0 && s.bytes > s.maxBytes) {
 		s.remove(s.ll.Back())
+	}
+}
+
+func (s *MemoryThoughtSignatures) Delete(key ThoughtSignatureKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if elem, ok := s.items[key]; ok {
+		s.remove(elem)
 	}
 }
 

@@ -514,11 +514,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 
 		var rewritten []byte
 		var rewriteErr error
-		var carrier *dialect.ReasoningCarrier // for a translated Responses API request only
+		// For a translated Responses API request only.
+		var carrier *dialect.ReasoningCarrier
+		var forgetReasoning func()
 		if translated {
 			rOpts := s.requestOptionsFor(cand.CanonicalID)
 			if upstreamWire == dialect.Responses {
-				carrier = s.newReasoningCarrier(clientDialect, cand.ProviderID, auth.VirtualKeyID)
+				carrier, forgetReasoning = s.newReasoningCarrier(clientDialect, cand.ProviderID, auth.VirtualKeyID)
 				rOpts.ReasoningCarrier = carrier
 			}
 			rOpts.OnThinkingAdjustment = func(requested, effective string) {
@@ -1082,6 +1084,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					s.logger.Debug("upstream refused earlier reasoning; retrying without it",
 						"request_id", reqID, "model", cand.CanonicalID)
 					rewritten = without
+					forgetReasoning()
 					candStatus = upResp.StatusCode
 					lastErr = fmt.Errorf("upstream HTTP %d: refused earlier reasoning", upResp.StatusCode)
 					rec.EndUpstreamAttempt(candStatus, lastErr)

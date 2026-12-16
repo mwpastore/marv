@@ -564,11 +564,9 @@ func (e *Estimator) inspectContent(raw json.RawMessage, collectUserText bool) (t
 				tokens += e.estimateRawWithoutBase64(blockRaw)
 			}
 		case "thinking":
-			if hdr.Thinking != "" {
-				tokens += e.EstimateText(hdr.Thinking)
-			} else {
-				tokens += e.estimateRawWithoutBase64(blockRaw)
-			}
+			// The signature is an opaque blob, like encrypted_content: its size says
+			// nothing about its token cost.
+			tokens += e.EstimateText(hdr.Thinking)
 		case "tool_use":
 			// Estimate function name + JSON input arguments.
 			tokens += e.EstimateText(hdr.Name) + e.estimateRawWithoutBase64(hdr.Input) + 4

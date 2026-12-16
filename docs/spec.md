@@ -214,7 +214,7 @@ See the living reference config at [configs/real-world.yaml](../configs/real-wor
 
 ### Decisions Locked In (v0.3)
 - **Implementation Path — Option A (Go from scratch, pure in-memory v1 + hybrid Apache-2.0 dialect reference)**: See [implementation-options.md](research/implementation-options.md). Single static Go binary, `net/http`, `atomic.Pointer` snapshots, pure in-memory store behind an `internal/store` interface, lossless same-dialect passthrough + cross-dialect translator informed by Apache-2.0 Bifrost & Agent Router.
-- **Deployment Topology (v1)**: Single-replica stateless Helm `Deployment` (pure in-memory state; MCP overrides, sticky sessions and the map of Responses API state to targets reset on restart; `bbolt` or shared Redis state deferred to a future phase if ever needed).
+- **Deployment Topology (v1)**: Single-replica stateless Helm `Deployment` (pure in-memory state; MCP overrides, sticky sessions, the map of Responses API state to targets, and the Gemini thought signatures and encrypted reasoning remembered by tool call reset on restart; `bbolt` or shared Redis state deferred to a future phase if ever needed).
 - **Mandatory `<provider>/` prefix** across all providers (including OpenRouter: `openrouter/qwen/qwen3.8-27b`).
 - **Top-level `routing.catch_all`** fires only when no rule matched AND the requested model is not an explicitly known model.
 - **`local_fallback` + fail-closed**: Supported on both simple routes and complex classifiers (must reference a `local: true` provider); when `:local-only` leaves no healthy local target/classifier, fail closed.
