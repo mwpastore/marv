@@ -75,8 +75,10 @@ Served on the admin listener at `/metrics` (unauthenticated, so keep that listen
 | `marv_response_state_evictions_total` | | Entries dropped from that map before they expired because it was full; raise `responses_state.max_entries` if it keeps growing |
 | `marv_response_state_pinned_requests_total` | `state_pin` (`key`, `target`, `target+key`) | Requests steered by known Responses API state, including ones then refused or blocked before reaching an upstream |
 | `marv_response_state_refused_requests_total` | `reason` (`unknown`, `not_routed`, `item_reference`) | Requests for a virtual model refused with `400` because marv cannot route to the Responses API state they continue ([responses-api.md](responses-api.md)) |
-| `marv_store_errors_total` | `store` (`sessions`, `response_states`), `op` (`read`, `write`, `delete`) | Failed calls to a store's durable backend. Absent while stores are in memory only, which is all marv can be configured for today |
-| `marv_store_queue_dropped_total` | `store` | Writes to the backend that were given up: failed for good, too many waiting, or shutdown. Absent likewise |
+| `marv_store_errors_total` | `store` (`sessions`, `response_states`, `control`), `op` (`read`, `write`, `delete`) | Failed calls to a store's durable backend; `control` is the control plane's state, where `write` covers changes (refused when they cannot be saved) and audit entries of what changed nothing, and `delete` is pruning. Absent while stores are in memory only, which is all marv can be configured for today |
+| `marv_store_queue_dropped_total` | `store` | Background writes to the backend that were given up: failed for good, too many waiting, or shutdown. For `control` those are audit entries that changed no state, and pruning. Absent likewise |
+| `marv_control_conflicts_total` | — | Control-plane changes refused because another process had written to the same database. Absent likewise |
+| `marv_overrides_dropped_total` | `reason` (`expired`, `invalid`) | Stored route overrides not put back into force when state was loaded. Absent likewise |
 | `marv_declared_dialect_unsupported_total` | | Upstream `404`/`405` to a declared non-primary dialect ([dialects.md](dialects.md)) |
 | `marv_count_tokens_total` | `source`, `reason` | `count_tokens` requests, which are otherwise kept out of the request series ([dialects.md](dialects.md#token-counting)) |
 | `marv_otlp_spans_total` | `outcome` (`exported`, `rejected`, `failed`, `dropped`) | OTLP span accounting |

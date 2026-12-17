@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mwpastore/marv/internal/config"
@@ -22,12 +23,12 @@ import (
 //
 // Expiry is the exception: an override past its deadline goes from memory at once, whether
 // or not the backend can be written, and its version follows once that is saved. The stored
-// row does no harm meanwhile, since it carries its deadline.
+// row does no harm meanwhile, since it carries its deadline. Overrides that are dropped when
+// state is loaded, since they do not fit the config, work the same way. See restore.go.
 
 const (
-	defaultWriteTimeout = 2 * time.Second
-	minSaveRetry        = time.Second
-	maxSaveRetry        = time.Minute
+	minSettleRetry = time.Second
+	maxSettleRetry = time.Minute
 )
 
 var (
@@ -35,8 +36,8 @@ var (
 	ErrBackendUnavailable = errors.New("control-plane state could not be saved")
 	// ErrBackendOutcomeUnknown means a change was not applied, but may have been saved.
 	ErrBackendOutcomeUnknown = errors.New("control-plane change was not applied, and whether it was saved is unknown")
-	// ErrBackendConflict means another process writes to the same backend. Unlike after
-	// ErrVersionConflict, reading the state again and retrying does not help.
+	// ErrBackendConflict means another process wrote to the same backend, so the change was
+	// not applied. What that process wrote is loaded and put into force.
 	ErrBackendConflict = errors.New("another marv instance wrote to the same control-plane state")
 )
 
@@ -53,14 +54,14 @@ type change struct {
 	drainRemove []string
 }
 
-// begin starts a mutation: it takes both locks, deals with overrides that have expired, and
+// begin starts a mutation: it takes both locks, settles what is open (see settleLocked), and
 // checks the caller's expected version. After an error the locks are not held; otherwise the
 // caller must call m.end.
 func (m *Manager) begin(ctx context.Context, expectedVersion uint64) error {
 	m.persistMu.Lock()
 	m.mu.Lock()
 	m.expireLocked()
-	if err := m.saveExpiryLocked(ctx); err != nil {
+	if err := m.settleLocked(ctx); err != nil {
 		m.end()
 		return err
 	}
@@ -78,7 +79,8 @@ func (m *Manager) end() {
 }
 
 // commitLocked saves and applies c under the next version. Both locks are held, and m.mu is
-// released while the backend writes. After an error nothing has been applied.
+// released while the backend writes. After an error c has not been applied; but after
+// ErrBackendConflict, what another process stored may have been.
 func (m *Manager) commitLocked(ctx context.Context, c change) error {
 	inForce := c.overrides
 	if inForce == nil {
@@ -100,6 +102,7 @@ func (m *Manager) commitLocked(ctx context.Context, c change) error {
 		})
 		if err != nil {
 			m.logger.Error("control-plane change not applied", "action", c.action, "detail", c.detail, "error", err)
+			m.recoverLocked(ctx, err)
 			return err
 		}
 		m.savedVersion = next
@@ -126,12 +129,12 @@ func (m *Manager) commitLocked(ctx context.Context, c change) error {
 // applyOverridesLocked puts a committed set into force, less what expired while it was being
 // saved.
 func (m *Manager) applyOverridesLocked(set map[string]RouteOverride, prepared *router.PreparedConfig) {
-	m.expiryUnsaved = false
+	m.unsaved = nil
 	if live := unexpired(set, m.now()); len(live) < len(set) {
 		if p, err := m.prepare(live); err == nil {
 			set, prepared = live, p
-			m.expiryUnsaved = true
-			m.retrySaveLocked(0)
+			m.unsaved = &unsaved{"override_expired", expiredDetail}
+			m.settleLaterLocked(0)
 		}
 	}
 	m.expiryBlocked = false
@@ -173,13 +176,7 @@ func (m *Manager) saveUnlocked(ctx context.Context, c store.ControlCommit) error
 func (m *Manager) save(ctx context.Context, c store.ControlCommit) error {
 	// A caller who goes away does not leave a commit half done.
 	ctx = context.WithoutCancel(ctx)
-	try := func(do func(context.Context) error) error {
-		ctx, cancel := context.WithTimeout(ctx, m.writeTimeout)
-		defer cancel()
-		return do(ctx)
-	}
-
-	err := try(func(ctx context.Context) error { return m.backend.Commit(ctx, c) })
+	err := m.backend.Commit(ctx, c)
 	if err == nil {
 		return nil
 	}
@@ -187,12 +184,7 @@ func (m *Manager) save(ctx context.Context, c store.ControlCommit) error {
 		return fmt.Errorf("%w: %w", ErrBackendConflict, err)
 	}
 	// It may have been stored all the same.
-	var version uint64
-	var id string
-	readErr := try(func(ctx context.Context) (err error) {
-		version, id, err = m.backend.ReadVersion(ctx)
-		return err
-	})
+	version, id, readErr := m.backend.ReadVersion(ctx)
 	switch {
 	case readErr != nil:
 		return fmt.Errorf("%w: %w; reading back: %w", ErrBackendOutcomeUnknown, err, readErr)
@@ -211,11 +203,11 @@ func (m *Manager) expire() {
 	m.expireLocked()
 	m.scheduleExpiryLocked()
 	m.mu.Unlock()
-	m.saveExpiry()
+	m.settle()
 }
 
 // expireLocked takes expired overrides out of force. The version stays as it is until
-// saveExpiryLocked.
+// settleLocked.
 func (m *Manager) expireLocked() {
 	current := m.overrides.Load()
 	live := unexpired(current, m.now())
@@ -233,51 +225,77 @@ func (m *Manager) expireLocked() {
 		return
 	}
 	m.expiryBlocked = false
-	m.expiryUnsaved = true
+	if m.unsaved == nil {
+		m.unsaved = &unsaved{"override_expired", expiredDetail}
+	} else if !strings.Contains(m.unsaved.detail, expiredDetail) {
+		m.unsaved.detail += "; " + expiredDetail
+	}
 	m.publishLocked(live, prepared)
 }
 
-// saveExpiry commits an expiry that has been applied but not saved.
-func (m *Manager) saveExpiry() {
+// unsaved is what happened to the overrides in force that the backend does not know yet, as
+// the audit entry will tell it.
+type unsaved struct{ action, detail string }
+
+const expiredDetail = "reverted expired route override(s)"
+
+// settle does what settleLocked does, from a timer.
+func (m *Manager) settle() {
 	m.persistMu.Lock()
 	m.mu.Lock()
 	defer m.end()
-	_ = m.saveExpiryLocked(context.Background()) // logged, and tried again
+	_ = m.settleLocked(context.Background()) // logged, and tried again
 }
 
-// saveExpiryLocked is saveExpiry with both locks held. If it fails it is tried again later.
-func (m *Manager) saveExpiryLocked(ctx context.Context) error {
-	if !m.expiryUnsaved {
+// settleLocked brings memory and the backend together where they have parted: it loads what
+// is stored if that may have changed behind our back, and commits overrides that went out of
+// force without a commit. Both locks are held. If it fails it is tried again later.
+func (m *Manager) settleLocked(ctx context.Context) error {
+	if !m.mustReload && m.unsaved == nil {
+		m.settleRetry = 0
+		return nil
+	}
+	err := m.settleOnceLocked(ctx)
+	if err != nil {
+		m.settleRetry = min(max(2*m.settleRetry, minSettleRetry), maxSettleRetry)
+		m.settleLaterLocked(m.settleRetry)
+		return err
+	}
+	m.settleRetry = 0
+	return nil
+}
+
+func (m *Manager) settleOnceLocked(ctx context.Context) error {
+	if m.mustReload {
+		if err := m.reloadLocked(ctx); err != nil {
+			return err
+		}
+	}
+	if m.unsaved == nil {
 		return nil
 	}
 	set := m.overrides.Load()
 	prepared, err := m.prepare(set)
-	if err == nil {
-		err = m.commitLocked(ctx, change{
-			actor: "system", action: "override_expired",
-			detail:    fmt.Sprintf("reverted expired route override(s) -> version=%d", m.version+1),
-			overrides: set, prepared: prepared,
-		})
-	}
 	if err != nil {
-		m.saveRetry = min(max(2*m.saveRetry, minSaveRetry), maxSaveRetry)
-		m.retrySaveLocked(m.saveRetry)
 		return err
 	}
-	m.saveRetry = 0
-	return nil
+	return m.commitLocked(ctx, change{
+		actor: "system", action: m.unsaved.action,
+		detail:    fmt.Sprintf("%s -> version=%d", m.unsaved.detail, m.version+1),
+		overrides: set, prepared: prepared,
+	})
 }
 
-// retrySaveLocked runs saveExpiry after a delay, unless that is already due.
-func (m *Manager) retrySaveLocked(delay time.Duration) {
-	if m.saveTimer != nil {
+// settleLaterLocked runs settle after a delay, unless that is already due.
+func (m *Manager) settleLaterLocked(delay time.Duration) {
+	if m.settleTimer != nil {
 		return
 	}
-	m.saveTimer = time.AfterFunc(delay, func() {
+	m.settleTimer = time.AfterFunc(delay, func() {
 		m.mu.Lock()
-		m.saveTimer = nil
+		m.settleTimer = nil
 		m.mu.Unlock()
-		m.saveExpiry()
+		m.settle()
 	})
 }
 
@@ -333,10 +351,29 @@ func (m *Manager) auditEntry(version uint64, actor, claimedActor, action, detail
 	}
 }
 
-// noteLocked audits something that changed no state: a dry run, a probe, a drain that was
-// not there to remove.
+// noteLocked audits something that changed no state: a dry run, a rejected change, a probe,
+// a drain that was not there to remove. The backend gets it in the background.
 func (m *Manager) noteLocked(actor, claimedActor, action, detail string, dryRun bool) {
-	m.recordAuditLocked(m.auditEntry(m.version, actor, claimedActor, action, detail, dryRun))
+	entry := m.auditEntry(m.version, actor, claimedActor, action, detail, dryRun)
+	m.recordAuditLocked(entry)
+	if m.backend != nil {
+		m.backend.AppendAudit(entry)
+	}
+}
+
+// noteRejected audits a mutation that failed with err, if that is not nil. No lock is held.
+func (m *Manager) noteRejected(err error, actor, claimedActor, action, detail string, dryRun bool) {
+	if err == nil {
+		return
+	}
+	// Neither what was asked for nor the error is checked for length.
+	const limit = 500
+	if detail = fmt.Sprintf("rejected: %v; %s", err, detail); len(detail) > limit {
+		detail = strings.ToValidUTF8(detail[:limit], "") + "..."
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.noteLocked(actor, claimedActor, action, detail, dryRun)
 }
 
 func (m *Manager) recordAuditLocked(entry AuditEntry) {

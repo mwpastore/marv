@@ -18,6 +18,7 @@ import (
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/router"
+	"github.com/mwpastore/marv/internal/store"
 	"github.com/mwpastore/marv/internal/telemetry"
 )
 
@@ -45,6 +46,16 @@ func setupTestControlWith(t *testing.T, mutate func(*config.Config)) (*Manager, 
 	cfg.ControlPlane.RestEnabled = boolPtr(true)
 	cfg.ControlPlane.MCPEnabled = boolPtr(true)
 
+	mgr, rt, tel, err := startControl(t, cfg, store.NewMemory(0, 0, 0, 0))
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	return mgr, rt, cfg, tel
+}
+
+// startControl starts a control plane on st, as a fresh process would.
+func startControl(t *testing.T, cfg *config.Config, st *store.Store) (*Manager, *router.Router, *telemetry.Collector, error) {
+	t.Helper()
 	cat, err := catalog.New(cfg, nil)
 	if err != nil {
 		t.Fatalf("new catalog: %v", err)
@@ -52,16 +63,13 @@ func setupTestControlWith(t *testing.T, mutate func(*config.Config)) (*Manager, 
 	for _, ref := range cfg.ReferencedRealModels() {
 		cat.SetModelHealthForTest(ref.String(), catalog.StatusHealthy, nil)
 	}
-	rt, err := router.New(cfg, cat, nil)
+	rt, err := router.NewWithStore(cfg, cat, nil, st)
 	if err != nil {
 		t.Fatalf("new router: %v", err)
 	}
 	tel := telemetry.New(cfg.Telemetry, nil)
 	mgr, err := NewManager(cfg, rt, cat, tel)
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	return mgr, rt, cfg, tel
+	return mgr, rt, tel, err
 }
 
 func TestManagerMutationsCycleRejectionCASAndRollback(t *testing.T) {
