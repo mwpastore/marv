@@ -219,7 +219,7 @@ const (
 const (
 	StateRefusalUnknown       = "unknown"        // marv does not know which target holds the state
 	StateRefusalNotRouted     = "not_routed"     // it does, but the requested virtual model does not route to that target
-	StateRefusalItemReference = "item_reference" // the state is named only by an item_reference, which marv does not track
+	StateRefusalItemReference = "item_reference" // the state is named only by item_reference, and marv knows none of the items
 )
 
 type Collector struct {
@@ -309,7 +309,7 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 	// reason takes only the StateRefusal* values, likewise.
 	stateRefused := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "marv_response_state_refused_requests_total",
-		Help: "Responses API requests for a virtual model refused with 400 because they continue upstream-held state marv cannot route to, by reason: unknown (marv does not know which target holds it: created elsewhere, expired, evicted or from before a restart), not_routed (the virtual model is not configured to route to the target holding it) or item_reference (named only by an item_reference, which marv does not track).",
+		Help: "Responses API requests for a virtual model refused with 400 because they continue upstream-held state marv cannot route to, by reason: unknown (marv does not know which target holds it: created elsewhere, expired, evicted or from before a restart), not_routed (the virtual model is not configured to route to the target holding it) or item_reference (named only by item_reference, and marv knows none of the items).",
 	}, []string{"reason"})
 
 	otlpSpans := prometheus.NewCounterVec(prometheus.CounterOpts{

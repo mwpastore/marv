@@ -53,7 +53,7 @@ func newStateUpstream(t *testing.T, name string) *stateUpstream {
 		}
 		raw, _ := io.ReadAll(r.Body)
 		var req struct {
-			Input              string          `json:"input"`
+			Input              json.RawMessage `json:"input"`
 			PreviousResponseID string          `json:"previous_response_id"`
 			Conversation       json.RawMessage `json:"conversation"`
 			Stream             bool            `json:"stream"`
@@ -73,8 +73,19 @@ func newStateUpstream(t *testing.T, name string) *stateUpstream {
 				conv = obj.ID
 			}
 		}
+		input := ""
+		var items []struct{ Type, ID string }
+		if json.Unmarshal(req.Input, &input) != nil {
+			_ = json.Unmarshal(req.Input, &items)
+		}
+		named := []string{req.PreviousResponseID, conv}
+		for _, item := range items {
+			if item.Type == "item_reference" {
+				named = append(named, item.ID)
+			}
+		}
 		missing := ""
-		for _, id := range []string{req.PreviousResponseID, conv} {
+		for _, id := range named {
 			if id != "" && u.owner[id] != key {
 				missing = id
 			}
@@ -82,9 +93,20 @@ func newStateUpstream(t *testing.T, name string) *stateUpstream {
 		stored := req.Store == nil || *req.Store
 		u.nextID++
 		id := fmt.Sprintf("resp_%s_%d", u.name, u.nextID)
-		failed := req.Input == "fail"
+		failed := input == "fail"
+		// A tool turn ends with two calls for the client; any other with a message.
+		n := fmt.Sprintf("%s_%d", u.name, u.nextID)
+		output := fmt.Sprintf(`{"type":"reasoning","id":"rs_%s","summary":[]},{"type":"message","id":"msg_%s","role":"assistant","content":[{"type":"output_text","text":"from-%s"}]}`, n, n, u.name)
+		itemIDs := []string{"rs_" + n, "msg_" + n}
+		if input == "tool" {
+			output = fmt.Sprintf(`{"type":"reasoning","id":"rs_%s","summary":[]},{"type":"function_call","id":"fc_%s_a","call_id":"a","name":"f","arguments":"{}"},{"type":"function_call","id":"fc_%s_b","call_id":"b","name":"f","arguments":"{}"}`, n, n, n)
+			itemIDs = []string{"rs_" + n, "fc_" + n + "_a", "fc_" + n + "_b"}
+		}
 		if missing == "" && stored && !failed && !u.down.Load() && u.limited.Load() != key {
 			u.owner[id] = key
+			for _, item := range itemIDs {
+				u.owner[item] = key
+			}
 		}
 		u.mu.Unlock()
 
@@ -113,12 +135,14 @@ func newStateUpstream(t *testing.T, name string) *stateUpstream {
 			status = "failed"
 		}
 		obj := func(status string, withUsage bool) string {
-			usage := ""
-			if withUsage {
+			usage, output := "", output
+			if !withUsage {
+				output = "" // not generated yet
+			} else {
 				usage = fmt.Sprintf(`,"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":%d}`, u.tokens.Load())
 			}
-			return fmt.Sprintf(`{"id":%q,"object":"response","model":"m","status":%q,"store":%v,"conversation":%s,"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"from-%s"}]}]%s}`,
-				id, status, stored, convJSON, u.name, usage)
+			return fmt.Sprintf(`{"id":%q,"object":"response","model":"m","status":%q,"store":%v,"conversation":%s,"output":[%s]%s}`,
+				id, status, stored, convJSON, output, usage)
 		}
 		if !req.Stream {
 			_, _ = w.Write([]byte(obj(status, true)))
@@ -354,7 +378,7 @@ func TestResponsesStateUnknownIsHandledAsBefore(t *testing.T) {
 		{`"input":"hi","previous_response_id":"resp_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
 		{`"input":"hi","conversation":"conv_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
 		// Named only by an item_reference, the client is told how to do without.
-		{`"input":[{"type":"item_reference","id":"msg_1"}]}`, "set store: false", telemetry.StateRefusalItemReference},
+		{`"input":[{"type":"item_reference","id":"msg_1"}]}`, "Set store: false", telemetry.StateRefusalItemReference},
 		{`"input":[{"type":"item_reference","id":"msg_1"}],"previous_response_id":"resp_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
 		{`"input":[{"type":"item_reference","id":"msg_1"}],"conversation":"conv_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
 	} {

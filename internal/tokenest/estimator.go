@@ -45,6 +45,10 @@ type Inspection struct {
 	Responses ResponsesFeatures
 }
 
+// MaxItemReferences bounds ResponsesFeatures.ItemReferences. A client that resends a
+// conversation may name hundreds, and the last ones say best where it is held.
+const MaxItemReferences = 16
+
 // ResponsesFeatures describes OpenAI Responses API request properties that change how the
 // request may be routed. All are detected by request shape, so they are also set (and
 // ignored) for bodies sent to other endpoints.
@@ -56,6 +60,8 @@ type ResponsesFeatures struct {
 	Stateful bool
 	// ItemReference is set when input names a stored item by an item_reference.
 	ItemReference bool
+	// ItemReferences are the IDs of the last MaxItemReferences items so named, in order.
+	ItemReferences []string
 	// PreviousResponseID and ConversationID are the stored response and conversation
 	// the request continues, "" when it names none. (`conversation` may be the ID
 	// itself or an object carrying it.)
@@ -217,9 +223,13 @@ func (e *Estimator) InspectBody(body []byte) (Inspection, error) {
 			var items []json.RawMessage
 			if json.Unmarshal(rawInput, &items) == nil {
 				for _, itemRaw := range items {
-					if isItemReference(itemRaw) {
+					if id, ok := itemReference(itemRaw); ok {
 						ins.Responses.Stateful = true
 						ins.Responses.ItemReference = true
+						if id != "" {
+							refs := append(ins.Responses.ItemReferences, id)
+							ins.Responses.ItemReferences = refs[max(0, len(refs)-MaxItemReferences):]
+						}
 					}
 					toks, imgs, role, turnText := e.inspectMessageOrItem(itemRaw)
 					estTokens += toks
@@ -620,15 +630,19 @@ func jsonStringOrID(raw json.RawMessage) string {
 	return ""
 }
 
-// isItemReference reports whether a Responses input item is an `item_reference`, which
-// points at an item stored by the upstream.
-func isItemReference(raw json.RawMessage) bool {
+// itemReference reports whether a Responses input item is an `item_reference`, which
+// points at an item stored by the upstream, and returns the ID it names, if any.
+func itemReference(raw json.RawMessage) (id string, ok bool) {
 	item := jsonObject(raw)
 	if item == nil {
-		return false
+		return "", false
 	}
 	var typ string
-	return json.Unmarshal(item["type"], &typ) == nil && typ == "item_reference"
+	if json.Unmarshal(item["type"], &typ) != nil || typ != "item_reference" {
+		return "", false
+	}
+	_ = json.Unmarshal(item["id"], &id)
+	return strings.TrimSpace(id), true
 }
 
 // networkHostedTools returns the hosted tool types in tools that make the upstream itself

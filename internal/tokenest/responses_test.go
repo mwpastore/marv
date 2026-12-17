@@ -407,3 +407,21 @@ func TestInspectBodyCountsSystemOneInput(t *testing.T) {
 		t.Fatalf("`state` on a chat body changed the estimate: %d vs %d", a, b)
 	}
 }
+
+func TestItemReferences(t *testing.T) {
+	est := New()
+	item := func(i int) string { return fmt.Sprintf(`{"type":"item_reference","id":" msg_%d "}`, i) }
+	ins, err := est.InspectBody([]byte(`{"model":"m","input":[` + item(1) + `,{"role":"user","content":"x"},{"type":"item_reference"},{"type":"message","id":"msg_x","role":"user","content":"y"},` + item(2) + `]}`))
+	if err != nil || !ins.Responses.ItemReference || !slices.Equal(ins.Responses.ItemReferences, []string{"msg_1", "msg_2"}) {
+		t.Fatalf("%v %+v", err, ins.Responses)
+	}
+	var all []string
+	for i := range 100 {
+		all = append(all, item(i))
+	}
+	ins, err = est.InspectBody([]byte(`{"model":"m","input":[` + strings.Join(all, ",") + `]}`))
+	got := ins.Responses.ItemReferences
+	if err != nil || len(got) != MaxItemReferences || got[0] != fmt.Sprintf("msg_%d", 100-MaxItemReferences) || got[len(got)-1] != "msg_99" {
+		t.Fatalf("%v %v", err, got)
+	}
+}
