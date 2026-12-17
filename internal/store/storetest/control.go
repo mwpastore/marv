@@ -180,6 +180,51 @@ func ControlBackend(t *testing.T, newBackend func(*testing.T) store.ControlBacke
 		}
 	})
 
+	// The control plane starts at version 1, which it does not commit.
+	t.Run("the version can skip", func(t *testing.T) {
+		b := newBackend(t)
+		expected := uint64(0)
+		for _, v := range []uint64{2, 3, 7} {
+			c := commit(v, nil)
+			c.ExpectedVersion = expected
+			mustCommit(t, b, c)
+			if got, _, err := b.ReadVersion(ctx); got != v || err != nil {
+				t.Fatalf("ReadVersion = %d (%v), want %d", got, err, v)
+			}
+			if st := load(t, b); st.Version != v || st.History[len(st.History)-1].Version != v {
+				t.Fatalf("loaded version %d with history %+v, want %d", st.Version, st.History, v)
+			}
+			expected = v
+		}
+	})
+
+	t.Run("expired overrides are loaded", func(t *testing.T) {
+		b := newBackend(t)
+		o := override("p/a")
+		o.ExpiresAt = now.Add(-time.Hour)
+		c := commit(1, map[string]store.RouteOverride{"virtual/m#big": o})
+		c.ReplaceOverrides = true
+		mustCommit(t, b, c)
+		if st := load(t, b); len(st.Overrides) != 1 {
+			t.Fatalf("overrides = %+v, want the expired one", st.Overrides)
+		}
+	})
+
+	t.Run("drains are removed by exact target", func(t *testing.T) {
+		b := newBackend(t)
+		for i, target := range []string{"p", "p/m", "pq"} {
+			c := commit(uint64(i+1), nil)
+			c.DrainSave = &store.DrainEntry{Target: target, CreatedAt: now}
+			mustCommit(t, b, c)
+		}
+		c := commit(4, nil)
+		c.DrainRemove = []string{"p"}
+		mustCommit(t, b, c)
+		if st := load(t, b); len(st.Drains) != 2 || st.Drains[0].Target != "p/m" || st.Drains[1].Target != "pq" {
+			t.Fatalf("drains = %+v, want p/m and pq", st.Drains)
+		}
+	})
+
 	t.Run("drains", func(t *testing.T) {
 		b := newBackend(t)
 		drain := func(target, reason string, ttl time.Duration) *store.DrainEntry {

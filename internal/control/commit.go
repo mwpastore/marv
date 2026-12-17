@@ -33,6 +33,8 @@ const (
 var (
 	// ErrBackendUnavailable means a change could not be saved, and was not applied.
 	ErrBackendUnavailable = errors.New("control-plane state could not be saved")
+	// ErrBackendOutcomeUnknown means a change was not applied, but may have been saved.
+	ErrBackendOutcomeUnknown = errors.New("control-plane change was not applied, and whether it was saved is unknown")
 	// ErrBackendConflict means another process writes to the same backend. Unlike after
 	// ErrVersionConflict, reading the state again and retrying does not help.
 	ErrBackendConflict = errors.New("another marv instance wrote to the same control-plane state")
@@ -97,7 +99,7 @@ func (m *Manager) commitLocked(ctx context.Context, c change) error {
 			DrainRemove:      c.drainRemove,
 		})
 		if err != nil {
-			m.logger.Error("control-plane change not saved, and not applied", "action", c.action, "detail", c.detail, "error", err)
+			m.logger.Error("control-plane change not applied", "action", c.action, "detail", c.detail, "error", err)
 			return err
 		}
 		m.savedVersion = next
@@ -193,7 +195,7 @@ func (m *Manager) save(ctx context.Context, c store.ControlCommit) error {
 	})
 	switch {
 	case readErr != nil:
-		return fmt.Errorf("%w (and whether it was is unknown: %w): %w", ErrBackendUnavailable, readErr, err)
+		return fmt.Errorf("%w: %w; reading back: %w", ErrBackendOutcomeUnknown, err, readErr)
 	case version == c.History.Version && id == c.ID:
 		return nil
 	case version == c.ExpectedVersion:

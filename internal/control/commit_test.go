@@ -9,13 +9,16 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mwpastore/marv/internal/catalog"
+	"github.com/mwpastore/marv/internal/config"
 	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/store"
 	"github.com/mwpastore/marv/internal/store/storetest"
+	"github.com/mwpastore/marv/internal/telemetry"
 )
 
 const (
@@ -157,7 +160,11 @@ func TestFailedSaveChangesNothing(t *testing.T) {
 		"unknown": {func(b *storetest.FaultyControl) {
 			b.OnCommit.Set(boom, 0, false)
 			b.OnRead.Set(boom, 0, false)
-		}, ErrBackendUnavailable},
+		}, ErrBackendOutcomeUnknown},
+		"unknown, hanging": {func(b *storetest.FaultyControl) {
+			b.OnCommit.Set(boom, 0, false)
+			b.OnRead.Set(nil, 0, true)
+		}, ErrBackendOutcomeUnknown},
 		"conflict": {func(b *storetest.FaultyControl) { otherInstance(b) }, ErrBackendConflict},
 		// The other instance's commit has the version this one tried to write.
 		"conflict behind an error": {func(b *storetest.FaultyControl) {
@@ -309,13 +316,20 @@ func TestStateChangesNothing(t *testing.T) {
 
 func TestExpiryDoesNotWaitForBackend(t *testing.T) {
 	mgr, b := setupPersisted(t)
-	if err := retarget(mgr, fastOther, "50ms"); err != nil {
+	clk := fakeClock(mgr)
+	if err := retarget(mgr, fastOther, "5m"); err != nil {
 		t.Fatal(err)
 	}
 	version := mgr.State().Version
 	b.OnCommit.Set(errors.New("down"), 0, false)
-	waitFor(t, "the override to expire", func() bool { return fastTarget(mgr) == fastStartup })
-	waitFor(t, "an attempt to save that", func() bool { return b.OnCommit.Calls() > 1 })
+	clk.advance(6 * time.Minute)
+	mgr.expire()
+	if fastTarget(mgr) != fastStartup {
+		t.Fatal("the override is still in force")
+	}
+	if time.Sleep(200 * time.Millisecond); b.OnCommit.Calls() != 2 {
+		t.Fatalf("%d commits so far, want the override's and one failed try", b.OnCommit.Calls())
+	}
 	if v := mgr.State().Version; v != version {
 		t.Fatalf("version = %d before the expiry was saved, want %d", v, version)
 	}
@@ -324,6 +338,155 @@ func TestExpiryDoesNotWaitForBackend(t *testing.T) {
 	checkSaved(t, mgr)
 	if e := mgr.AuditLog(1)[0]; e.Action != "override_expired" || e.Version != version+1 {
 		t.Fatalf("last audit entry = %+v", e)
+	}
+}
+
+func TestExpiryRetriesBackOff(t *testing.T) {
+	mgr, b := setupPersisted(t)
+	clk := fakeClock(mgr)
+	if err := retarget(mgr, fastOther, "5m"); err != nil {
+		t.Fatal(err)
+	}
+	b.OnCommit.Set(errors.New("down"), 0, false)
+	clk.advance(6 * time.Minute)
+	mgr.expire()
+	timer := func() *time.Timer {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		return mgr.saveTimer
+	}
+	first := timer()
+	var got []time.Duration
+	for range 8 {
+		mgr.mu.Lock()
+		got = append(got, mgr.saveRetry)
+		mgr.mu.Unlock()
+		mgr.saveExpiry()
+	}
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, time.Minute, time.Minute}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("delays = %v, want %v", got, want)
+	}
+	if timer() != first {
+		t.Fatal("a retry was scheduled while one was due")
+	}
+}
+
+// Nothing is committed on top of an expiry that could not be saved.
+func TestMutationFailsWhilePendingExpiryCannotBeSaved(t *testing.T) {
+	mgr, b := setupPersisted(t)
+	clk := fakeClock(mgr)
+	if err := retarget(mgr, fastOther, "5m"); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(6 * time.Minute)
+	b.OnCommit.Set(errors.New("down"), 0, false)
+	calls := b.OnCommit.Calls()
+	if _, _, err := mgr.Drain(context.Background(), DrainRequest{Target: "openai"}, "test", ""); !errors.Is(err, ErrBackendUnavailable) {
+		t.Fatalf("err = %v, want ErrBackendUnavailable", err)
+	}
+	if n := b.OnCommit.Calls() - calls; n != 1 || len(mgr.State().Drains) != 0 {
+		t.Fatalf("%d commits tried, drains = %+v; want only the expiry's, and none", n, mgr.State().Drains)
+	}
+}
+
+func TestUndrainOfAbsentTargetCommitsNothing(t *testing.T) {
+	mgr, b := setupPersisted(t)
+	before := liveState(mgr)
+	removed, _, err := mgr.Undrain(context.Background(), DrainRequest{Target: "openai"}, "test", "")
+	if removed || err != nil {
+		t.Fatalf("removed = %v, err = %v", removed, err)
+	}
+	after := liveState(mgr)
+	if after.State.Version != before.State.Version || len(after.History) != len(before.History) || b.OnCommit.Calls() != 0 {
+		t.Fatalf("it made a version: %+v", after)
+	}
+	if len(after.Audit) != 1 || after.Audit[0].Action != "undrain_target" {
+		t.Fatalf("audit = %+v, want one entry", after.Audit)
+	}
+}
+
+// Two instances that write the same version must be able to tell their commits apart.
+func TestCommitIDsAreUnique(t *testing.T) {
+	ids := map[string]bool{}
+	for range 2 {
+		mgr, b := setupPersisted(t)
+		if err := retarget(mgr, fastOther, ""); err != nil {
+			t.Fatal(err)
+		}
+		_, id, _ := b.ReadVersion(context.Background())
+		ids[id] = true
+	}
+	if len(ids) != 2 {
+		t.Fatalf("IDs = %v", ids)
+	}
+}
+
+// A change that lands while UpdateRoute asks the upstream about its target is kept.
+func TestUpdateRouteKeepsChangeMadeDuringVerification(t *testing.T) {
+	var block atomic.Bool
+	asked, answer := make(chan struct{}), make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if block.CompareAndSwap(true, false) {
+			close(asked)
+			<-answer
+			_, _ = w.Write([]byte(`{"data":[{"id":"m1"},{"id":"other"}]}`)) // loaded since startup
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	defer up.Close()
+	cfg, err := config.Load([]byte(`
+version: 2
+server: {allow_anonymous: true, admin_key: secret-key}
+control_plane: {rest_enabled: true}
+providers:
+  cloud:
+    endpoint: {dialects: [openai], base_url: `+up.URL+`}
+    local: false
+    keys: ["k"]
+    passthrough: ["m1"]
+virtual_providers:
+  virtual:
+    models:
+      s: {type: simple, route: {target: cloud/m1}}
+      t: {type: simple, route: {target: cloud/m1}}
+`), config.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(cfg, rt, cat, telemetry.New(cfg.Telemetry, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := func(vm, target string) error {
+		_, err := mgr.UpdateRoute(context.Background(), UpdateRouteRequest{VirtualModel: vm, Target: target}, "test", "")
+		return err
+	}
+	block.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- update("virtual/s", "cloud/other") }()
+	select {
+	case <-asked:
+	case err := <-done:
+		t.Fatalf("the upstream was not asked (err = %v)", err)
+	}
+	err = update("virtual/t", "cloud/m1")
+	close(answer)
+	if err := errors.Join(err, <-done); err != nil {
+		t.Fatal(err)
+	}
+	if st := mgr.State(); len(st.Overrides) != 2 {
+		t.Fatalf("overrides = %+v, want both", st.Overrides)
 	}
 }
 

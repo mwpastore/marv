@@ -27,10 +27,13 @@ type ControlBackend interface {
 	// Load returns what is stored. An empty backend holds version 0 and nothing else.
 	Load(ctx context.Context) (ControlState, error)
 	// Commit stores all of c, or nothing and returns an error: ErrCommitConflict if the
-	// stored version is not c.ExpectedVersion. After any other error it may have been stored
-	// all the same (the connection broke before the answer came); ReadVersion tells.
+	// stored version is not c.ExpectedVersion, also if a concurrent commit just changed it.
+	// After any other error it may have been stored all the same (the connection broke before
+	// the answer came), unless ctx was done from the start; ReadVersion tells. The stored
+	// version becomes c.History.Version, which need not be c.ExpectedVersion+1.
 	Commit(ctx context.Context, c ControlCommit) error
-	// ReadVersion returns the stored version and the ID of the commit that wrote it.
+	// ReadVersion returns the stored version and the ID of the commit that wrote it, or 0 and
+	// "" for an empty backend.
 	ReadVersion(ctx context.Context) (version uint64, commitID string, err error)
 }
 
@@ -47,7 +50,8 @@ type ControlCommit struct {
 	ReplaceOverrides bool
 	// DrainSave adds a drain or replaces the one on the same target.
 	DrainSave *DrainEntry
-	// DrainRemove lists targets whose drain goes. One that is not stored is not an error.
+	// DrainRemove lists the exact targets whose drain goes: removing a provider's leaves those
+	// on its models. One that is not stored is not an error.
 	DrainRemove []string
 }
 

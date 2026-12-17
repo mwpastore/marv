@@ -1091,8 +1091,10 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 		}, "test", ""); err != nil {
 			t.Fatalf("update route: %v", err)
 		}
-		time.Sleep(30 * time.Millisecond)
 		s := fx.dash.buildState()
+		for deadline := time.Now().Add(10 * time.Second); findVM(t, s, "virtual/fast").Route.Target != "vllm[iapetus]/qwen3.8-7b" && time.Now().Before(deadline); s = fx.dash.buildState() {
+			time.Sleep(time.Millisecond)
+		}
 		if len(s.Health.Overrides) != 0 {
 			t.Fatalf("expected expired override not listed, got %+v", s.Health.Overrides)
 		}

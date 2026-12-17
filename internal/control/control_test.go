@@ -445,12 +445,16 @@ providers:
 
 func TestControlPlaneDoesNotHoldMutexAcrossSlowUpstreamAndDrainHistory(t *testing.T) {
 	var slowModels atomic.Bool
+	var slowCalls atomic.Int32
 	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
 			if slowModels.Load() {
+				slowCalls.Add(1)
 				time.Sleep(350 * time.Millisecond)
+				w.Write([]byte(`{"data":[{"id":"m1"},{"id":"other"}]}`)) // loaded since startup
+				return
 			}
-			w.Write([]byte(`{"data":[{"id":"m1"},{"id":"other"}]}`))
+			w.Write([]byte(`{"data":[{"id":"m1"}]}`))
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -529,6 +533,9 @@ virtual_providers:
 
 	if err := <-done; err != nil {
 		t.Fatalf("slow dry-run UpdateRoute failed: %v", err)
+	}
+	if slowCalls.Load() == 0 {
+		t.Fatal("UpdateRoute never asked the slow upstream, so nothing was tested")
 	}
 
 	// Drain-bumped version MUST be recorded in rollback history so to_version succeeds.

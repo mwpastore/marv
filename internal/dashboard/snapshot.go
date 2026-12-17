@@ -17,9 +17,8 @@ import (
 // The router snapshot config is the EFFECTIVE config (base config + any live
 // control-plane overrides), which is exactly what requests route against.
 func (d *Dashboard) buildState() *StateView {
-	// Query control.State() BEFORE router.Snapshot(): an override that expires in between is
-	// then listed though the routes no longer show it, rather than the reverse. State() hides
-	// expired overrides but does not revert them; a timer does, at their deadline. Reuse
+	// State() hides an override from its deadline on, and a timer reverts its route then. Around
+	// that instant the list and the routes below can disagree, either way round. Reuse
 	// State()'s breakers and drains instead of querying Breaker() twice.
 	var (
 		version        uint64

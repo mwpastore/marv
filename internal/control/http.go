@@ -220,7 +220,7 @@ func mutationStatus(err error) int {
 	switch {
 	case errors.Is(err, ErrVersionConflict):
 		return http.StatusConflict
-	case errors.Is(err, ErrBackendUnavailable), errors.Is(err, ErrBackendConflict):
+	case errors.Is(err, ErrBackendUnavailable), errors.Is(err, ErrBackendOutcomeUnknown), errors.Is(err, ErrBackendConflict):
 		return http.StatusServiceUnavailable
 	case errors.Is(err, ErrNotFound):
 		return http.StatusNotFound
