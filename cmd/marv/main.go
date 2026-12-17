@@ -89,6 +89,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("initialize control plane: %w", err)
 	}
+	tel.Registry().MustRegister(mgr)
 	srv := proxy.New(rt, cat, tel)
 	srv.SetControlManager(mgr)
 

@@ -54,11 +54,12 @@ type Manager struct {
 	logger    *slog.Logger
 	now       func() time.Time
 
-	// backend persists every change, or is nil: then state is in memory only. Nothing sets it
-	// yet but tests, with one that is empty: loading what is stored comes first.
-	backend      store.ControlBackend
-	writeTimeout time.Duration
-	savedVersion uint64 // what backend holds; written only under both locks
+	// backend persists every change, or is nil: then state is in memory only.
+	backend      *store.ControlLink
+	savedVersion uint64 // what backend holds, as far as we know; written only under both locks
+	mustReload   bool   // backend may hold something else (see reloadLocked)
+	conflicts    uint64
+	dropped      map[string]uint64 // overrides dropped when state was loaded, by reason
 
 	version   uint64              // the one authority; a router snapshot has the version it was published at
 	overrides store.OverrideStore // key: vmID + "#" + className; read and replaced only under mu
@@ -66,32 +67,44 @@ type Manager struct {
 	audit     []AuditEntry
 
 	expiryTimer   *time.Timer
-	expiryBlocked bool // expired overrides are still in force (see expireLocked)
-	expiryUnsaved bool // expired overrides were taken out of force, but not committed
-	saveTimer     *time.Timer
-	saveRetry     time.Duration
+	expiryBlocked bool     // expired overrides are still in force (see expireLocked)
+	unsaved       *unsaved // overrides went out of force without a commit so far
+	settleTimer   *time.Timer
+	settleRetry   time.Duration
 
 	probing sync.Mutex // held for the length of a capability probe; never acquired while holding mu
 }
 
+// NewManager builds the control plane of rt. If rt's store has a control backend, the state
+// saved there is put into force before NewManager returns, so call it before serving. It
+// fails if that state cannot be loaded: starting without the drains and overrides an
+// operator set would be worse than not starting. The caller may try again.
 func NewManager(baseCfg *config.Config, rt *router.Router, cat *catalog.Catalog, tel *telemetry.Collector) (*Manager, error) {
 	if baseCfg == nil {
 		return nil, errors.New("base config is required")
 	}
 	cloned := baseCfg.Clone()
 	v := rt.Snapshot().Version
-	return &Manager{
-		baseCfg:      cloned,
-		router:       rt,
-		catalog:      cat,
-		telemetry:    tel,
-		logger:       slog.Default(),
-		now:          time.Now,
-		writeTimeout: defaultWriteTimeout,
-		version:      v,
-		overrides:    rt.Store().Overrides,
-		history:      []store.VersionRecord{{Version: v, Overrides: make(map[string]RouteOverride)}},
-	}, nil
+	m := &Manager{
+		baseCfg:   cloned,
+		router:    rt,
+		catalog:   cat,
+		telemetry: tel,
+		logger:    slog.Default(),
+		now:       time.Now,
+		backend:   rt.Store().Control,
+		dropped:   map[string]uint64{dropExpired: 0, dropInvalid: 0},
+		version:   v,
+		overrides: rt.Store().Overrides,
+		history:   []store.VersionRecord{{Version: v, Overrides: make(map[string]RouteOverride)}},
+	}
+	if m.backend != nil {
+		if err := m.restore(); err != nil {
+			return nil, fmt.Errorf("restore control-plane state: %w", err)
+		}
+		m.prune()
+	}
+	return m, nil
 }
 
 // SetLogger attaches a structured logger for durable control-plane audit streaming.
@@ -420,14 +433,12 @@ func (m *Manager) Rollback(ctx context.Context, req RollbackRequest, actor, clai
 		return StateSnapshot{}, fmt.Errorf("must specify to_version>0 or reset_to_startup=true")
 	}
 
-	var targetOverrides map[string]RouteOverride
-	if req.ResetToStartup {
-		targetOverrides = make(map[string]RouteOverride)
-	} else {
+	var recorded map[string]RouteOverride
+	if !req.ResetToStartup {
 		found := false
 		for _, h := range m.history {
 			if h.Version == req.ToVersion {
-				targetOverrides = unexpired(h.Overrides, m.now())
+				recorded = unexpired(h.Overrides, m.now())
 				found = true
 				break
 			}
@@ -437,12 +448,16 @@ func (m *Manager) Rollback(ctx context.Context, req RollbackRequest, actor, clai
 		}
 	}
 
-	prepared, err := m.prepare(targetOverrides)
+	// A version from before a restart may have overrides that do not fit today's config.
+	targetOverrides, prepared, dropped, err := m.applicable(recorded)
 	if err != nil {
 		return StateSnapshot{}, fmt.Errorf("rollback: %w", err)
 	}
 
 	detail := fmt.Sprintf("to_version=%d reset=%v clear_drains=%v", req.ToVersion, req.ResetToStartup, req.ClearDrains)
+	if len(dropped) > 0 {
+		detail += " without " + describeDropped(dropped)
+	}
 	if req.DryRun {
 		m.noteLocked(actor, claimedActor, "rollback", detail+" (dry-run valid)", true)
 		return m.stateLocked(), nil

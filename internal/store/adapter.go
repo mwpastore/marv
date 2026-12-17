@@ -16,14 +16,17 @@ import (
 type Backends struct {
 	Sessions       SessionBackend
 	ResponseStates ResponseStateBackend
+	Control        ControlBackend
 }
 
 // AdapterOptions tune how a Store uses its backends. The zero value means the defaults.
 type AdapterOptions struct {
 	// ReadTimeout bounds reading Responses API state through on a memory miss (50ms).
 	ReadTimeout time.Duration
-	// WriteTimeout bounds each background write (2s).
+	// WriteTimeout bounds each write (2s).
 	WriteTimeout time.Duration
+	// LoadTimeout bounds loading the control plane's state (10s).
+	LoadTimeout time.Duration
 	// QueueSize bounds the writes waiting per store; the oldest is dropped (1024).
 	QueueSize int
 	// After FailureLimit failed reads in a row, reads leave the backend alone for Cooldown
@@ -41,6 +44,7 @@ func (o AdapterOptions) withDefaults() AdapterOptions {
 	}
 	def(&o.ReadTimeout, 50*time.Millisecond)
 	def(&o.WriteTimeout, 2*time.Second)
+	def(&o.LoadTimeout, 10*time.Second)
 	def(&o.Cooldown, 10*time.Second)
 	if o.QueueSize <= 0 {
 		o.QueueSize = 1024
@@ -52,8 +56,9 @@ func (o AdapterOptions) withDefaults() AdapterOptions {
 }
 
 // WithBackends returns a copy of s whose sessions and Responses API state are also written
-// to the given backends. A nil backend leaves that store purely in memory, as it is. Call
-// Close to write out what is queued.
+// to the given backends, and whose control plane loads and saves its state in one. A nil
+// backend leaves that state purely in memory, as it is. Call Close to write out what is
+// queued.
 func (s *Store) WithBackends(b Backends, opts AdapterOptions) *Store {
 	out := *s
 	if b.Sessions != nil {
@@ -61,6 +66,9 @@ func (s *Store) WithBackends(b Backends, opts AdapterOptions) *Store {
 	}
 	if b.ResponseStates != nil {
 		out.ResponseStates = &persistedResponseStates{ResponseStateStore: s.ResponseStates, backend: b.ResponseStates, link: newBackendLink(StoreResponseStates, opts)}
+	}
+	if b.Control != nil {
+		out.Control = &ControlLink{backend: b.Control, link: newBackendLink(StoreControl, opts)}
 	}
 	return &out
 }
@@ -83,6 +91,7 @@ func (s *Store) Close(ctx context.Context) error {
 const (
 	StoreSessions       = "sessions"
 	StoreResponseStates = "response_states"
+	StoreControl        = "control"
 )
 
 // BackendOp is a kind of backend call, and a value of the op label of
@@ -121,6 +130,9 @@ func (s *Store) links() []*backendLink {
 	}
 	if p, ok := s.ResponseStates.(*persistedResponseStates); ok {
 		out = append(out, p.link)
+	}
+	if s.Control != nil {
+		out = append(out, s.Control.link)
 	}
 	return out
 }
@@ -410,8 +422,11 @@ func (l *backendLink) close(ctx context.Context) error {
 func (l *backendLink) stats() BackendStats {
 	st := BackendStats{Store: l.store, Errors: map[BackendOp]uint64{}, Dropped: l.dropped.Load()}
 	ops := []BackendOp{OpRead, OpWrite}
-	if l.store == StoreSessions {
+	switch l.store {
+	case StoreSessions:
 		ops = []BackendOp{OpWrite, OpDelete}
+	case StoreControl:
+		ops = []BackendOp{OpRead, OpWrite, OpDelete}
 	}
 	for _, op := range ops {
 		st.Errors[op] = l.errors[op].Load()

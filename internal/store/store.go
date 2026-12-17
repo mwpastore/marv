@@ -6,8 +6,8 @@
 // v1 ships only the in-memory implementations here (spec §4: single replica,
 // state resets on restart). Memory serves every request; WithBackends adds a
 // durable copy of the sessions and the Responses API state behind it, whose
-// failures callers never see (docs/design/store-interfaces.md). The control plane
-// saves what it changes through a ControlBackend itself. No backend exists yet
+// failures callers never see (docs/design/store-interfaces.md), and lets the control
+// plane save what it changes in a ControlBackend. No backend exists yet
 // outside storetest.
 //
 // This package is a leaf: it imports nothing from marv except internal/config,
@@ -37,6 +37,9 @@ type Store struct {
 	// field to send it back in. Unlike the other stores it holds model output, if only
 	// OpenAI can read it, so it stays in process: no shared or durable backend.
 	EncryptedReasoning ThoughtSignatureStore
+	// Control is where the control plane loads and saves its state, or nil: then it is in
+	// memory only, like everything else by default.
+	Control *ControlLink
 }
 
 // NewMemory returns the default pure in-memory store. maxSessions and sessionTTL bound

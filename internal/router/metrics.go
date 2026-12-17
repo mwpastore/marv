@@ -93,12 +93,12 @@ var (
 var (
 	storeErrorsDesc = prometheus.NewDesc(
 		"marv_store_errors_total",
-		"Calls to a store's durable backend that failed or timed out, by store (sessions, response_states) and op (read, write, delete). A failed read is a miss. A failed write is tried once more, unless the backend has been failing for a while, and every try counts. Absent for a store kept only in memory.",
+		"Calls to a store's durable backend that failed or timed out, by store (sessions, response_states, control) and op (read, write, delete). For sessions and response_states a failed read is a miss, and a failed write is tried once more, unless the backend has been failing for a while; every try counts. For control (route overrides, drains, versions, audit) a failed write means a change was refused, or that an audit entry of a dry run was not stored. Absent for a store kept only in memory.",
 		[]string{"store", "op"}, nil,
 	)
 	storeQueueDroppedDesc = prometheus.NewDesc(
 		"marv_store_queue_dropped_total",
-		"Writes to a store's durable backend that were given up: they failed for good, too many were waiting (the oldest is dropped), or marv was shutting down. Absent for a store kept only in memory.",
+		"Background writes to a store's durable backend that were given up: they failed for good, too many were waiting (the oldest is dropped), or marv was shutting down. Absent for a store kept only in memory.",
 		[]string{"store"}, nil,
 	)
 )

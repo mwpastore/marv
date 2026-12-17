@@ -35,6 +35,21 @@ type ControlBackend interface {
 	// ReadVersion returns the stored version and the ID of the commit that wrote it, or 0 and
 	// "" for an empty backend.
 	ReadVersion(ctx context.Context) (version uint64, commitID string, err error)
+	// AppendAudit stores an entry about something that changed no state, such as a dry run.
+	AppendAudit(ctx context.Context, e AuditEntry) error
+	// Prune deletes what p says is too old. None of it counts as a change of state.
+	Prune(ctx context.Context, p ControlPrune) error
+}
+
+// ControlPrune says what a ControlBackend's Prune deletes. Expired overrides are not among
+// it: the control plane removes those itself, with a commit.
+type ControlPrune struct {
+	// Now is the time by which drains have expired.
+	Now time.Time
+	// AuditBefore is when the oldest audit entry to keep was made.
+	AuditBefore time.Time
+	// MaxHistory is how many of the last versions to keep.
+	MaxHistory int
 }
 
 // ControlCommit is one change of the control plane's state.
@@ -61,7 +76,7 @@ type ControlState struct {
 	Overrides map[string]RouteOverride // keyed as in OverrideStore; expired ones included
 	Drains    []DrainEntry             // unexpired only, in no particular order
 	History   []VersionRecord          // the last MaxControlHistory, oldest first
-	Audit     []AuditEntry             // the last MaxControlAudit, oldest first
+	Audit     []AuditEntry             // the last MaxControlAudit, in the order they were stored
 }
 
 // VersionRecord is the set of route overrides in force at a version, to roll back to.
@@ -82,4 +97,56 @@ type AuditEntry struct {
 	Action       string    `json:"action"`
 	Detail       string    `json:"detail"`
 	DryRun       bool      `json:"dry_run,omitempty"`
+}
+
+// ControlLink is the control plane's connection to its backend. It bounds how long each
+// call takes and counts those that fail. Unlike the other stores' links it returns errors,
+// except from what it does in the background: audit entries that change no state, and
+// pruning.
+type ControlLink struct {
+	backend ControlBackend
+	link    *backendLink
+}
+
+// Load is ControlBackend.Load.
+func (c *ControlLink) Load(ctx context.Context) (st ControlState, err error) {
+	err = c.call(ctx, OpRead, c.link.opts.LoadTimeout, func(ctx context.Context) error {
+		st, err = c.backend.Load(ctx)
+		return err
+	})
+	return st, err
+}
+
+// Commit is ControlBackend.Commit.
+func (c *ControlLink) Commit(ctx context.Context, commit ControlCommit) error {
+	return c.call(ctx, OpWrite, c.link.opts.WriteTimeout, func(ctx context.Context) error { return c.backend.Commit(ctx, commit) })
+}
+
+// ReadVersion is ControlBackend.ReadVersion.
+func (c *ControlLink) ReadVersion(ctx context.Context) (version uint64, commitID string, err error) {
+	err = c.call(ctx, OpRead, c.link.opts.WriteTimeout, func(ctx context.Context) error {
+		version, commitID, err = c.backend.ReadVersion(ctx)
+		return err
+	})
+	return version, commitID, err
+}
+
+func (c *ControlLink) call(ctx context.Context, op BackendOp, timeout time.Duration, do func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err := do(ctx)
+	if err != nil && !errors.Is(err, ErrCommitConflict) { // a conflict is an answer
+		c.link.errors[op].Add(1)
+	}
+	return err
+}
+
+// AppendAudit stores an entry in the background.
+func (c *ControlLink) AppendAudit(e AuditEntry) {
+	c.link.enqueue(OpWrite, func(ctx context.Context) error { return c.backend.AppendAudit(ctx, e) })
+}
+
+// Prune prunes in the background.
+func (c *ControlLink) Prune(p ControlPrune) {
+	c.link.enqueue(OpDelete, func(ctx context.Context) error { return c.backend.Prune(ctx, p) })
 }

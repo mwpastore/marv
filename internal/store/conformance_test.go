@@ -496,3 +496,46 @@ func TestAdapterUpdatesInOrder(t *testing.T) {
 		t.Errorf("stored %+v, in memory %+v, want 1600 updates in both", got, mem)
 	}
 }
+
+func TestControlLinkCountsFailures(t *testing.T) {
+	ctx := context.Background()
+	b := &storetest.FaultyControl{ControlBackend: storetest.NewControlBackend()}
+	st := store.NewMemory(0, 0, 0, 0).WithBackends(store.Backends{Control: b}, store.AdapterOptions{WriteTimeout: 20 * time.Millisecond, LoadTimeout: 20 * time.Millisecond})
+	check := func(when string, read, write, dropped uint64) {
+		t.Helper()
+		stats := st.BackendStats()
+		if len(stats) != 1 || stats[0].Store != store.StoreControl {
+			t.Fatalf("stats = %+v", stats)
+		}
+		if s := stats[0]; s.Errors[store.OpRead] != read || s.Errors[store.OpWrite] != write || s.Errors[store.OpDelete] != 0 || s.Dropped != dropped || len(s.Errors) != 3 {
+			t.Errorf("%s: %+v, want %d read and %d write errors, %d dropped", when, s, read, write, dropped)
+		}
+	}
+	commit := store.ControlCommit{ID: "a", History: store.VersionRecord{Version: 2}}
+	if err := st.Control.Commit(ctx, commit); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Control.Commit(ctx, commit); !errors.Is(err, store.ErrCommitConflict) {
+		t.Fatalf("err = %v, want a conflict", err)
+	}
+	check("a conflict is not a failure", 0, 0, 0)
+	for _, f := range []*storetest.Fault{&b.OnCommit, &b.OnRead, &b.OnLoad} {
+		f.Set(nil, 0, true) // the link's timeout ends it
+	}
+	if _, err := st.Control.Load(ctx); err == nil {
+		t.Error("Load succeeded")
+	}
+	if _, _, err := st.Control.ReadVersion(ctx); err == nil {
+		t.Error("ReadVersion succeeded")
+	}
+	if err := st.Control.Commit(ctx, commit); err == nil {
+		t.Error("Commit succeeded")
+	}
+	check("after a failure of each", 2, 1, 0)
+	b.OnAppend.Set(errors.New("down"), 0, false)
+	st.Control.AppendAudit(store.AuditEntry{})
+	if err := st.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("after a note was tried twice", 2, 3, 1)
+}

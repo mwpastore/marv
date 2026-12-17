@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,11 +29,31 @@ const (
 
 func setupPersisted(t *testing.T) (*Manager, *storetest.FaultyControl) {
 	t.Helper()
-	mgr, _, _, _ := setupTestControl(t)
+	return setupPersistedTimeout(t, 100*time.Millisecond)
+}
+
+func setupPersistedTimeout(t *testing.T, timeout time.Duration) (*Manager, *storetest.FaultyControl) {
+	t.Helper()
 	b := &storetest.FaultyControl{ControlBackend: storetest.NewControlBackend()}
-	mgr.backend = b
-	mgr.writeTimeout = 100 * time.Millisecond
+	mgr, err := startOn(t, b, timeout, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return mgr, b
+}
+
+// startOn starts another control plane on b: a restart, or a second instance.
+func startOn(t *testing.T, b store.ControlBackend, timeout time.Duration, mutate func(*config.Config)) (*Manager, error) {
+	t.Helper()
+	_, _, cfg, _ := setupTestControlWith(t, mutate)
+	st := store.NewMemory(0, 0, 0, 0).WithBackends(store.Backends{Control: b}, store.AdapterOptions{WriteTimeout: timeout, LoadTimeout: timeout})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = st.Close(ctx)
+	})
+	mgr, _, _, err := startControl(t, cfg, st)
+	return mgr, err
 }
 
 func retarget(m *Manager, target, ttl string) error {
@@ -186,6 +207,19 @@ func TestFailedSaveChangesNothing(t *testing.T) {
 				if status := mutationStatus(err); status != http.StatusServiceUnavailable {
 					t.Errorf("HTTP status = %d, want 503", status)
 				}
+				if f.want == ErrBackendConflict { // what the other instance stored is in force now
+					checkSaved(t, mgr)
+					if st := mgr.State(); st.Version != before.State.Version+1 || !hasDrain(st, "other") {
+						t.Fatalf("State = %+v, want the other instance's", st)
+					}
+					if fault == "conflict" {
+						if err := mutate(mgr); err != nil {
+							t.Fatalf("after the conflict: %v", err)
+						}
+						checkSaved(t, mgr)
+					}
+					return
+				}
 				if after := liveState(mgr); !reflect.DeepEqual(before, after) {
 					t.Fatalf("state changed from\n%+v to\n%+v", before, after)
 				}
@@ -201,12 +235,24 @@ func TestFailedSaveChangesNothing(t *testing.T) {
 	}
 }
 
-// otherInstance commits the next version as another process would.
+// otherInstance commits the next version as another process would: a drain on "other".
 func otherInstance(b *storetest.FaultyControl) {
-	v, _, _ := b.ControlBackend.ReadVersion(context.Background())
-	if err := b.ControlBackend.Commit(context.Background(), store.ControlCommit{ID: "other", ExpectedVersion: v, History: store.VersionRecord{Version: v + 1}}); err != nil {
+	st, err := b.ControlBackend.Load(context.Background())
+	if err == nil {
+		err = b.ControlBackend.Commit(context.Background(), store.ControlCommit{
+			ID: "other", ExpectedVersion: st.Version,
+			History:   store.VersionRecord{Version: st.Version + 1, Overrides: cloneOverrides(st.Overrides)},
+			Audit:     AuditEntry{Timestamp: time.Now().UTC(), Version: st.Version + 1, Action: "drain_target"},
+			DrainSave: &store.DrainEntry{Target: "other", CreatedAt: time.Now()},
+		})
+	}
+	if err != nil {
 		panic(err)
 	}
+}
+
+func hasDrain(st StateSnapshot, target string) bool {
+	return slices.ContainsFunc(st.Drains, func(d router.DrainEntry) bool { return d.Target == target })
 }
 
 // A commit whose answer got lost is a success, not an error about a change that will be
@@ -245,8 +291,7 @@ func TestSaveOutlivesItsCaller(t *testing.T) {
 }
 
 func TestStateDoesNotWaitForBackend(t *testing.T) {
-	mgr, b := setupPersisted(t)
-	mgr.writeTimeout = time.Minute
+	mgr, b := setupPersistedTimeout(t, time.Minute)
 	b.OnCommit.Set(nil, 0, true)
 	go func() { _ = retarget(mgr, fastOther, "") }()
 	waitFor(t, "the commit to start", func() bool { return b.OnCommit.Calls() > 0 })
@@ -353,15 +398,15 @@ func TestExpiryRetriesBackOff(t *testing.T) {
 	timer := func() *time.Timer {
 		mgr.mu.Lock()
 		defer mgr.mu.Unlock()
-		return mgr.saveTimer
+		return mgr.settleTimer
 	}
 	first := timer()
 	var got []time.Duration
 	for range 8 {
 		mgr.mu.Lock()
-		got = append(got, mgr.saveRetry)
+		got = append(got, mgr.settleRetry)
 		mgr.mu.Unlock()
-		mgr.saveExpiry()
+		mgr.settle()
 	}
 	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, time.Minute, time.Minute}
 	if !reflect.DeepEqual(got, want) {
@@ -514,8 +559,7 @@ func TestMutationCommitsPendingExpiryFirst(t *testing.T) {
 
 // An override whose deadline passes while it is being saved must not go into force.
 func TestOverrideExpiringDuringSaveIsNotApplied(t *testing.T) {
-	mgr, b := setupPersisted(t)
-	mgr.writeTimeout = time.Minute
+	mgr, b := setupPersistedTimeout(t, time.Minute)
 	clk := fakeClock(mgr)
 	version := mgr.State().Version
 	b.OnCommit.Set(nil, 200*time.Millisecond, false)
@@ -595,8 +639,7 @@ func TestExpiredOverrideThatCannotGo(t *testing.T) {
 // Version, history, overrides and drains stay in step with the backend under concurrent
 // changes while some saves fail, some answers get lost and overrides expire.
 func TestConcurrentMutationsOnFaultyBackend(t *testing.T) {
-	mgr, b := setupPersisted(t)
-	mgr.writeTimeout = 20 * time.Millisecond
+	mgr, b := setupPersistedTimeout(t, 20*time.Millisecond)
 	ctx := context.Background()
 	stop := make(chan struct{})
 	var faults, wg sync.WaitGroup
@@ -649,7 +692,7 @@ func TestConcurrentMutationsOnFaultyBackend(t *testing.T) {
 	waitFor(t, "every override to expire and that to be saved", func() bool {
 		mgr.mu.Lock()
 		defer mgr.mu.Unlock()
-		return len(mgr.overrides.Load()) == 0 && !mgr.expiryUnsaved
+		return len(mgr.overrides.Load()) == 0 && mgr.unsaved == nil && !mgr.mustReload
 	})
 	checkSaved(t, mgr)
 }

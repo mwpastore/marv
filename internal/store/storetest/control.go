@@ -74,6 +74,28 @@ func (b *memoryControl) Commit(ctx context.Context, c store.ControlCommit) error
 	return nil
 }
 
+func (b *memoryControl) AppendAudit(ctx context.Context, e store.AuditEntry) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.state.Audit = last(append(b.state.Audit, e), store.MaxControlAudit)
+	return nil
+}
+
+func (b *memoryControl) Prune(ctx context.Context, p store.ControlPrune) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	maps.DeleteFunc(b.drains, func(_ string, d store.DrainEntry) bool { return !d.ExpiresAt.IsZero() && !d.ExpiresAt.After(p.Now) })
+	b.state.Audit = slices.DeleteFunc(slices.Clone(b.state.Audit), func(e store.AuditEntry) bool { return e.Timestamp.Before(p.AuditBefore) })
+	b.state.History = last(b.state.History, p.MaxHistory)
+	return nil
+}
+
 func last[T any](s []T, n int) []T { return s[max(0, len(s)-n):] }
 
 func (b *memoryControl) ReadVersion(ctx context.Context) (uint64, string, error) {
@@ -91,6 +113,22 @@ type FaultyControl struct {
 	OnCommit Fault // before a commit is stored
 	OnAnswer Fault // after it is, so that it is stored although Commit returns an error
 	OnRead   Fault // ReadVersion
+	OnLoad   Fault
+	OnAppend Fault // AppendAudit
+}
+
+func (b *FaultyControl) Load(ctx context.Context) (store.ControlState, error) {
+	if err := b.OnLoad.apply(ctx); err != nil {
+		return store.ControlState{}, err
+	}
+	return b.ControlBackend.Load(ctx)
+}
+
+func (b *FaultyControl) AppendAudit(ctx context.Context, e store.AuditEntry) error {
+	if err := b.OnAppend.apply(ctx); err != nil {
+		return err
+	}
+	return b.ControlBackend.AppendAudit(ctx, e)
 }
 
 func (b *FaultyControl) Commit(ctx context.Context, c store.ControlCommit) error {
@@ -340,10 +378,60 @@ func ControlBackend(t *testing.T, newBackend func(*testing.T) store.ControlBacke
 		}
 	})
 
+	t.Run("audit entries without a change", func(t *testing.T) {
+		b := newBackend(t)
+		c := commit(1, nil)
+		mustCommit(t, b, c)
+		note := store.AuditEntry{Timestamp: now.Add(time.Second), Version: 1, Actor: "mcp", ClaimedActor: "me", Action: "drain_target", Detail: "dry", DryRun: true}
+		if err := b.AppendAudit(ctx, note); err != nil {
+			t.Fatal(err)
+		}
+		st := load(t, b)
+		if want := []store.AuditEntry{c.Audit, note}; !reflect.DeepEqual(st.Audit, want) || st.Version != 1 || len(st.History) != 1 {
+			t.Fatalf("loaded %+v, want audit %+v and nothing else new", st, want)
+		}
+		if v, id, err := b.ReadVersion(ctx); v != 1 || id != c.ID || err != nil {
+			t.Fatalf("version = %d %q %v", v, id, err)
+		}
+	})
+
+	t.Run("prune", func(t *testing.T) {
+		b := newBackend(t)
+		set := map[string]store.RouteOverride{"virtual/m#big": override("p/a")} // expires in an hour
+		for v := uint64(1); v <= 5; v++ {
+			c := commit(v, set)
+			c.ReplaceOverrides = v == 1
+			c.Audit.Timestamp = now.Add(time.Duration(v) * time.Minute)
+			c.DrainSave = &store.DrainEntry{Target: fmt.Sprint("p", v), CreatedAt: now}
+			if v > 1 {
+				c.DrainSave.ExpiresAt = now.Add(time.Duration(v) * time.Hour)
+			}
+			mustCommit(t, b, c)
+		}
+		want := load(t, b)
+		if err := b.Prune(ctx, store.ControlPrune{Now: now.Add(3 * time.Hour), AuditBefore: now.Add(3 * time.Minute), MaxHistory: 2}); err != nil {
+			t.Fatal(err)
+		}
+		want.Drains = []store.DrainEntry{want.Drains[0], want.Drains[3], want.Drains[4]} // 2 and 3 expired
+		want.Audit, want.History = want.Audit[2:], want.History[3:]
+		if got := load(t, b); !reflect.DeepEqual(got, want) {
+			t.Fatalf("left\n%+v, want\n%+v", got, want)
+		}
+		if v, id, err := b.ReadVersion(ctx); v != 5 || id != "commit-5" || err != nil {
+			t.Fatalf("version = %d %q %v", v, id, err)
+		}
+	})
+
 	t.Run("cancelled", func(t *testing.T) {
 		b := newBackend(t)
 		done, cancel := context.WithCancel(ctx)
 		cancel()
+		if err := b.AppendAudit(done, store.AuditEntry{Timestamp: now}); err == nil {
+			t.Error("AppendAudit succeeded")
+		}
+		if err := b.Prune(done, store.ControlPrune{}); err == nil {
+			t.Error("Prune succeeded")
+		}
 		if err := b.Commit(done, commit(1, nil)); err == nil || errors.Is(err, store.ErrCommitConflict) {
 			t.Errorf("Commit = %v", err)
 		}
