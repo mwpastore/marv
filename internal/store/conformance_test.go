@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -462,5 +463,33 @@ func TestAdapterCloseWritesWhatIsQueued(t *testing.T) {
 		if _, ok, _ := backend.Get(ctx, key); !ok {
 			t.Fatalf("write %d was lost", i)
 		}
+	}
+}
+
+// The backend ends up with what memory has when many turns update a pin at once. (That the
+// writes are queued in memory's order is by construction: the window is too short to test.)
+func TestAdapterUpdatesInOrder(t *testing.T) {
+	ctx, backend := context.Background(), storetest.NewSessionBackend(time.Hour)
+	s := store.NewMemory(0, 0, 0, 0).WithBackends(store.Backends{Sessions: backend}, store.AdapterOptions{QueueSize: 10000})
+	key := store.SessionKey{SessionID: "s"}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				s.Sessions.Update(ctx, key, func(cur store.SessionPin, _ bool) store.SessionPin {
+					return store.SessionPin{TargetID: "p/m", ClassIndex: cur.ClassIndex + 1}
+				})
+			}
+		}()
+	}
+	wg.Wait()
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mem, _ := s.Sessions.Get(ctx, key)
+	if got, ok, _ := backend.Get(ctx, key); !ok || got.ClassIndex != 1600 || mem.ClassIndex != 1600 || !got.UpdatedAt.Equal(mem.UpdatedAt) {
+		t.Errorf("stored %+v, in memory %+v, want 1600 updates in both", got, mem)
 	}
 }

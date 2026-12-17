@@ -23,17 +23,19 @@ type SessionPin struct {
 	ClassName      string    `json:"class_name,omitempty"`
 	ClassIndex     int       `json:"class_index"` // index within complex model classes (-1 if N/A)
 	UpdatedAt      time.Time `json:"updated_at"`
-	// Floors maps each complex virtual model the session has been classified in to the
-	// class it last reached there; high_water_mark never classifies below it. It is carried
-	// across turns served by a catch_all, and is never mutated once stored (copy-on-write).
+	// Floors maps each complex virtual model the session has been classified in to a class:
+	// under high_water_mark the highest any of its turns reached, below which it is never
+	// classified again; under reclassify_on_trigger the last one, for a later change of
+	// policy. It is carried across turns served by a catch_all, and is never mutated once
+	// stored (copy-on-write).
 	Floors map[string]string `json:"floors,omitempty"`
 }
 
 // SessionStore holds sticky-session pins.
 //
-// The router reads a pin when it routes a turn and writes a whole new pin
-// (Floors included) once an upstream has served it; there is no read-modify-write
-// on the store. Implementations bound their size and expire a pin once
+// The router reads a pin when it routes a turn and, once an upstream has served it,
+// writes one with Update: other turns of the session may have finished in between, and
+// what they learned must not be lost. Implementations bound their size and expire a pin once
 // UpdatedAt is older than their TTL: Get never returns an expired pin, and Set
 // stamps a zero UpdatedAt with the current time. Pins are values; Floors is
 // shared, never mutated, so implementations may keep it without copying.
@@ -43,6 +45,10 @@ type SessionPin struct {
 type SessionStore interface {
 	Get(ctx context.Context, key SessionKey) (SessionPin, bool)
 	Set(ctx context.Context, key SessionKey, pin SessionPin)
+	// Update stores what next returns for the current pin, as one atomic step: no other
+	// write to the key comes between. found is false, and cur empty, when there is no
+	// unexpired pin. next must be quick and must not call the store.
+	Update(ctx context.Context, key SessionKey, next func(cur SessionPin, found bool) SessionPin)
 	Delete(ctx context.Context, key SessionKey)
 	// Approx is about how many pins are stored, as far as this process knows. It never
 	// does I/O.
@@ -85,7 +91,10 @@ func NewMemorySessions(maxEntries int, ttl time.Duration) *MemorySessions {
 func (s *MemorySessions) Get(_ context.Context, key SessionKey) (SessionPin, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.get(key)
+}
 
+func (s *MemorySessions) get(key SessionKey) (SessionPin, bool) {
 	elem, ok := s.items[key]
 	if !ok {
 		return SessionPin{}, false
@@ -103,7 +112,16 @@ func (s *MemorySessions) Get(_ context.Context, key SessionKey) (SessionPin, boo
 func (s *MemorySessions) Set(_ context.Context, key SessionKey, pin SessionPin) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.set(key, pin)
+}
 
+func (s *MemorySessions) Update(_ context.Context, key SessionKey, next func(SessionPin, bool) SessionPin) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.set(key, next(s.get(key)))
+}
+
+func (s *MemorySessions) set(key SessionKey, pin SessionPin) {
 	if pin.UpdatedAt.IsZero() {
 		pin.UpdatedAt = s.now()
 	}

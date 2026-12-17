@@ -790,6 +790,11 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 // CommitSessionPin writes (or refreshes) the sticky session pin AFTER an upstream candidate
 // actually served the request, ensuring failed primaries never get pinned over the fallback
 // that actually holds the KV cache.
+//
+// Turns of one session can overlap. The floors they raised are merged (mergeFloors), so
+// that none is lost; the target and its class are those of the turn that commits last. If
+// that class is below the merged floor, the next turn does not follow the pin
+// (validateStickyPin).
 func (r *Router) CommitSessionPin(ctx context.Context, dec *Decision, actualTargetID string) {
 	if r == nil || r.sessions == nil || dec == nil || !dec.sessionsActive {
 		return
@@ -797,13 +802,16 @@ func (r *Router) CommitSessionPin(ctx context.Context, dec *Decision, actualTarg
 	if actualTargetID == "" || len(dec.VirtualPath) == 0 {
 		return
 	}
-	r.sessions.Set(ctx, dec.sessionKey, SessionPin{
-		TargetID:       actualTargetID,
-		VirtualModelID: dec.chosenVM,
-		ClassName:      dec.ClassifierChoice,
-		ClassIndex:     dec.chosenClassIndex,
-		UpdatedAt:      time.Now(),
-		Floors:         dec.sessionFloors,
+	snap := r.snap.Load()
+	r.sessions.Update(ctx, dec.sessionKey, func(cur SessionPin, _ bool) SessionPin {
+		return SessionPin{
+			TargetID:       actualTargetID,
+			VirtualModelID: dec.chosenVM,
+			ClassName:      dec.ClassifierChoice,
+			ClassIndex:     dec.chosenClassIndex,
+			UpdatedAt:      time.Now(),
+			Floors:         snap.mergeFloors(cur.Floors, dec.sessionFloors),
+		}
 	})
 }
 
@@ -922,6 +930,9 @@ func (r *Router) validateStickyPin(s *Snapshot, pin SessionPin, req Request, loc
 	}
 	if err := r.checkTargetCapabilities(pin.TargetID, req.Capabilities); err != nil {
 		return false, "capability_escalation:" + err.Error()
+	}
+	if classBelowFloor(s.Cfg, s.VirtualModels[pin.VirtualModelID], pin.ClassName, pin.Floors[pin.VirtualModelID]) {
+		return false, "below_high_water_mark" // an overlapping turn reached a higher class
 	}
 	return true, ""
 }
