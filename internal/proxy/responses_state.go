@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/router"
@@ -12,27 +14,42 @@ import (
 	"github.com/mwpastore/marv/internal/tokenest"
 )
 
-// Responses API state (a stored response, a conversation) is held by the upstream under
-// the account of the key that created it. marv remembers which target and key served
-// each response and conversation it relays, so that a request continuing one is sent
+// Responses API state (a stored response and its output items, a conversation) is held by
+// the upstream under the account of the key that created it. marv remembers which target
+// and key served each response and conversation it relays, so that a request continuing one is sent
 // back there: with the same key on a provider that has several, and straight to that
 // target when the request asks for a virtual model.
 //
 // The memory is bounded and lost on restart. A request whose state marv does not know
-// (created elsewhere, forgotten, or named only by an item_reference), or whose target the
-// requested virtual model is not configured to route to, is handled as before: it must name a concrete model, and the provider's keys are used in rotation.
+// (created elsewhere, or forgotten), or whose target the requested virtual model is not
+// configured to route to, is handled as if there were no such memory: it must name a
+// concrete model, and the provider's keys are used in rotation.
+//
+// Of a response's output items marv remembers only the last, and if that is a tool call the
+// client runs, also the last that is not. That is enough for clients that name items by
+// item_reference: they resend the whole conversation, and some (the Vercel AI SDK since
+// version 6) name everything but such calls.
 
 // lookupResponsesState returns where the state a /v1/responses request continues is held,
-// if marv knows. A previous response is the more specific reference, so it wins.
+// if marv knows. A previous response is the most specific reference, so it wins. Of the items
+// the request names, the last one known does: it belongs to the latest response.
 func (s *Server) lookupResponsesState(ctx context.Context, virtualKeyID string, ins tokenest.Inspection) (store.ResponseState, bool) {
 	states := s.router.ResponseStates()
 	if states == nil {
 		return store.ResponseState{}, false
 	}
-	for _, ref := range []struct{ kind, id string }{
+	type ref struct{ kind, id string }
+	refs := []ref{
 		{store.ResponseStateResponse, ins.Responses.PreviousResponseID},
 		{store.ResponseStateConversation, ins.Responses.ConversationID},
-	} {
+	}
+	for _, id := range slices.Backward(ins.Responses.ItemReferences) {
+		refs = append(refs, ref{store.ResponseStateItem, id})
+	}
+	// Each miss may wait for the store's backend; all of them together must not for long.
+	ctx, cancel := context.WithTimeout(ctx, stateLookupTimeout)
+	defer cancel()
+	for _, ref := range refs {
 		if ref.id == "" {
 			continue
 		}
@@ -43,11 +60,15 @@ func (s *Server) lookupResponsesState(ctx context.Context, virtualKeyID string, 
 	return store.ResponseState{}, false
 }
 
+const stateLookupTimeout = 100 * time.Millisecond
+
 // responsesStateObserver picks out of a native Responses API answer what is needed to
-// find its state again: the response ID, the conversation it belongs to, whether it was
-// stored, and how large it is.
+// find its state again: the response ID, the last of its output items (see above), the
+// conversation it belongs to, whether it was stored, and how large it is.
 type responsesStateObserver struct {
 	id           string
+	lastItem     string
+	lastNonCall  string // "" if that is lastItem
 	conversation string
 	notStored    bool
 	failed       bool
@@ -60,6 +81,7 @@ type responseStateFields struct {
 	Status       string          `json:"status"`
 	Store        *bool           `json:"store"`
 	Conversation json.RawMessage `json:"conversation"`
+	Output       json.RawMessage `json:"output"`
 	Usage        *struct {
 		TotalTokens int `json:"total_tokens"`
 	} `json:"usage"`
@@ -91,6 +113,45 @@ func (o *responsesStateObserver) note(f responseStateFields) {
 	if f.Usage != nil && f.Usage.TotalTokens > 0 {
 		o.tokens = f.Usage.TotalTokens
 	}
+	o.noteItems(f.Output)
+}
+
+// noteItems reads a response's output. It is empty until the event that ends a stream.
+func (o *responsesStateObserver) noteItems(output json.RawMessage) {
+	var items []json.RawMessage
+	if json.Unmarshal(output, &items) != nil {
+		return
+	}
+	last := ""
+	for _, raw := range slices.Backward(items) {
+		var item struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(raw, &item) != nil || item.ID == "" {
+			continue
+		}
+		clientCall := clientToolCallTypes[item.Type]
+		if last == "" {
+			last = item.ID
+			o.lastItem, o.lastNonCall = last, ""
+		} else if !clientCall {
+			o.lastNonCall = item.ID
+		}
+		if !clientCall {
+			return
+		}
+	}
+}
+
+// clientToolCallTypes are the output items that ask the client to run a tool.
+var clientToolCallTypes = map[string]bool{
+	"function_call":    true,
+	"custom_tool_call": true,
+	"computer_call":    true,
+	"local_shell_call": true,
+	"shell_call":       true,
+	"apply_patch_call": true,
 }
 
 // noteBody reads a non-streaming response body.
@@ -149,9 +210,10 @@ func (o *responsesStateObserver) noteLine(line []byte) {
 
 // rememberResponsesState records that cand, reached with upstreamKey, holds the state a
 // served /v1/responses request created or continued:
-//   - the response it returned, unless it was not stored or failed;
+//   - the response it returned and the last of its items, unless it was not stored or failed;
 //   - the conversation it belongs to;
-//   - the previous response the request named, which that key has now shown it can see.
+//   - the previous response and the last item the request named, which that key has now shown
+//     it can see.
 //
 // It runs once the answer is written, so ctx must not end with the request.
 func (s *Server) rememberResponsesState(ctx context.Context, virtualKeyID string, ins tokenest.Inspection, o *responsesStateObserver, cand router.ResolvedTarget, upstreamKey string) {
@@ -170,6 +232,11 @@ func (s *Server) rememberResponsesState(ctx context.Context, virtualKeyID string
 	}
 	if o.id != "" && !o.notStored {
 		states.Set(ctx, key(store.ResponseStateResponse, o.id), st)
+		for _, id := range []string{o.lastNonCall, o.lastItem} {
+			if id != "" {
+				states.Set(ctx, key(store.ResponseStateItem, id), st)
+			}
+		}
 	}
 	conversation := o.conversation
 	if conversation == "" {
@@ -185,11 +252,14 @@ func (s *Server) rememberResponsesState(ctx context.Context, virtualKeyID string
 		}
 		states.Set(ctx, key(store.ResponseStateConversation, conversation), convState)
 	}
+	// The size of what the request named is not this response's, and was never reported to
+	// marv, so it must not replace an entry that has one.
+	named := st
+	named.Tokens = 0
 	if prev := ins.Responses.PreviousResponseID; prev != "" {
-		// Its size is not this response's, and was never reported to marv, so it must not
-		// replace an entry that has one.
-		prevState := st
-		prevState.Tokens = 0
-		states.SetIfAbsent(ctx, key(store.ResponseStateResponse, prev), prevState)
+		states.SetIfAbsent(ctx, key(store.ResponseStateResponse, prev), named)
+	}
+	if refs := ins.Responses.ItemReferences; len(refs) > 0 {
+		states.SetIfAbsent(ctx, key(store.ResponseStateItem, refs[len(refs)-1]), named)
 	}
 }

@@ -11,14 +11,15 @@ import (
 const (
 	ResponseStateResponse     = "response"
 	ResponseStateConversation = "conversation"
+	ResponseStateItem         = "item"
 )
 
-// ResponseStateKey names a piece of OpenAI Responses API state: a stored response or a
-// conversation. It is scoped by virtual key, so one key's requests are never routed by
+// ResponseStateKey names a piece of OpenAI Responses API state: a stored response, an output
+// item of one, or a conversation. It is scoped by virtual key, so one key's requests are never routed by
 // what another key's requests created.
 type ResponseStateKey struct {
 	VirtualKeyID string
-	Kind         string // ResponseStateResponse or ResponseStateConversation
+	Kind         string // one of the ResponseState* kinds
 	ID           string
 }
 

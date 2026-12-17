@@ -129,14 +129,14 @@ func responsesStateRefusal(ins tokenest.Inspection, dec *router.Decision, pin *s
 	if !ins.Responses.Stateful || dec == nil || len(dec.VirtualPath) == 0 {
 		return "", ""
 	}
-	if ins.Responses.ItemReference && ins.Responses.PreviousResponseID == "" && ins.Responses.ConversationID == "" {
-		return telemetry.StateRefusalItemReference, "input refers to stored items by item_reference, and marv does not track which upstream holds them: set store: false and send the items themselves, or name a concrete model"
+	if pin == nil && ins.Responses.ItemReference && ins.Responses.PreviousResponseID == "" && ins.Responses.ConversationID == "" {
+		return telemetry.StateRefusalItemReference, "input refers to stored items by item_reference, and marv does not know which upstream holds them: it knows only the last items of responses it relayed for this virtual key since it started. Set store: false and send the items themselves, or name a concrete model"
 	}
 	reason = telemetry.StateRefusalUnknown
 	if pin != nil {
 		reason = telemetry.StateRefusalNotRouted
 	}
-	return reason, "requests that use previous_response_id, conversation or item_reference must name a concrete model unless marv knows which upstream holds that state and the requested virtual model routes to it: the state is held by the one upstream that created it, and a virtual model may send the request elsewhere. marv knows only responses and conversations it relayed for this virtual key since it started, and nothing named only by an item_reference"
+	return reason, "requests that use previous_response_id, conversation or item_reference must name a concrete model unless marv knows which upstream holds that state and the requested virtual model routes to it: the state is held by the one upstream that created it, and a virtual model may send the request elsewhere. marv knows only what it relayed for this virtual key since it started"
 }
 
 // responsesRouteError returns a client-facing reason to reject a routed /v1/responses

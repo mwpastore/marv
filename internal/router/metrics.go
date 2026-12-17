@@ -80,7 +80,7 @@ var (
 	)
 	responseStatesDesc = prometheus.NewDesc(
 		"marv_response_states",
-		"Entries in the map from Responses API state (stored responses and conversations, per virtual key) to the target and provider key holding it. Expired entries are not counted. Bounded by responses_state.max_entries.",
+		"Entries in the map from Responses API state (stored responses, their last output items, and conversations, per virtual key) to the target and provider key holding it. Expired entries are not counted. Bounded by responses_state.max_entries.",
 		nil, nil,
 	)
 	responseStateEvictionsDesc = prometheus.NewDesc(

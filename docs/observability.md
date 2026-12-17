@@ -71,7 +71,7 @@ Served on the admin listener at `/metrics` (unauthenticated, so keep that listen
 | `marv_provider_slots`, `_slots_busy`, `_slots_saturated`, `_slots_utilization_threshold_ratio`, `_slots_last_poll_timestamp_seconds` | `provider` | llama.cpp slot occupancy and the breaker threshold |
 | `marv_provider_queue_requests` | `provider`, `state` (`waiting`, `running`) | vLLM request queue |
 | `marv_provider_queue_saturated`, `_queue_depth_threshold`, `_queue_last_poll_timestamp_seconds` | `provider` | Queue saturation, its threshold, and the last poll time |
-| `marv_response_states` | | Live entries in the Responses API state map, bounded by `responses_state.max_entries` |
+| `marv_response_states` | | Live entries in the Responses API state map (up to three per stored response, and one per conversation), bounded by `responses_state.max_entries` |
 | `marv_response_state_evictions_total` | | Entries dropped from that map before they expired because it was full; raise `responses_state.max_entries` if it keeps growing |
 | `marv_response_state_pinned_requests_total` | `state_pin` (`key`, `target`, `target+key`) | Requests steered by known Responses API state, including ones then refused or blocked before reaching an upstream |
 | `marv_response_state_refused_requests_total` | `reason` (`unknown`, `not_routed`, `item_reference`) | Requests for a virtual model refused with `400` because marv cannot route to the Responses API state they continue ([responses-api.md](responses-api.md)) |
