@@ -181,7 +181,10 @@ func (m *Manager) DrainTarget(target string, ttl time.Duration, reason, actor st
 }
 
 // Drain validates and optionally applies a drain mutation with expected_version and dry_run support.
-func (m *Manager) Drain(ctx context.Context, req DrainRequest, actor, claimedActor string) (router.DrainEntry, StateSnapshot, error) {
+func (m *Manager) Drain(ctx context.Context, req DrainRequest, actor, claimedActor string) (_ router.DrainEntry, _ StateSnapshot, err error) {
+	defer func() {
+		m.noteRejected(err, actor, claimedActor, "drain_target", fmt.Sprintf("target=%s ttl=%s reason=%q", req.Target, req.TTL, req.Reason), req.DryRun)
+	}()
 	if req.TTL < 0 {
 		return router.DrainEntry{}, StateSnapshot{}, fmt.Errorf("ttl must not be negative (got %s)", req.TTL)
 	}
@@ -224,7 +227,10 @@ func (m *Manager) UndrainTarget(target, actor string) bool {
 }
 
 // Undrain removes a drain entry with optional expected_version CAS and dry_run support.
-func (m *Manager) Undrain(ctx context.Context, req DrainRequest, actor, claimedActor string) (bool, StateSnapshot, error) {
+func (m *Manager) Undrain(ctx context.Context, req DrainRequest, actor, claimedActor string) (_ bool, _ StateSnapshot, err error) {
+	defer func() {
+		m.noteRejected(err, actor, claimedActor, "undrain_target", "target="+req.Target, req.DryRun)
+	}()
 	if err := m.begin(ctx, req.ExpectedVersion); err != nil {
 		return false, StateSnapshot{}, err
 	}
@@ -269,7 +275,10 @@ type UpdateRouteRequest struct {
 
 // UpdateRoute validates and optionally applies a live route override with merge semantics,
 // lock-free upstream catalog verification, CAS, TTL expiry, and full DAG validation.
-func (m *Manager) UpdateRoute(ctx context.Context, req UpdateRouteRequest, actor, claimedActor string) (StateSnapshot, error) {
+func (m *Manager) UpdateRoute(ctx context.Context, req UpdateRouteRequest, actor, claimedActor string) (_ StateSnapshot, err error) {
+	defer func() {
+		m.noteRejected(err, actor, claimedActor, "update_route", fmt.Sprintf("vm=%s class=%s target=%s clear=%v", req.VirtualModel, req.ClassName, req.Target, req.ClearOverride), req.DryRun)
+	}()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -420,7 +429,10 @@ type RollbackRequest struct {
 }
 
 // Rollback reverts live routing overrides to a prior version or explicitly resets to startup config.
-func (m *Manager) Rollback(ctx context.Context, req RollbackRequest, actor, claimedActor string) (StateSnapshot, error) {
+func (m *Manager) Rollback(ctx context.Context, req RollbackRequest, actor, claimedActor string) (_ StateSnapshot, err error) {
+	defer func() {
+		m.noteRejected(err, actor, claimedActor, "rollback", fmt.Sprintf("to_version=%d reset=%v clear_drains=%v", req.ToVersion, req.ResetToStartup, req.ClearDrains), req.DryRun)
+	}()
 	if err := m.begin(ctx, req.ExpectedVersion); err != nil {
 		return StateSnapshot{}, err
 	}

@@ -40,7 +40,8 @@ func (m *Manager) restore() (err error) {
 		return err
 	}
 	if st.Version == 0 {
-		return nil // nothing stored yet
+		m.audit = st.Audit // of what changed no state
+		return nil
 	}
 	if err := m.adoptLocked(st); err != nil {
 		return err

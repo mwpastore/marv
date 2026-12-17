@@ -35,7 +35,9 @@ type ControlBackend interface {
 	// ReadVersion returns the stored version and the ID of the commit that wrote it, or 0 and
 	// "" for an empty backend.
 	ReadVersion(ctx context.Context) (version uint64, commitID string, err error)
-	// AppendAudit stores an entry about something that changed no state, such as a dry run.
+	// AppendAudit stores an entry about something that changed no state, such as a dry run. It
+	// goes into the same log as those of commits, after what is there. The backend may be
+	// empty, and e.Version need not be stored.
 	AppendAudit(ctx context.Context, e AuditEntry) error
 	// Prune deletes what p says is too old. None of it counts as a change of state.
 	Prune(ctx context.Context, p ControlPrune) error

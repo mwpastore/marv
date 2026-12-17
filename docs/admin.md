@@ -77,7 +77,7 @@ Safety rails:
 
 - **Immutable boundaries.** Provider URLs, upstream keys, `local` flags and `:local-only` enforcement cannot be changed through the control plane.
 - **Validated changes.** Every mutation runs the full cycle, weight and catalog validation, honours optimistic concurrency (`expected_version`), supports `dry_run`, and can carry a `ttl` after which the override expires.
-- **Audit.** Every mutation, and every probe, lands in a structured audit stream.
+- **Audit.** Every mutation, also a dry run or one that was rejected (`rejected: ...`), and every probe lands in a structured audit stream.
 - **State is in memory.** Overrides, drains, sticky sessions and what marv remembers of upstream state and reasoning reset on restart.
 
 ## Dashboard

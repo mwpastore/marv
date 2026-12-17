@@ -220,7 +220,13 @@ func TestFailedSaveChangesNothing(t *testing.T) {
 					}
 					return
 				}
-				if after := liveState(mgr); !reflect.DeepEqual(before, after) {
+				after := liveState(mgr)
+				if n := len(after.Audit) - 1; n != len(before.Audit) || !strings.HasPrefix(after.Audit[n].Detail, "rejected: ") {
+					t.Fatalf("audit log = %+v, want one rejection added", after.Audit)
+				} else {
+					after.Audit = after.Audit[:n]
+				}
+				if !reflect.DeepEqual(before, after) {
 					t.Fatalf("state changed from\n%+v to\n%+v", before, after)
 				}
 				if fault == "refused" || fault == "hanging" {
@@ -551,8 +557,8 @@ func TestMutationCommitsPendingExpiryFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSaved(t, mgr)
-	log := mgr.AuditLog(2)
-	if log[1].Action != "override_expired" || log[1].Version != version+1 || log[0].Action != "drain_target" || log[0].Version != version+2 {
+	log := mgr.AuditLog(3) // with the rejection in between
+	if log[2].Action != "override_expired" || log[2].Version != version+1 || log[0].Action != "drain_target" || log[0].Version != version+2 {
 		t.Fatalf("audit log = %+v", log)
 	}
 }

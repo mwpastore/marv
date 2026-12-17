@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mwpastore/marv/internal/config"
@@ -226,7 +227,7 @@ func (m *Manager) expireLocked() {
 	m.expiryBlocked = false
 	if m.unsaved == nil {
 		m.unsaved = &unsaved{"override_expired", expiredDetail}
-	} else if m.unsaved.action != "override_expired" {
+	} else if !strings.Contains(m.unsaved.detail, expiredDetail) {
 		m.unsaved.detail += "; " + expiredDetail
 	}
 	m.publishLocked(live, prepared)
@@ -251,6 +252,7 @@ func (m *Manager) settle() {
 // force without a commit. Both locks are held. If it fails it is tried again later.
 func (m *Manager) settleLocked(ctx context.Context) error {
 	if !m.mustReload && m.unsaved == nil {
+		m.settleRetry = 0
 		return nil
 	}
 	err := m.settleOnceLocked(ctx)
@@ -349,14 +351,29 @@ func (m *Manager) auditEntry(version uint64, actor, claimedActor, action, detail
 	}
 }
 
-// noteLocked audits something that changed no state: a dry run, a probe, a drain that was
-// not there to remove. The backend gets it in the background.
+// noteLocked audits something that changed no state: a dry run, a rejected change, a probe,
+// a drain that was not there to remove. The backend gets it in the background.
 func (m *Manager) noteLocked(actor, claimedActor, action, detail string, dryRun bool) {
 	entry := m.auditEntry(m.version, actor, claimedActor, action, detail, dryRun)
 	m.recordAuditLocked(entry)
 	if m.backend != nil {
 		m.backend.AppendAudit(entry)
 	}
+}
+
+// noteRejected audits a mutation that failed with err, if that is not nil. No lock is held.
+func (m *Manager) noteRejected(err error, actor, claimedActor, action, detail string, dryRun bool) {
+	if err == nil {
+		return
+	}
+	// Neither what was asked for nor the error is checked for length.
+	const limit = 500
+	if detail = fmt.Sprintf("rejected: %v; %s", err, detail); len(detail) > limit {
+		detail = strings.ToValidUTF8(detail[:limit], "") + "..."
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.noteLocked(actor, claimedActor, action, detail, dryRun)
 }
 
 func (m *Manager) recordAuditLocked(entry AuditEntry) {

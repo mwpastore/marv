@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -107,6 +108,15 @@ func TestRestartDropsExpiredDrain(t *testing.T) {
 	}
 }
 
+// renamed renames class trivial of virtual/code-sub to simple.
+func renamed(cfg *config.Config) {
+	for i, c := range cfg.VirtualProviders["virtual"].Models["code-sub"].Classes {
+		if c.Name == "trivial" {
+			cfg.VirtualProviders["virtual"].Models["code-sub"].Classes[i].Name = "simple"
+		}
+	}
+}
+
 func TestRestartDropsOverridesThatNoLongerApply(t *testing.T) {
 	ctx := context.Background()
 	old, b := setupPersisted(t)
@@ -122,14 +132,6 @@ func TestRestartDropsOverridesThatNoLongerApply(t *testing.T) {
 		}
 	}
 	version := old.State().Version
-	renamed := func(cfg *config.Config) {
-		for i, c := range cfg.VirtualProviders["virtual"].Models["code-sub"].Classes {
-			if c.Name == "trivial" {
-				cfg.VirtualProviders["virtual"].Models["code-sub"].Classes[i].Name = "simple"
-			}
-		}
-	}
-
 	mgr := restart(t, b, renamed)
 	st := mgr.State()
 	if len(st.Overrides) != 1 || st.Overrides[0].VirtualModel != "virtual/router-root" || st.Version != version+1 {
@@ -268,13 +270,139 @@ func TestReloadIsRetried(t *testing.T) {
 	if _, err := mgr.DrainTarget("openai", 0, "", "test"); !errors.Is(err, ErrBackendConflict) {
 		t.Fatalf("err = %v", err)
 	}
+	b.OnLoad.Set(nil, 0, false)
+	waitFor(t, "the other instance's drain", func() bool { return hasDrain(mgr.State(), "other") })
+	checkSaved(t, mgr)
+}
+
+func TestNoChangeOnUnknownState(t *testing.T) {
+	mgr, b := setupPersisted(t)
+	otherInstance(b)
+	b.OnLoad.Set(errors.New("down"), 0, false)
+	if _, err := mgr.DrainTarget("openai", 0, "", "test"); !errors.Is(err, ErrBackendConflict) {
+		t.Fatalf("err = %v", err)
+	}
 	commits := b.OnCommit.Calls()
 	if _, err := mgr.DrainTarget("openai", 0, "", "test"); !errors.Is(err, ErrBackendUnavailable) || b.OnCommit.Calls() != commits {
 		t.Fatalf("a change while the stored state is unknown: %v", err)
 	}
-	b.OnLoad.Set(nil, 0, false)
-	waitFor(t, "the other instance's drain", func() bool { return hasDrain(mgr.State(), "other") })
-	checkSaved(t, mgr)
+}
+
+// After a conflict with an instance on another config, what does not fit this one is
+// dropped, and that is committed without anyone making a change.
+func TestConflictDropsOverridesThatDoNotFit(t *testing.T) {
+	a, b := setupPersisted(t)
+	other := restart(t, b, renamed)
+	if _, err := other.UpdateRoute(context.Background(), UpdateRouteRequest{VirtualModel: "virtual/code-sub", ClassName: "simple", Target: "openai/gpt-5-mini"}, "test", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.UpdateRoute(context.Background(), UpdateRouteRequest{VirtualModel: "virtual/fast", Target: fastOther, TTL: "1m"}, "test", ""); err != nil {
+		t.Fatal(err)
+	}
+	version := other.State().Version
+	clk := fakeClock(a)
+	if _, err := a.DrainTarget("openai", 0, "", "test"); !errors.Is(err, ErrBackendConflict) {
+		t.Fatalf("err = %v", err)
+	}
+	if st := a.State(); len(st.Overrides) != 1 || st.Version != version {
+		t.Fatalf("State = %+v", st)
+	}
+	// The other one expires before the drop is committed: one commit tells of both.
+	clk.advance(2 * time.Minute)
+	a.mu.Lock()
+	a.expireLocked()
+	a.mu.Unlock()
+	waitFor(t, "the drop to be committed", func() bool { return a.State().Version == version+1 })
+	checkSaved(t, a)
+	for _, e := range a.AuditLog(0) {
+		if e.Action == "overrides_dropped" && strings.Contains(e.Detail, "virtual/code-sub#simple (invalid: ") && strings.Contains(e.Detail, expiredDetail) {
+			return
+		}
+	}
+	t.Fatalf("audit log = %+v", a.AuditLog(0))
+}
+
+func TestFreshBackend(t *testing.T) {
+	mgr, b := setupPersisted(t)
+	if v, r := mgr.State().Version, mgr.router.Snapshot().Version; v != 1 || r != 1 {
+		t.Fatalf("version = %d, the router's %d, want 1", v, r)
+	}
+	if got, want := series(t, mgr), map[string]float64{
+		"marv_control_conflicts_total": 0, "marv_overrides_dropped_total expired": 0, "marv_overrides_dropped_total invalid": 0,
+	}; !reflect.DeepEqual(got, want) {
+		t.Errorf("metrics = %v, want %v", got, want)
+	}
+	if _, _, err := mgr.Drain(context.Background(), DrainRequest{Target: "openai", DryRun: true}, "rest", "me"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the dry run's audit entry", func() bool {
+		st, _ := b.ControlBackend.Load(context.Background())
+		return len(st.Audit) == 1
+	})
+	if again := restart(t, b, nil); again.State().Version != 1 || len(again.AuditLog(0)) != 1 {
+		t.Fatalf("after a restart: version %d, audit log %+v", again.State().Version, again.AuditLog(0))
+	}
+}
+
+func TestRejectedChangesAreAudited(t *testing.T) {
+	ctx := context.Background()
+	mgr, b := setupPersisted(t)
+	long := strings.Repeat("\u00e9", 1000)
+	for action, reject := range map[string]func() error{
+		"drain_target": func() error {
+			_, _, err := mgr.Drain(ctx, DrainRequest{Target: long, DryRun: true}, "rest", "me")
+			return err
+		},
+		"undrain_target": func() error {
+			_, _, err := mgr.Undrain(ctx, DrainRequest{Target: "openai", ExpectedVersion: 99, DryRun: true}, "rest", "me")
+			return err
+		},
+		"update_route": func() error {
+			_, err := mgr.UpdateRoute(ctx, UpdateRouteRequest{VirtualModel: "virtual/gone", Target: fastOther, DryRun: true}, "rest", "me")
+			return err
+		},
+		"rollback": func() error {
+			_, err := mgr.Rollback(ctx, RollbackRequest{ToVersion: 99, DryRun: true}, "rest", "me")
+			return err
+		},
+	} {
+		if err := reject(); err == nil {
+			t.Fatalf("%s: accepted", action)
+		}
+		e := mgr.AuditLog(1)[0]
+		if e.Action != action || !strings.HasPrefix(e.Detail, "rejected: ") || e.Version != 1 || e.Actor != "rest" || e.ClaimedActor != "me" || !e.DryRun {
+			t.Errorf("%s: audit entry = %+v", action, e)
+		}
+		if len(e.Detail) > 510 || !utf8.ValidString(e.Detail) {
+			t.Errorf("%s: detail has %d bytes: %q", action, len(e.Detail), e.Detail)
+		}
+	}
+	waitFor(t, "the entries to be stored", func() bool {
+		st, _ := b.ControlBackend.Load(ctx)
+		return len(st.Audit) == 4
+	})
+}
+
+// A Manager that failed to start does not act when an override expires later.
+func TestFailedStartLeavesNoExpiry(t *testing.T) {
+	old, b := setupPersisted(t)
+	clk := fakeClock(old)
+	clk.advance(-time.Hour)
+	if err := retarget(old, fastOther, "1m"); err != nil { // dropped by the start
+		t.Fatal(err)
+	}
+	if _, err := old.UpdateRoute(context.Background(), UpdateRouteRequest{VirtualModel: "virtual/router-root", ClassName: "coding", Target: fastOther, TTL: "1h0m1s"}, "test", ""); err != nil {
+		t.Fatal(err)
+	}
+	b.OnCommit.Set(errors.New("down"), 0, false)
+	if _, err := startOn(t, b, 50*time.Millisecond, nil); err == nil {
+		t.Fatal("started")
+	}
+	b.OnCommit.Set(nil, 0, false)
+	calls := b.OnCommit.Calls()
+	if time.Sleep(1500 * time.Millisecond); b.OnCommit.Calls() != calls {
+		t.Fatal("it committed an expiry")
+	}
 }
 
 // A commit that was stored although its outcome could not be told gets into force later.

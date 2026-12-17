@@ -115,6 +115,14 @@ type FaultyControl struct {
 	OnRead   Fault // ReadVersion
 	OnLoad   Fault
 	OnAppend Fault // AppendAudit
+	OnPrune  Fault
+}
+
+func (b *FaultyControl) Prune(ctx context.Context, p store.ControlPrune) error {
+	if err := b.OnPrune.apply(ctx); err != nil {
+		return err
+	}
+	return b.ControlBackend.Prune(ctx, p)
 }
 
 func (b *FaultyControl) Load(ctx context.Context) (store.ControlState, error) {
@@ -392,6 +400,50 @@ func ControlBackend(t *testing.T, newBackend func(*testing.T) store.ControlBacke
 		}
 		if v, id, err := b.ReadVersion(ctx); v != 1 || id != c.ID || err != nil {
 			t.Fatalf("version = %d %q %v", v, id, err)
+		}
+	})
+
+	t.Run("one audit log", func(t *testing.T) {
+		b := newBackend(t)
+		var want []store.AuditEntry
+		note := func(version uint64, at time.Duration) {
+			t.Helper()
+			e := store.AuditEntry{Timestamp: now.Add(at), Version: version, Actor: "rest", Action: "note", Detail: fmt.Sprint(len(want))}
+			if err := b.AppendAudit(ctx, e); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, e)
+		}
+		entry := func(version uint64, at time.Duration) {
+			t.Helper()
+			c := commit(version, nil)
+			c.ExpectedVersion = version - 1
+			if version == 2 {
+				c.ExpectedVersion = 0
+			}
+			c.Audit.Timestamp = now.Add(at)
+			mustCommit(t, b, c)
+			want = append(want, c.Audit)
+		}
+		note(1, 0) // a fresh marv is at version 1, which it has not committed
+		entry(2, time.Minute)
+		note(2, 3*time.Minute)
+		entry(3, 2*time.Minute) // made before the last, stored after it
+		note(3, 4*time.Minute)
+		if got := load(t, b).Audit; !reflect.DeepEqual(got, want) {
+			t.Fatalf("audit log =\n%+v, want\n%+v", got, want)
+		}
+		if err := b.Prune(ctx, store.ControlPrune{Now: now, AuditBefore: now.Add(150 * time.Second), MaxHistory: 50}); err != nil {
+			t.Fatal(err)
+		}
+		if got := load(t, b).Audit; !reflect.DeepEqual(got, []store.AuditEntry{want[2], want[4]}) {
+			t.Fatalf("after pruning: %+v", got)
+		}
+		for range store.MaxControlAudit {
+			note(3, time.Hour)
+		}
+		if got := load(t, b).Audit; !reflect.DeepEqual(got, want[5:]) {
+			t.Fatalf("loaded %d entries, want the last %d", len(got), store.MaxControlAudit)
 		}
 	})
 
