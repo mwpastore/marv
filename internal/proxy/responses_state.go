@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mwpastore/marv/internal/catalog"
 	"github.com/mwpastore/marv/internal/router"
@@ -45,6 +46,9 @@ func (s *Server) lookupResponsesState(ctx context.Context, virtualKeyID string, 
 	for _, id := range slices.Backward(ins.Responses.ItemReferences) {
 		refs = append(refs, ref{store.ResponseStateItem, id})
 	}
+	// Each miss may wait for the store's backend; all of them together must not for long.
+	ctx, cancel := context.WithTimeout(ctx, stateLookupTimeout)
+	defer cancel()
 	for _, ref := range refs {
 		if ref.id == "" {
 			continue
@@ -55,6 +59,8 @@ func (s *Server) lookupResponsesState(ctx context.Context, virtualKeyID string, 
 	}
 	return store.ResponseState{}, false
 }
+
+const stateLookupTimeout = 100 * time.Millisecond
 
 // responsesStateObserver picks out of a native Responses API answer what is needed to
 // find its state again: the response ID, the last of its output items (see above), the

@@ -46,8 +46,9 @@ type Inspection struct {
 }
 
 // MaxItemReferences bounds ResponsesFeatures.ItemReferences. A client that resends a
-// conversation may name hundreds, and the last ones say best where it is held.
-const MaxItemReferences = 16
+// conversation may name hundreds, and the last ones say best where it is held. Each may cost
+// a read from a store's backend.
+const MaxItemReferences = 4
 
 // ResponsesFeatures describes OpenAI Responses API request properties that change how the
 // request may be routed. All are detected by request shape, so they are also set (and

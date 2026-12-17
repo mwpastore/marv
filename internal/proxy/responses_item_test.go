@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mwpastore/marv/internal/store"
+	"github.com/mwpastore/marv/internal/store/storetest"
 	"github.com/mwpastore/marv/internal/telemetry"
 	"github.com/mwpastore/marv/internal/tokenest"
 )
@@ -114,9 +116,17 @@ func TestItemReferenceIsLearnedWhenAccepted(t *testing.T) {
 	if a := h.post("vk-a", `{"model":"virtual/auto","input":`+refs("msg_old")+`}`); a.status != http.StatusOK || a.model != "other/m" {
 		t.Fatalf("virtual model: %d model=%q %s", a.status, a.model, a.body)
 	}
+	// Of several, the last.
+	h.other.own("msg_a", "ko")
+	h.other.own("msg_b", "ko")
+	h.post("vk-a", `{"model":"other/m","input":`+refs("msg_a", "msg_b")+`}`)
+	_, a := h.state("a", store.ResponseStateItem, "msg_a")
+	if _, b := h.state("a", store.ResponseStateItem, "msg_b"); a || !b {
+		t.Fatalf("learned msg_a: %v, msg_b: %v; want only msg_b", a, b)
+	}
 	// Not in place of an entry that has a size.
 	h.post("vk-a", `{"model":"other/m","input":"hi"}`)
-	last := "msg_other_3"
+	last := "msg_other_4"
 	h.post("vk-a", `{"model":"other/m","input":`+refs(last)+`}`)
 	if st, _ := h.state("a", store.ResponseStateItem, last); st.Tokens != 5000 {
 		t.Fatalf("size = %d, want the 5000 reported", st.Tokens)
@@ -152,11 +162,43 @@ func TestLookupResponsesStateOrder(t *testing.T) {
 	}
 }
 
+// Unknown items must not add up to a long wait for a slow backend.
+func TestLookupResponsesStateIsBounded(t *testing.T) {
+	slow := &storetest.Fault{}
+	slow.Set(nil, 40*time.Millisecond, false)
+	st := store.NewMemory(0, 0, 0, 0).WithBackends(store.Backends{
+		ResponseStates: storetest.FaultyResponseStates{ResponseStateBackend: storetest.NewResponseStateBackend(time.Hour), Fault: slow},
+	}, store.AdapterOptions{ReadTimeout: time.Second})
+	defer func() { _ = st.Close(context.Background()) }()
+	h := newStateHarnessWithStore(t, st)
+	var ins tokenest.Inspection
+	for i := range 50 {
+		ins.Responses.ItemReferences = append(ins.Responses.ItemReferences, fmt.Sprint(i))
+	}
+	start := time.Now()
+	if _, ok := h.server.lookupResponsesState(context.Background(), "a", ins); ok {
+		t.Fatal("found")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("took %s", d)
+	}
+}
+
+func TestObserverForgetsEarlierOutput(t *testing.T) {
+	o := &responsesStateObserver{}
+	o.noteBody([]byte(`{"id":"resp_1","output":[{"type":"reasoning","id":"r"},{"type":"function_call","id":"f"}]}`))
+	o.noteBody([]byte(`{"id":"resp_1","output":[{"type":"message","id":"m"}]}`))
+	if o.lastItem != "m" || o.lastNonCall != "" {
+		t.Fatalf("last=%q nonCall=%q, want only m", o.lastItem, o.lastNonCall)
+	}
+}
+
 func TestObserverPicksItems(t *testing.T) {
 	for _, tc := range []struct{ output, last, nonCall string }{
 		{`[{"type":"reasoning","id":"r"},{"type":"message","id":"m"}]`, "m", ""},
 		{`[{"type":"reasoning","id":"r"},{"type":"function_call","id":"f"}]`, "f", "r"},
 		{`[{"type":"message","id":"m"},{"type":"custom_tool_call","id":"c"},{"type":"function_call","id":"f"}]`, "f", "m"},
+		{`[{"type":"reasoning","id":"r"},{"type":"computer_call","id":"1"},{"type":"local_shell_call","id":"2"},{"type":"shell_call","id":"3"},{"type":"apply_patch_call","id":"4"}]`, "4", "r"},
 		{`[{"type":"function_call","id":"e"},{"type":"function_call","id":"f"}]`, "f", ""},
 		{`[{"type":"message","id":"m"},{"type":"web_search_call","id":"w"}]`, "w", ""}, // the upstream runs it
 		{`[{"type":"reasoning","id":"r"},{"type":"message"},7]`, "r", ""},

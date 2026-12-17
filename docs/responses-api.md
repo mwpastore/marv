@@ -83,7 +83,7 @@ providers:
 
 An entry's `responses_state.ttl` restarts each time it is written. At `max_entries` the least recently used entry is dropped, and a follow-up to that state is then state marv does not know; `marv_response_state_evictions_total` counts these. `0` means the default for either setting.
 
-**`item_reference`.** Clients such as the Vercel AI SDK, with its default settings, resend the whole conversation and name earlier output by `item_reference`. marv sends such a request where the last item it knows is held, looking at the last 16 named. It remembers at most two items per stored response, its last one and, if that is a tool call the client runs, the last that is not, so a client that names only other items is not followed. Each counts toward `max_entries`.
+**`item_reference`.** Clients such as the Vercel AI SDK, with its default settings, resend the whole conversation and name earlier output by `item_reference`. marv sends such a request where the last item it knows is held, looking at the last 4 named. It remembers at most two items per stored response, its last one and, if that is a tool call the client runs, the last that is not, so a client that names only other items is not followed. Each counts toward `max_entries`.
 
 Such a conversation stays with its target, like any other that continues server-held state. For a virtual model that should keep choosing (classify again, escalate, fall back), have the client resend the items themselves with `store: false`, for that SDK `providerOptions.openai.store`. The SDK then drops the model's reasoning between turns unless the request also asks for it encrypted, with `include: ["reasoning.encrypted_content"]`.
 
