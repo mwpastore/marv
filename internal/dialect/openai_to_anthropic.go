@@ -48,17 +48,23 @@ type openAIStreamOpts struct {
 type openAIReasoning struct {
 	Effort    string `json:"effort,omitempty"`
 	MaxTokens int    `json:"max_tokens,omitempty"`
+	Summary   string `json:"summary,omitempty"`
 }
 
 type openAIMessage struct {
 	Role             string              `json:"role"`
 	Content          json.RawMessage     `json:"content,omitempty"`
+	Refusal          string              `json:"refusal,omitempty"`
 	Name             string              `json:"name,omitempty"`
 	ToolCallID       string              `json:"tool_call_id,omitempty"`
 	ToolCalls        []openAIToolCall    `json:"tool_calls,omitempty"`
 	FunctionCall     *openAIFunctionCall `json:"function_call,omitempty"`
 	ReasoningContent string              `json:"reasoning_content,omitempty"`
 	Reasoning        string              `json:"reasoning,omitempty"`
+	// MarvReasoning is encrypted reasoning on its way from a Messages request to a
+	// Responses API one (see ReasoningCarrier). It exists only between those two
+	// translators and is never sent anywhere.
+	MarvReasoning []string `json:"marv_reasoning,omitempty"`
 }
 
 type openAIContentPart struct {
@@ -115,6 +121,7 @@ type openAIChoice struct {
 type openAIResponseMsg struct {
 	Role             string              `json:"role"`
 	Content          *string             `json:"content"`
+	Refusal          string              `json:"refusal,omitempty"`
 	ReasoningContent string              `json:"reasoning_content,omitempty"`
 	Reasoning        string              `json:"reasoning,omitempty"`
 	ToolCalls        []openAIToolCall    `json:"tool_calls,omitempty"`
@@ -122,10 +129,15 @@ type openAIResponseMsg struct {
 }
 
 type openAIUsage struct {
-	PromptTokens        int                        `json:"prompt_tokens"`
-	CompletionTokens    int                        `json:"completion_tokens"`
-	TotalTokens         int                        `json:"total_tokens"`
-	PromptTokensDetails *openAIPromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	PromptTokens            int                            `json:"prompt_tokens"`
+	CompletionTokens        int                            `json:"completion_tokens"`
+	TotalTokens             int                            `json:"total_tokens"`
+	PromptTokensDetails     *openAIPromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *openAICompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+}
+
+type openAICompletionTokensDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
 }
 
 type openAIPromptTokensDetails struct {
@@ -199,6 +211,7 @@ type anthropicToolChoice struct {
 type anthropicThinking struct {
 	Type         string `json:"type"`
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
+	Display      string `json:"display,omitempty"`
 }
 
 type anthropicOutputConfig struct {
@@ -468,6 +481,11 @@ func openAIToAnthropicRequest(body []byte, upstreamModel string, opts *RequestOp
 			effort = strings.ToLower(strings.TrimSpace(in.Reasoning.Effort))
 		}
 		explicitBudget = in.Reasoning.MaxTokens
+	}
+	// A model declared reasoning: false is sent neither thinking nor an effort, and the
+	// drop is not recorded as a level adjustment (see RequestOptions.Reasoning).
+	if opts.Reasoning != nil && !*opts.Reasoning {
+		effort, explicitBudget = "", 0
 	}
 	// A declared thinking_form overrides the model-name rule; "none" sends no thinking
 	// configuration at all.
@@ -887,10 +905,11 @@ func thinkingBudgetForEffort(effort string, explicitBudget int) int {
 // The candidate level is derived first — the request's explicit effort when it
 // names an active thinking level, otherwise the budget ladder — and then always
 // runs through the mismatch policy against the target's supported set (its
-// thinking_levels, or {low, medium, high} when undeclared): nearest supported,
-// ties up. So a budget-only request on a {medium, xhigh} model yields xhigh,
-// not an unsupported high, and effort "none" falls back to the budget ladder
-// rather than emitting effort "none" beside adaptive thinking.
+// thinking_levels, or {low, medium, high} when undeclared or stated-empty):
+// nearest supported, ties up. So a budget-only request on a {medium, xhigh}
+// model yields xhigh, not an unsupported high, and effort "none" falls back
+// to the budget ladder rather than emitting effort "none" beside adaptive
+// thinking.
 func adaptiveEffortForBudget(effort string, budget int, opts *RequestOptions) string {
 	candidate := ""
 	if thinking.IsValid(effort) && effort != "none" {

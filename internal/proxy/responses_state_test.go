@@ -160,6 +160,11 @@ type stateHarness struct {
 // virtual/auto prefers multi and falls back to other.
 func newStateHarness(t *testing.T) *stateHarness {
 	t.Helper()
+	return newStateHarnessWithStore(t, store.NewMemory(0, 0, 0, 0))
+}
+
+func newStateHarnessWithStore(t *testing.T, st *store.Store) *stateHarness {
+	t.Helper()
 	h := &stateHarness{t: t, multi: newStateUpstream(t, "multi"), other: newStateUpstream(t, "other"), home: newStateUpstream(t, "home")}
 	cfg, err := config.Load([]byte(`
 version: 2
@@ -210,7 +215,7 @@ virtual_providers:
 		t.Fatalf("catalog: %v", err)
 	}
 	cat.RefreshAll(context.Background())
-	rt, err := router.New(cfg, cat, nil)
+	rt, err := router.NewWithStore(cfg, cat, nil, st)
 	if err != nil {
 		t.Fatalf("router: %v", err)
 	}
@@ -259,7 +264,7 @@ func (h *stateHarness) lastRecord() telemetry.DecisionRecord {
 }
 
 func (h *stateHarness) state(virtualKeyID, kind, id string) (store.ResponseState, bool) {
-	return h.server.router.ResponseStates().Get(store.ResponseStateKey{VirtualKeyID: virtualKeyID, Kind: kind, ID: id})
+	return h.server.router.ResponseStates().Get(context.Background(), store.ResponseStateKey{VirtualKeyID: virtualKeyID, Kind: kind, ID: id})
 }
 
 // A chain of turns on a provider with several keys stays on the key that created the
@@ -344,14 +349,21 @@ func TestResponsesStateFollowUpOnVirtualModel(t *testing.T) {
 // and on a concrete model the request goes out as before and the upstream answers.
 func TestResponsesStateUnknownIsHandledAsBefore(t *testing.T) {
 	h := newStateHarness(t)
-	for _, body := range []string{
-		`{"model":"virtual/auto","input":"hi","previous_response_id":"resp_elsewhere"}`,
-		`{"model":"virtual/auto","input":"hi","conversation":"conv_elsewhere"}`,
-		`{"model":"virtual/auto","input":[{"type":"item_reference","id":"msg_1"}]}`,
+	const unknown = "must name a concrete model"
+	for _, tc := range []struct{ rest, errHas, refusal string }{
+		{`"input":"hi","previous_response_id":"resp_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
+		{`"input":"hi","conversation":"conv_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
+		// Named only by an item_reference, the client is told how to do without.
+		{`"input":[{"type":"item_reference","id":"msg_1"}]}`, "set store: false", telemetry.StateRefusalItemReference},
+		{`"input":[{"type":"item_reference","id":"msg_1"}],"previous_response_id":"resp_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
+		{`"input":[{"type":"item_reference","id":"msg_1"}],"conversation":"conv_elsewhere"}`, unknown, telemetry.StateRefusalUnknown},
 	} {
-		a := h.post("vk-a", body)
-		if a.status != http.StatusBadRequest || !strings.Contains(a.body, "must name a concrete model") {
-			t.Fatalf("%s: %d %s", body, a.status, a.body)
+		a := h.post("vk-a", `{"model":"virtual/auto",`+tc.rest)
+		if a.status != http.StatusBadRequest || !strings.Contains(a.body, tc.errHas) {
+			t.Fatalf("%s: %d %s", tc.rest, a.status, a.body)
+		}
+		if got := h.lastRecord().StateRefusal; got != tc.refusal {
+			t.Fatalf("%s: state_refusal = %q, want %q", tc.rest, got, tc.refusal)
 		}
 	}
 	if n := h.multi.hits() + h.other.hits(); n != 0 {
@@ -361,8 +373,8 @@ func TestResponsesStateUnknownIsHandledAsBefore(t *testing.T) {
 	if a.status != http.StatusBadRequest || !strings.Contains(a.body, "previous_response_not_found") {
 		t.Fatalf("concrete model: expected the upstream's own answer, got %d %s", a.status, a.body)
 	}
-	if rec := h.lastRecord(); rec.StatePin != "" {
-		t.Fatalf("unknown state is not pinned: %q", rec.StatePin)
+	if rec := h.lastRecord(); rec.StatePin != "" || rec.StateRefusal != "" {
+		t.Fatalf("unknown state on a concrete model is neither pinned nor refused by marv: %q %q", rec.StatePin, rec.StateRefusal)
 	}
 	// A failed request teaches nothing about the response it named.
 	if _, ok := h.state("a", store.ResponseStateResponse, "resp_elsewhere"); ok {
@@ -458,8 +470,8 @@ func TestResponsesStateDoesNotLeaveTheVirtualModel(t *testing.T) {
 	if h.multi.hits() != multiBefore || h.other.hits() != otherBefore {
 		t.Fatalf("the refused request reached an upstream")
 	}
-	if rec := h.lastRecord(); rec.StatePin != "" {
-		t.Fatalf("record state_pin = %q", rec.StatePin)
+	if rec := h.lastRecord(); rec.StatePin != "" || rec.StateRefusal != telemetry.StateRefusalNotRouted {
+		t.Fatalf("record state_pin = %q, state_refusal = %q", rec.StatePin, rec.StateRefusal)
 	}
 	// The virtual model that does route there still follows the state.
 	if b := h.post("vk-a", fmt.Sprintf(`{"model":"virtual/auto","input":"more","previous_response_id":%q}`, first.id)); b.status != http.StatusOK || b.model != "other/m" {
@@ -508,7 +520,7 @@ func TestResponsesStateNotRememberedWhenUnusable(t *testing.T) {
 			t.Errorf("%s: response %s was remembered", body, a.id)
 		}
 	}
-	if n := h.server.router.ResponseStates().Len(); n != 0 {
+	if n := h.server.router.ResponseStates().Approx(); n != 0 {
 		t.Fatalf("store has %d entries, want none", n)
 	}
 }
@@ -611,12 +623,12 @@ func TestResponsesStateObserver(t *testing.T) {
 	} {
 		obs := &responsesStateObserver{}
 		obs.noteBody([]byte(body))
-		h.server.rememberResponsesState("a", tokenest.Inspection{}, obs, cand, "ko")
+		h.server.rememberResponsesState(context.Background(), "a", tokenest.Inspection{}, obs, cand, "ko")
 	}
 	failedStream := &responsesStateObserver{}
 	failedStream.noteLine([]byte(`data: {"type":"response.created","response":{"id":"resp_s","status":"in_progress","store":true}}`))
 	failedStream.noteLine([]byte(`data: {"type":"response.failed","response":{"id":"resp_s"}}`))
-	h.server.rememberResponsesState("a", tokenest.Inspection{}, failedStream, cand, "ko")
+	h.server.rememberResponsesState(context.Background(), "a", tokenest.Inspection{}, failedStream, cand, "ko")
 	// A cancelled stream: the event decides even though its response object says nothing.
 	cancelled := &responsesStateObserver{}
 	cancelled.noteLine([]byte(`data: {"type":"response.created","response":{"id":"resp_x","status":"in_progress","store":true}}`))
@@ -624,13 +636,13 @@ func TestResponsesStateObserver(t *testing.T) {
 	if !cancelled.failed {
 		t.Fatalf("response.cancelled was not seen: %+v", *cancelled)
 	}
-	h.server.rememberResponsesState("a", tokenest.Inspection{}, cancelled, cand, "ko")
-	if n := h.server.router.ResponseStates().Len(); n != 0 {
+	h.server.rememberResponsesState(context.Background(), "a", tokenest.Inspection{}, cancelled, cand, "ko")
+	if n := h.server.router.ResponseStates().Approx(); n != 0 {
 		t.Fatalf("%d failed or cancelled responses were remembered", n)
 	}
 	ok := &responsesStateObserver{}
 	ok.noteBody([]byte(`{"id":"resp_ok","status":"completed","store":true}`))
-	h.server.rememberResponsesState("a", tokenest.Inspection{}, ok, cand, "ko")
+	h.server.rememberResponsesState(context.Background(), "a", tokenest.Inspection{}, ok, cand, "ko")
 	if _, known := h.state("a", store.ResponseStateResponse, "resp_ok"); !known {
 		t.Fatalf("a completed response was not remembered")
 	}
@@ -642,7 +654,7 @@ func TestResponsesStateObserver(t *testing.T) {
 	} {
 		obs := &responsesStateObserver{}
 		obs.noteBody([]byte(body))
-		h.server.rememberResponsesState("a", tokenest.Inspection{}, obs, cand, "ko")
+		h.server.rememberResponsesState(context.Background(), "a", tokenest.Inspection{}, obs, cand, "ko")
 	}
 	if st, _ := h.state("a", store.ResponseStateConversation, "conv_k"); st.Tokens != 640 {
 		t.Fatalf("conversation size after a turn without usage = %d, want 640", st.Tokens)

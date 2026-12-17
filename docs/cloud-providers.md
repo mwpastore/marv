@@ -1,6 +1,6 @@
 # Cloud providers and models
 
-How marv talks to hosted APIs (Anthropic, OpenAI, OpenRouter, anything OpenAI-compatible) and how their models appear to clients. For self-hosted servers see [local-providers.md](local-providers.md).
+How marv talks to hosted APIs (Anthropic, OpenAI, Google Gemini, OpenRouter, xAI, Groq, Mistral, DeepSeek, Cerebras, Together, Fireworks, anything OpenAI-compatible) and how their models appear to clients. The OpenAI-compatible hosted APIs and their per-host quirks are detailed in [openai-compatible-hosts.md](openai-compatible-hosts.md). For self-hosted servers see [local-providers.md](local-providers.md).
 
 ## Configuration schema
 
@@ -8,15 +8,19 @@ The keys this page covers, with defaults. `<angle brackets>` are placeholders; t
 
 ```yaml
 providers:
-  <name>:                          # anthropic | openai | openrouter | typesafe | any other ID
+  <name>:                          # see the provider-name table below; any other ID also works
     endpoint:
-      base_url: <url>              # default from the name for the four above (table below);
+      base_url: <url>              # default from the name for the providers in the table below;
                                    # required otherwise; a trailing / or /v1 is dropped
+      engine: gemini               # default for name google and for any base_url on
+                                   # generativelanguage.googleapis.com; see Google Gemini below
       dialects: [<dialect>, ...]   # openai | anthropic | typesafe, primary first, no duplicates
                                    # default [openai]; name anthropic -> [anthropic];
-                                   # name typesafe or engine ollaya -> [typesafe]
+                                   # name typesafe or engine ollaya -> [typesafe];
+                                   # names deepseek and fireworks -> [openai, anthropic];
                                    # typesafe cannot be combined with another dialect
-      dialect_base_urls:           # default none: every dialect uses base_url
+      dialect_base_urls:           # default none (name deepseek injects its anthropic base);
+                                   # an entry you write always wins
         <non-primary dialect>: <url>
       dialect_auth:                # bearer | x-api-key | both; default inferred per dialect:
         <dialect>: <style>         # openai -> bearer; anthropic -> x-api-key, or both when
@@ -42,8 +46,16 @@ A provider is a named upstream under `providers:`. Wire settings live under `end
 |---|---|---|
 | `anthropic` | `[anthropic]` | `https://api.anthropic.com` |
 | `openai` | `[openai]` | `https://api.openai.com` |
+| `google` | `[openai]` | `https://generativelanguage.googleapis.com/v1beta/openai` (see [Google Gemini](#google-gemini)) |
 | `openrouter` | `[openai]` | `https://openrouter.ai/api` |
 | `typesafe` | `[typesafe]` | `https://api.typesafe.ai` (see [typesafe.md](typesafe.md)) |
+| `xai` | `[openai]` | `https://api.x.ai` |
+| `groq` | `[openai]` | `https://api.groq.com/openai` |
+| `mistral` | `[openai]` | `https://api.mistral.ai` |
+| `deepseek` | `[openai, anthropic]` | `https://api.deepseek.com` (anthropic: `https://api.deepseek.com/anthropic`) |
+| `cerebras` | `[openai]` | `https://api.cerebras.ai` |
+| `together` | `[openai]` | `https://api.together.xyz` |
+| `fireworks` | `[openai, anthropic]` | `https://api.fireworks.ai/inference` |
 | anything else | `[openai]` | required |
 
 ```yaml
@@ -51,15 +63,42 @@ providers:
   anthropic:
     keys: ["${env.ANTHROPIC_API_KEY}"]
     passthrough: ["claude-*-5-5"]
+  google:
+    keys: ["${env.GOOGLE_API_KEY}"]
+    passthrough: ["gemini-4-neon"]
   openrouter:
     keys: ["${env.OPENROUTER_API_KEY}"]
     passthrough: ["qwen/qwen3.8-27b"]
-  together:                       # any other OpenAI-compatible host
-    endpoint: {base_url: https://api.together.xyz}
-    keys: ["${env.TOGETHER_API_KEY}"]
+  groq:                           # a named OpenAI-compatible host needs only a key
+    keys: ["${env.GROQ_API_KEY}"]
+  my-gateway:                     # any other OpenAI-compatible host
+    endpoint: {base_url: https://llm.internal.example.com}
+    keys: ["${env.GATEWAY_API_KEY}"]
 ```
 
-`local` defaults to `false`: a provider is non-local unless it says otherwise, which is what makes [`:local-only`](privacy.md) fail closed.
+The OpenAI-compatible hosted names in the table (xAI, Groq, Mistral, DeepSeek, Cerebras, Together, Fireworks) have their own page — path prefixes, dialect defaults and the DeepSeek/Fireworks exception, the Cerebras public-endpoint merge, and their Anthropic Messages endpoints: [openai-compatible-hosts.md](openai-compatible-hosts.md).
+
+`local` defaults to `false`: a provider is non-local unless it says otherwise, which is what makes [`:local-only`](privacy.md) fail closed. A provider named after a cloud endpoint (any row in the table above) must not also say `local: true` without stating its own `endpoint.base_url`: the name would silently resolve to the public cloud URL while the privacy machinery treats it as on-prem, so startup rejects it.
+
+## Google Gemini
+
+marv talks to the Gemini API through its OpenAI-compatibility layer. A provider named `google` needs only a key; any other provider name whose `base_url` is on `generativelanguage.googleapis.com` behaves the same, because `endpoint.engine` defaults to `gemini` for that host. Set `endpoint.engine: gemini` yourself when the API is reached through another host, such as a gateway.
+
+```yaml
+providers:
+  google:
+    keys: ["${env.GOOGLE_API_KEY}"]
+    passthrough: ["gemini-4-neon", "gemini-3.8-flash"]
+```
+
+What the engine does:
+
+- **Bare model IDs.** Gemini lists every model as `models/<id>`; marv drops the prefix, so `passthrough`, aliases and route targets name `gemini-4-neon` and clients call `google/gemini-4-neon`.
+- **Limits from the native model list.** The compatibility list states nothing but the ID, so marv also reads `GET /v1beta/models` on the same host (derived from a `base_url` ending in `/openai`, sent with `x-goog-api-key`) for `inputTokenLimit`, `outputTokenLimit` and `thinking`. It is optional: if it fails, discovery carries on without it.
+- **Thought signatures on tool calls.** Gemini 3 and later answer `400` ("Function call is missing a thought_signature") when the first tool call of an assistant turn comes back without the signature Gemini issued for it. The signature rides in `tool_calls[].extra_content.google.thought_signature`, which the Anthropic and Responses wire formats cannot carry and many OpenAI clients drop, and a conversation that started on another model never had one. marv therefore remembers the real signature Gemini returns with each tool call — on non-streaming answers and on streamed chunks, passthrough and translated alike — scoped to the provider and virtual key that saw it, kept in a bounded in-memory store (24h TTL, 20000-entry LRU cap, lost on restart), and restores it on the first tool call of a later turn instead of the placeholder. On a multi-key provider the signature is scoped per provider, not per upstream key, and whether Gemini binds a signature to the issuing key is unverified. When no signature is known for the tool call (history from another model, forgotten, a client that dropped `extra_content`, or a tool-call ID reused for a different call within the TTL), marv sends the placeholder Gemini documents for this case, `skip_thought_signature_validator`; a signature the client does send is passed through untouched. Both outcomes are logged at debug level with restored and placeholder counts whenever a request signs a tool call. This is one of the two places where a same-dialect request body is changed beyond `model` (the other is the rejected-field scrub below). Google notes that skipping validation may reduce answer quality across tool steps, so an OpenAI-dialect client that echoes `extra_content` back gets the best results.
+- **Rejected request fields are dropped.** The compat layer answers `400` ("Invalid JSON payload received. Unknown name ...") on top-level request fields it does not know, and ten OpenAI Chat Completions fields were confirmed to trip it by a live authenticated probe: `store`, `logprobs`, `top_logprobs`, `seed`, `frequency_penalty`, `logit_bias`, `prediction`, `functions`, `function_call` and `prompt_cache_key`. The engine drops them from every Gemini-bound chat-completions body (field audit 2026-12-13, issue #112; the audit supersedes community-reported 400s, two of which — `presence_penalty` and `parallel_tool_calls` — the layer now accepts). Every drop is logged at debug level naming the request and the fields. Note the semantic consequence for legacy fields: a client that sends OpenAI's legacy `functions`/`function_call` loses tool calling on a Gemini provider — the request proceeds with a prose answer instead of the vendor's 400 — and `logit_bias` is silently ignored; use `tools`/`tool_choice` for Gemini-bound models. Fields the probe confirmed **known** are never dropped, even when a model gates them: `presence_penalty` and `n` answer a model-capability 400 ("... is not enabled for this model"), and `parallel_tool_calls`, `stop`, `user`, `modalities`, `audio`, `stream_options`, `service_tier`, `temperature`, `top_p` and both `max_tokens` spellings are accepted — a vendor error on those surfaces rather than being silently scrubbed.
+
+The engine requires `openai` as the primary dialect. Gemini does not serve the Responses API, and marv never translates `/v1/responses` requests ([responses-api.md](responses-api.md)): declare `default_capabilities: {responses_api: false}` so they are never routed to it, and use `/v1/chat/completions` for Gemini. `reasoning_effort` is passed through as sent, and the accepted values differ by model (`gemini-4-neon` takes `none`, `low`, `medium`, `high` and `xhigh`); declare `thinking_levels` per model if translated requests should be mapped onto them ([capabilities.md](capabilities.md)).
 
 ## Addressing
 
@@ -90,6 +129,7 @@ Aggregators, notably OpenRouter, list *variants* as separate IDs (`vendor/model:
 - Exposed variants carry `marv_variant_of` in [`GET /v1/models`](model-list.md), linking them to their exposed base model (never to an unexposed base, never for an aliased model whose upstream ID stays hidden, and suppressed for keys whose `allowed_models` cannot see the base).
 - A variant routes as a plain passthrough to the raw upstream ID, may be used verbatim as a route, classifier or fallback target or in `allowed_models`, and inherits any capabilities override configured on its base.
 - Capability *detection* is unchanged: known aggregator routing tags (`:free`, `:nitro`, ...) are stripped for the embedded-table lookup, and other suffixes stay capability-neutral (fail open).
+- **`:batch` is not a variant.** IDs tagged `:batch` (`vendor/model:batch`, also stacked as in `model:batch:free`) are for the upstream's separate batch endpoint and do not answer the inference routes marv serves. Discovery drops them: no passthrough wildcard exposes them, they are absent from `GET /v1/models`, and a route, classifier or fallback target naming one fails verification as not listed by the provider.
 
 ## Aliasing
 
@@ -110,7 +150,7 @@ Hosted providers are health-checked without spending tokens (reachability and `/
 
 ## Capabilities of cloud models
 
-marv ships an offline table of well-known hosted models (vision, tools, structured outputs, reasoning, token limits) and also reads vendor model lists (Anthropic's `/v1/models`, OpenRouter's) when it can. Anything it gets wrong can be overridden per provider or model. See [capabilities.md](capabilities.md).
+marv ships an offline table of well-known hosted models (vision, tools, structured outputs, reasoning, token limits) and also reads vendor model lists (Anthropic's `/v1/models`, OpenRouter's, Gemini's native list, Cerebras's public list) when it can. It also reads Fireworks' undocumented `/inference/v1/models` (per-entry `context_length`, `supports_image_input`, `supports_tools`) on the OpenAI wire; see [capabilities.md](capabilities.md) for the mapping, for why its `routers/...` entries are kept on that wire, and for the one operational consequence of what it does *not* map: `supports_chat` is unread, so a non-chat entry stays listed and fails open. Anything it gets wrong can be overridden per provider or model.
 
 ## Cross-dialect use
 

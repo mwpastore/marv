@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -10,17 +11,22 @@ import (
 )
 
 func TestNewMemoryValidates(t *testing.T) {
-	if err := NewMemory(0, 0).Validate(); err != nil {
+	if err := NewMemory(0, 0, 0, 0).Validate(); err != nil {
 		t.Fatalf("NewMemory: %v", err)
 	}
-	full := NewMemory(1, time.Minute)
+	full := NewMemory(1, time.Minute, 0, 0)
+	if r, ok := full.EncryptedReasoning.(*MemoryThoughtSignatures); !ok || r.maxBytes != DefaultEncryptedReasoningMaxBytes || full.EncryptedReasoning == full.ThoughtSignatures {
+		t.Errorf("encrypted reasoning needs its own store, bounded in bytes")
+	}
 	for name, st := range map[string]*Store{
-		"nil store":          nil,
-		"no sessions":        {Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
-		"no drains":          {Sessions: full.Sessions, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
-		"no overrides":       {Sessions: full.Sessions, Drains: full.Drains, ResponseStates: full.ResponseStates},
-		"no response states": {Sessions: full.Sessions, Drains: full.Drains, Overrides: full.Overrides},
-		"empty literal":      {},
+		"nil store":              nil,
+		"no sessions":            {Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
+		"no drains":              {Sessions: full.Sessions, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
+		"no overrides":           {Sessions: full.Sessions, Drains: full.Drains, ResponseStates: full.ResponseStates},
+		"no response states":     {Sessions: full.Sessions, Drains: full.Drains, Overrides: full.Overrides},
+		"no thought signatures":  {Sessions: full.Sessions, Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates},
+		"no encrypted reasoning": {Sessions: full.Sessions, Drains: full.Drains, Overrides: full.Overrides, ResponseStates: full.ResponseStates, ThoughtSignatures: full.ThoughtSignatures},
+		"empty literal":          {},
 	} {
 		if err := st.Validate(); err == nil {
 			t.Errorf("%s: Validate accepted it", name)
@@ -68,9 +74,9 @@ func TestMemorySessionsRoundTripAndKeyScope(t *testing.T) {
 	s, clk := newClockedSessions(10, time.Minute)
 	floors := map[string]string{"virtual/m": "big"}
 	k := sessKey("a")
-	s.Set(k, SessionPin{TargetID: "p/x", VirtualModelID: "virtual/m", ClassName: "big", ClassIndex: 2, Floors: floors})
+	s.Set(context.Background(), k, SessionPin{TargetID: "p/x", VirtualModelID: "virtual/m", ClassName: "big", ClassIndex: 2, Floors: floors})
 
-	got, ok := s.Get(k)
+	got, ok := s.Get(context.Background(), k)
 	if !ok || got.TargetID != "p/x" || got.ClassName != "big" || got.ClassIndex != 2 || got.Floors["virtual/m"] != "big" {
 		t.Fatalf("Get = %+v, %v", got, ok)
 	}
@@ -82,75 +88,75 @@ func TestMemorySessionsRoundTripAndKeyScope(t *testing.T) {
 	local := k
 	local.LocalOnly = true
 	for _, other := range []SessionKey{local, {VirtualKeyID: "vk2", BaseModel: k.BaseModel, SessionID: "a"}, {VirtualKeyID: "vk", BaseModel: "virtual/n", SessionID: "a"}, sessKey("b")} {
-		if _, ok := s.Get(other); ok {
+		if _, ok := s.Get(context.Background(), other); ok {
 			t.Fatalf("pin leaked to key %+v", other)
 		}
 	}
 
 	// Set replaces the whole pin without growing the store.
-	s.Set(k, SessionPin{TargetID: "p/y"})
-	if got, _ := s.Get(k); got.TargetID != "p/y" || got.Floors != nil || s.Len() != 1 {
-		t.Fatalf("replace: pin=%+v len=%d", got, s.Len())
+	s.Set(context.Background(), k, SessionPin{TargetID: "p/y"})
+	if got, _ := s.Get(context.Background(), k); got.TargetID != "p/y" || got.Floors != nil || s.Approx() != 1 {
+		t.Fatalf("replace: pin=%+v len=%d", got, s.Approx())
 	}
 
-	s.Delete(k)
-	s.Delete(k) // deleting a missing key is a no-op
-	if _, ok := s.Get(k); ok || s.Len() != 0 {
-		t.Fatalf("Delete left the pin behind (len=%d)", s.Len())
+	s.Delete(context.Background(), k)
+	s.Delete(context.Background(), k) // deleting a missing key is a no-op
+	if _, ok := s.Get(context.Background(), k); ok || s.Approx() != 0 {
+		t.Fatalf("Delete left the pin behind (len=%d)", s.Approx())
 	}
 }
 
 func TestMemorySessionsTTL(t *testing.T) {
 	s, clk := newClockedSessions(10, time.Minute)
 	k := sessKey("a")
-	s.Set(k, SessionPin{TargetID: "p/x"})
+	s.Set(context.Background(), k, SessionPin{TargetID: "p/x"})
 
 	// Exactly ttl old is still live; expiry is strictly after.
 	clk.advance(time.Minute)
-	if _, ok := s.Get(k); !ok {
+	if _, ok := s.Get(context.Background(), k); !ok {
 		t.Fatal("pin exactly ttl old must still be served")
 	}
 	// Get does not refresh UpdatedAt: only a new Set does.
 	clk.advance(time.Nanosecond)
-	if _, ok := s.Get(k); ok {
+	if _, ok := s.Get(context.Background(), k); ok {
 		t.Fatal("pin older than ttl must not be served")
 	}
-	if s.Len() != 0 {
-		t.Fatalf("an expired pin found by Get must be evicted, len=%d", s.Len())
+	if s.Approx() != 0 {
+		t.Fatalf("an expired pin found by Get must be evicted, len=%d", s.Approx())
 	}
 
 	// An explicit UpdatedAt is kept, so a pin can be stored already expired.
-	s.Set(k, SessionPin{TargetID: "p/x", UpdatedAt: clk.now().Add(-2 * time.Minute)})
-	if _, ok := s.Get(k); ok {
+	s.Set(context.Background(), k, SessionPin{TargetID: "p/x", UpdatedAt: clk.now().Add(-2 * time.Minute)})
+	if _, ok := s.Get(context.Background(), k); ok {
 		t.Fatal("explicit stale UpdatedAt must be honoured")
 	}
 }
 
 func TestMemorySessionsLRUBound(t *testing.T) {
 	s, _ := newClockedSessions(2, time.Hour)
-	s.Set(sessKey("a"), SessionPin{TargetID: "a"})
-	s.Set(sessKey("b"), SessionPin{TargetID: "b"})
-	s.Get(sessKey("a")) // a is now most recent; b is the eviction candidate
-	s.Set(sessKey("c"), SessionPin{TargetID: "c"})
+	s.Set(context.Background(), sessKey("a"), SessionPin{TargetID: "a"})
+	s.Set(context.Background(), sessKey("b"), SessionPin{TargetID: "b"})
+	s.Get(context.Background(), sessKey("a")) // a is now most recent; b is the eviction candidate
+	s.Set(context.Background(), sessKey("c"), SessionPin{TargetID: "c"})
 
-	if s.Len() != 2 {
-		t.Fatalf("len=%d, want the bound 2", s.Len())
+	if s.Approx() != 2 {
+		t.Fatalf("len=%d, want the bound 2", s.Approx())
 	}
-	if _, ok := s.Get(sessKey("b")); ok {
+	if _, ok := s.Get(context.Background(), sessKey("b")); ok {
 		t.Fatal("least recently used pin b should have been evicted")
 	}
 	for _, id := range []string{"a", "c"} {
-		if _, ok := s.Get(sessKey(id)); !ok {
+		if _, ok := s.Get(context.Background(), sessKey(id)); !ok {
 			t.Fatalf("pin %s should have survived", id)
 		}
 	}
 	// Re-setting an existing key counts as use and never evicts.
-	s.Set(sessKey("a"), SessionPin{TargetID: "a2"})
-	s.Set(sessKey("d"), SessionPin{TargetID: "d"})
-	if _, ok := s.Get(sessKey("c")); ok {
+	s.Set(context.Background(), sessKey("a"), SessionPin{TargetID: "a2"})
+	s.Set(context.Background(), sessKey("d"), SessionPin{TargetID: "d"})
+	if _, ok := s.Get(context.Background(), sessKey("c")); ok {
 		t.Fatal("c should have been evicted after a was refreshed")
 	}
-	if got, ok := s.Get(sessKey("a")); !ok || got.TargetID != "a2" {
+	if got, ok := s.Get(context.Background(), sessKey("a")); !ok || got.TargetID != "a2" {
 		t.Fatalf("a = %+v, %v", got, ok)
 	}
 }
@@ -165,16 +171,16 @@ func TestMemorySessionsConcurrent(t *testing.T) {
 				k := sessKey(fmt.Sprintf("s%d", (w*ops+i)%(bound*2)))
 				switch i % 4 {
 				case 0, 1:
-					s.Set(k, SessionPin{TargetID: "t", Floors: map[string]string{"vm": "c"}})
+					s.Set(context.Background(), k, SessionPin{TargetID: "t", Floors: map[string]string{"vm": "c"}})
 				case 2:
-					if pin, ok := s.Get(k); ok && pin.Floors["vm"] != "c" {
+					if pin, ok := s.Get(context.Background(), k); ok && pin.Floors["vm"] != "c" {
 						t.Errorf("torn pin %+v", pin)
 					}
 				case 3:
 					if i%40 == 3 {
-						s.Delete(k)
+						s.Delete(context.Background(), k)
 					}
-					if n := s.Len(); n > bound {
+					if n := s.Approx(); n > bound {
 						t.Errorf("len %d exceeds bound %d", n, bound)
 					}
 				}
@@ -182,7 +188,7 @@ func TestMemorySessionsConcurrent(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if n := s.Len(); n > bound {
+	if n := s.Approx(); n > bound {
 		t.Fatalf("len %d exceeds bound %d", n, bound)
 	}
 }

@@ -76,6 +76,14 @@ providers:
 virtual_providers:
   virtual:
     models:
+      declared-only:
+        type: simple
+        route:
+          target: declared/m
+      bare-only:
+        type: simple
+        route:
+          target: bare/m
       declared-first:
         type: simple
         route:
@@ -122,35 +130,67 @@ func (h *responsesCapsHarness) post(t *testing.T, path, body string) (int, http.
 }
 
 // A provider declared responses_api: false is pruned before dispatch (it is never asked)
-// for a /v1/responses request that needs the Responses API itself, here a built-in
-// tool. Its other endpoints are unaffected.
+// for every /v1/responses request, a plain function-tool one included: /v1/responses is
+// relayed only, never translated to Chat Completions. Its other endpoints are unaffected.
 func TestResponsesAPICapabilityPrunesBeforeDispatch(t *testing.T) {
 	h := newResponsesCapsHarness(t)
-	const nativeOnly = `,"input":"hi","tools":[{"type":"web_search"}]}`
+	// The pruned upstream could answer Chat Completions: if marv translated, it would succeed.
+	h.declared.serveChat.Store(true)
+	for _, rest := range []string{
+		`,"input":"hi"}`,
+		`,"input":[{"role":"user","content":"Weather in Oslo?"}],"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}`,
+		`,"input":"hi","tools":[{"type":"web_search"}]}`,
+	} {
+		// A virtual model goes to its native target, and the request reaches it untouched
+		// apart from the model.
+		req := `{"model":"virtual/declared-first"` + rest
+		status, hdr, body := h.post(t, responsesPath, req)
+		if status != http.StatusOK || hdr.Get("X-Marv-Model") != "good/m" || !strings.Contains(body, "from-good") {
+			t.Fatalf("%s: expected good/m to serve, got status=%d model=%q body=%s", rest, status, hdr.Get("X-Marv-Model"), body)
+		}
+		if got, want := h.good.lastBody(), `{"model":"m"`+rest; got != want {
+			t.Fatalf("the native target must get the request unchanged apart from the model:\n got %s\nwant %s", got, want)
+		}
+		if paths := h.good.pathsSeen(); paths[len(paths)-1] != responsesPath {
+			t.Fatalf("the native target must be asked at %s, got %v", responsesPath, paths)
+		}
 
-	status, hdr, body := h.post(t, responsesPath, `{"model":"virtual/declared-first"`+nativeOnly)
-	if status != http.StatusOK || hdr.Get("X-Marv-Model") != "good/m" || !strings.Contains(body, "from-good") {
-		t.Fatalf("expected good/m to serve, got status=%d model=%q body=%s", status, hdr.Get("X-Marv-Model"), body)
+		// Named directly there is nowhere else to go: the client is told why, and the
+		// upstream is still not asked.
+		status, _, body = h.post(t, responsesPath, `{"model":"declared/m"`+rest)
+		if status != http.StatusBadRequest || !strings.Contains(body, "Responses API") || !strings.Contains(body, "set in marv's config") ||
+			!strings.Contains(body, "relayed only to upstreams that serve it and are not translated") ||
+			!strings.Contains(body, "use /v1/chat/completions or /v1/messages for this model") {
+			t.Fatalf("%s: expected a 400 saying /v1/responses is relay-only, got %d: %s", rest, status, body)
+		}
 	}
 	if n := h.declared.hits.Load(); n != 0 {
-		t.Fatalf("a provider declared responses_api: false must not be sent a request that needs the Responses API, got %d", n)
+		t.Fatalf("a provider declared responses_api: false must not be sent a /v1/responses request in any form, got %d: %v", n, h.declared.pathsSeen())
 	}
 
-	// Named directly there is nowhere else to go: the client is told why, and the
-	// upstream is still not asked.
-	status, _, body = h.post(t, responsesPath, `{"model":"declared/m"`+nativeOnly)
-	if status != http.StatusBadRequest || !strings.Contains(body, "Responses API") || !strings.Contains(body, "set in marv's config") {
-		t.Fatalf("expected a 400 naming the Responses API and its source, got %d: %s", status, body)
+	// The same model still takes Chat Completions requests.
+	if status, _, _ := h.post(t, "/v1/chat/completions", `{"model":"declared/m","messages":[{"role":"user","content":"hi"}]}`); status != http.StatusOK {
+		t.Fatalf("responses_api: false must not affect /v1/chat/completions, got %d", status)
 	}
-	if n := h.declared.hits.Load(); n != 0 {
-		t.Fatalf("upstream was asked despite responses_api: false (%d hits)", n)
-	}
-
-	// The same model still takes Chat Completions requests (the mock answers 404 there,
-	// which is the upstream's answer, not a marv capability rejection).
-	h.post(t, "/v1/chat/completions", `{"model":"declared/m","messages":[{"role":"user","content":"hi"}]}`)
 	if n := h.declared.hits.Load(); n != 1 {
 		t.Fatalf("responses_api: false must not affect /v1/chat/completions (hits=%d)", n)
+	}
+}
+
+// A virtual model none of whose targets can ever serve the request answers 400, not a 503
+// that clients retry.
+func TestResponsesUnservableVirtualModelIsClientError(t *testing.T) {
+	h := newResponsesCapsHarness(t)
+	status, _, body := h.post(t, responsesPath, `{"model":"virtual/declared-only","input":"hi"}`)
+	if status != http.StatusBadRequest || !strings.Contains(body, "virtual/declared-only") || !strings.Contains(body, responsesRelayOnly) {
+		t.Fatalf("no target serves the API: expected a 400 with the relay-only reason, got %d: %s", status, body)
+	}
+	status, _, body = h.post(t, responsesPath, `{"model":"virtual/bare-only","input":"hi","tools":[{"type":"web_search"}]}`)
+	if status != http.StatusBadRequest || !strings.Contains(body, "hosted tools") {
+		t.Fatalf("no target supports the hosted tool: expected a 400 saying so, got %d: %s", status, body)
+	}
+	if n := h.declared.hits.Load() + h.bare.hits.Load(); n != 0 {
+		t.Fatalf("an unservable request reached an upstream (%d hits)", n)
 	}
 }
 
@@ -305,5 +345,126 @@ providers:
 	}
 	if got, _ := sent["max_completion_tokens"].(float64); got != 64 {
 		t.Fatalf("declared output_limit_field not applied: %s", sentBody())
+	}
+}
+
+// A declared responses_api value is published to clients in both the listing and the
+// single-model path.
+func TestDeclaredResponsesAPIVisibleInClientListings(t *testing.T) {
+	h := newResponsesCapsHarness(t)
+	for _, path := range []string{"/v1/models", "/v1/models/tools/m"} {
+		resp, err := http.Get(h.url + path)
+		if err != nil {
+			t.Fatalf("get %s: %v", path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", path, resp.StatusCode, b)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(b, &doc); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		found := false
+		check := func(obj map[string]any) {
+			id, _ := obj["id"].(string)
+			if id != "tools/m" {
+				return
+			}
+			found = true
+			caps, _ := obj["marv_capabilities"].(map[string]any)
+			if caps == nil {
+				t.Fatalf("%s: tools/m must publish its declared capabilities, body=%s", path, b)
+			}
+			if v, _ := caps["responses_api"].(bool); !v {
+				t.Fatalf("%s: declared responses_api: true must be visible, got %v", path, caps["responses_api"])
+			}
+		}
+		if data, ok := doc["data"].([]any); ok {
+			for _, raw := range data {
+				check(raw.(map[string]any))
+			}
+		} else {
+			check(doc)
+		}
+		if !found {
+			t.Fatalf("%s: tools/m not found, body=%s", path, b)
+		}
+	}
+}
+
+// A complex virtual model's catch_all is never capability-checked by the router, so the
+// proxy refuses a /v1/responses request whose catch_all target is declared
+// responses_api: false itself, with the relay-only reason and without asking it. A
+// catch_all target with responses_api unset still serves.
+func TestResponsesCatchAllTargetDeclaredFalseRefused(t *testing.T) {
+	// Both upstreams serve the route: only marv's guard keeps decl from being asked.
+	decl := newResponsesMock(t, "decl", true)
+	good := newResponsesMock(t, "good", true)
+	h := newCountHarness(t, `
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  decl:
+    endpoint:
+      base_url: `+decl.srv.URL+`
+    keys: ["k"]
+    passthrough: ["m"]
+    default_capabilities:
+      responses_api: false
+  good:
+    endpoint:
+      base_url: `+good.srv.URL+`
+    keys: ["k"]
+    passthrough: ["m"]
+virtual_providers:
+  virtual:
+    models:
+      # Every class targets decl/m, which is pruned, so the catch_all is taken without
+      # asking the classifier.
+      to-decl:
+        type: complex
+        classifier: { target: good/m }
+        catch_all: { target: decl/m }
+        classes:
+          - name: a
+            signals: ["a"]
+            examples: ["a"]
+            route: { target: decl/m }
+          - name: b
+            signals: ["b"]
+            examples: ["b"]
+            route: { target: decl/m }
+      to-good:
+        type: complex
+        classifier: { target: good/m }
+        catch_all: { target: good/m }
+        classes:
+          - name: a
+            signals: ["a"]
+            examples: ["a"]
+            route: { target: decl/m }
+          - name: b
+            signals: ["b"]
+            examples: ["b"]
+            route: { target: decl/m }
+`, nil)
+
+	res := h.post(t, responsesPath, "", `{"model":"virtual/to-decl","input":"hi"}`, nil)
+	if res.status != http.StatusBadRequest || !strings.Contains(res.body, responsesRelayOnly) {
+		t.Fatalf("expected a 400 with the relay-only reason, got %d: %s", res.status, res.body)
+	}
+	if n := decl.hits.Load(); n != 0 {
+		t.Fatalf("a catch_all target declared responses_api: false must not be asked, got %d: %v", n, decl.pathsSeen())
+	}
+
+	res = h.post(t, responsesPath, "", `{"model":"virtual/to-good","input":"hi"}`, nil)
+	if res.status != http.StatusOK || res.header.Get("X-Marv-Model") != "good/m" {
+		t.Fatalf("a catch_all target with responses_api unset must serve, got %d: %s", res.status, res.body)
+	}
+	if n := decl.hits.Load(); n != 0 {
+		t.Fatalf("decl must never be asked, got %d: %v", n, decl.pathsSeen())
 	}
 }

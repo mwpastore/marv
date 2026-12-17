@@ -152,3 +152,43 @@ func TestSupportsHostedTool(t *testing.T) {
 		t.Errorf("an empty set supports nothing")
 	}
 }
+
+// chat_completions: false needs a route that is left: an openai provider, and a model not
+// declared responses_api: false, as resolved from the provider default and its own block.
+func TestChatCompletionsValidation(t *testing.T) {
+	for _, tc := range []struct{ name, dialect, defaults, model, errHas string }{
+		{"on the model", "openai", "", "chat_completions: false", ""},
+		{"with responses_api stated", "openai", "responses_api: true", "chat_completions: false", ""},
+		{"as the default", "openai", "chat_completions: false", "tools: true", ""},
+		{"true is always fine", "anthropic", "responses_api: false", "chat_completions: true", ""},
+		{"model overrides a conflicting default", "openai", "responses_api: false", "chat_completions: false, responses_api: true", ""},
+		{"both off on the model", "openai", "", "chat_completions: false, responses_api: false", "no way to reach"},
+		{"both off across layers", "openai", "responses_api: false", "chat_completions: false", "models.m.capabilities"},
+		{"both off across layers, reversed", "openai", "chat_completions: false", "responses_api: false", "models.m.capabilities"},
+		{"both off in the default", "openai", "chat_completions: false, responses_api: false", "tools: true", "default_capabilities"},
+		{"provider without openai", "anthropic", "", "chat_completions: false", "speaks openai"},
+	} {
+		raw := "version: 2\nserver: { allow_anonymous: true }\nproviders:\n  p:\n    endpoint: { dialects: [" + tc.dialect + "], base_url: http://127.0.0.1:1 }\n    passthrough: [m]\n" +
+			"    default_capabilities: {" + tc.defaults + "}\n    models: { m: { capabilities: {" + tc.model + "} } }\n"
+		_, err := Load([]byte(raw), LoadOptions{})
+		if tc.errHas == "" && err != nil || tc.errHas != "" && (err == nil || !strings.Contains(err.Error(), tc.errHas)) {
+			t.Errorf("%s: got %v, want %q", tc.name, err, tc.errHas)
+		}
+	}
+}
+
+// A variant inherits its base's block, and chat_completions is about a provider's route,
+// so it means nothing on a virtual model.
+func TestChatCompletionsValidationElsewhere(t *testing.T) {
+	const head = "version: 2\nserver: { allow_anonymous: true }\nproviders:\n  p:\n    endpoint: { base_url: http://127.0.0.1:1 }\n    passthrough: ['*']\n"
+	for name, tc := range map[string]struct{ rest, errHas string }{
+		"variant inherits responses_api: false": {"    models: { m: { capabilities: { responses_api: false } }, 'm:v': { capabilities: { chat_completions: false } } }\n", "models.m:v.capabilities"},
+		"variant overrides it":                  {"    models: { m: { capabilities: { responses_api: false } }, 'm:v': { capabilities: { chat_completions: false, responses_api: true } } }\n", ""},
+		"virtual model":                         {"virtual_providers: { virtual: { models: { x: { type: simple, route: { target: p/m }, capabilities: { chat_completions: false } } } } }\n", "declare it on the target"},
+	} {
+		_, err := Load([]byte(head+tc.rest), LoadOptions{})
+		if tc.errHas == "" && err != nil || tc.errHas != "" && (err == nil || !strings.Contains(err.Error(), tc.errHas)) {
+			t.Errorf("%s: got %v, want %q", name, err, tc.errHas)
+		}
+	}
+}

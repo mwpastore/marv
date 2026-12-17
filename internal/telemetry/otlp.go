@@ -637,6 +637,7 @@ var proxyErrorTypes = []errorTypePrefix{
 	{"no healthy/eligible upstream target", "no_eligible_target"},
 	{"runtime routing loop", "routing_loop"},
 	{"model does not satisfy request capabilities", "capability_mismatch"},
+	{"endpoint cannot run a virtual-model classifier", "classifier_unsupported"},
 	{"upstream provider dialect does not match", "dialect_mismatch"},
 	{"unknown privacy/routing modifier", "unknown_modifier"},
 	{"unknown virtual model type", "config_error"},

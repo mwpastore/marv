@@ -18,6 +18,7 @@ type Config struct {
 	ControlPlane      ControlPlaneConfig          `yaml:"control_plane"`
 	Dashboard         DashboardConfig             `yaml:"dashboard"`
 	Sessions          SessionsConfig              `yaml:"sessions"`
+	ResponsesState    ResponsesStateConfig        `yaml:"responses_state"`
 	CircuitBreakers   CircuitBreakersConfig       `yaml:"circuit_breakers"`
 	Providers         map[string]*ProviderConfig  `yaml:"providers"`
 	VirtualKeys       map[string]*VirtualKey      `yaml:"virtual_keys"`
@@ -148,6 +149,17 @@ type SessionsConfig struct {
 	EscalationPolicy string `yaml:"escalation_policy"`
 }
 
+// ResponsesStateConfig bounds the in-memory map from Responses API state (stored responses
+// and conversations) to the target and provider key holding it. It is read at startup.
+type ResponsesStateConfig struct {
+	// TTL is how long an entry is kept after it was last written. Default 720h (30 days,
+	// as long as OpenAI keeps a stored response).
+	TTL Duration `yaml:"ttl"`
+	// MaxEntries bounds the map; at the bound the least recently used entry is dropped.
+	// Default 50000.
+	MaxEntries int `yaml:"max_entries"`
+}
+
 type CircuitBreakersConfig struct {
 	Default CircuitBreakerPolicy            `yaml:"default"`
 	Pools   map[string]CircuitBreakerPolicy `yaml:"pools"`
@@ -199,14 +211,20 @@ func EffectiveQueueDepth(def CircuitBreakerPolicy, pool *CircuitBreakerPolicy) (
 
 type ProviderEndpoint struct {
 	// Engine optionally identifies the inference server engine ("llamacpp" | "vllm" |
-	// "ollaya") so marv can run its engine-specific zero-cost metadata and capacity probes
-	// (llama.cpp /props & /slots; vLLM and Ollaya Prometheus /metrics queue depth), whether
-	// the provider is local or non-local. Omit for hosted APIs or generic servers.
+	// "ollaya" | "gemini") so marv can run its engine-specific zero-cost metadata and
+	// capacity probes (llama.cpp /props & /slots; vLLM and Ollaya Prometheus /metrics queue
+	// depth), whether the provider is local or non-local. Omit for other hosted APIs or
+	// generic servers.
+	// "gemini" is the Gemini API's OpenAI-compatibility layer: model IDs are listed without
+	// their "models/" prefix, limits come from the native model list, and tool calls sent
+	// upstream always carry a thought signature. It is the default for the provider named
+	// "google" and for any base_url on generativelanguage.googleapis.com.
 	// Ollaya serves the TypeSafe wire only, so "ollaya" requires dialects [typesafe] and
 	// makes that the default when dialects is omitted.
 	Engine string `yaml:"engine"`
 	// BaseURL is the provider's primary upstream URL. When omitted, defaults from the
-	// provider name (anthropic, openai, openrouter, typesafe).
+	// provider name (see providerDefaults: anthropic, openai, openrouter, google,
+	// typesafe, xai, groq, mistral, deepseek, cerebras, together, fireworks).
 	BaseURL string `yaml:"base_url"`
 	// Dialects lists every wire dialect ("openai" | "anthropic" | "typesafe") the provider
 	// serves natively, primary first. The primary dialect (Dialects[0]) is used for
@@ -217,6 +235,11 @@ type ProviderEndpoint struct {
 	Dialects []string `yaml:"dialects"`
 	// DialectBaseURLs optionally overrides base_url for a natively served non-primary
 	// dialect, for providers that expose their second dialect under a different URL prefix.
+	// Provider-name defaults may inject an entry (see providerDefault.dialectBaseURLs),
+	// but only while the dialects list still serves that dialect and the effective
+	// base_url equals the cloud default: an operator who points base_url at some
+	// other URL, or drops the dialect from dialects, owns the topology and gets
+	// no injection. An explicit base_url equal to the cloud default still gets one.
 	DialectBaseURLs map[string]string `yaml:"dialect_base_urls"`
 	// DialectBaseURLsAllowRemote lets a local provider's dialect_base_urls point at a
 	// different host than base_url. Off by default so `local: true` keeps meaning one host.
@@ -257,6 +280,14 @@ type AliasRule struct {
 
 type ModelOverrideCfg struct {
 	Capabilities *Capabilities `yaml:"capabilities"`
+	// KnownAs names the model a deployment really is, for deployments whose
+	// upstream ID carries no model name (an Azure deployment, a gateway alias,
+	// a privately named fine-tune). It drives the embedded capability table
+	// lookup and the dialect name-based request-form rules; explicit
+	// declarations (capabilities, or default_capabilities) still win, and it
+	// never replaces the outgoing model name or is serialized to clients.
+	// Empty (the default) means unset: the upstream ID is used as-is.
+	KnownAs string `yaml:"known_as,omitempty" json:"known_as,omitempty"`
 }
 
 // Capabilities uses pointer fields so unknown (nil) is distinct from false/0,
@@ -265,16 +296,24 @@ type Capabilities struct {
 	Vision            *bool `yaml:"vision,omitempty" json:"vision,omitempty"`
 	Tools             *bool `yaml:"tools,omitempty" json:"tools,omitempty"`
 	StructuredOutputs *bool `yaml:"structured_outputs,omitempty" json:"structured_outputs,omitempty"`
-	Reasoning         *bool `yaml:"reasoning,omitempty" json:"reasoning,omitempty"`
+	// Reasoning is the "supports thinking at all" gate: false states the
+	// upstream accepts no reasoning, and cross-dialect translation then drops
+	// it from the request it sends (reasoning_effort, or thinking and
+	// output_config.effort). nil (unknown) and true keep translation's
+	// default thinking/effort mapping.
+	Reasoning *bool `yaml:"reasoning,omitempty" json:"reasoning,omitempty"`
 	// ThinkingLevels is the set of thinking levels the model accepts, named as
 	// the upstream accepts them on the wire it speaks (canonical scale names:
 	// none, minimal, low, medium, high, xhigh, max). Reasoning stays the
-	// "supports thinking at all" gate; an empty set means the level set is
-	// unknown and cross-dialect translation uses its per-direction defaults.
-	ThinkingLevels  []string `yaml:"thinking_levels,omitempty" json:"thinking_levels,omitempty"`
-	ContextWindow   *int     `yaml:"context_window,omitempty" json:"context_window,omitempty"`
-	MaxInputTokens  *int     `yaml:"max_input_tokens,omitempty" json:"max_input_tokens,omitempty"`
-	MaxOutputTokens *int     `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+	// "supports thinking at all" gate. Nil means unknown and cross-dialect
+	// translation uses its per-direction defaults; an explicit empty list
+	// states the model accepts no thinking levels, which is why this is a
+	// pointer (the same pattern as HostedTools). Stated-empty is reporting-only:
+	// translation treats it exactly like unknown.
+	ThinkingLevels  *[]string `yaml:"thinking_levels,omitempty" json:"thinking_levels,omitempty"`
+	ContextWindow   *int      `yaml:"context_window,omitempty" json:"context_window,omitempty"`
+	MaxInputTokens  *int      `yaml:"max_input_tokens,omitempty" json:"max_input_tokens,omitempty"`
+	MaxOutputTokens *int      `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
 
 	// The three request-form fields below say how the upstream model wants a
 	// translated request spelled. Each overrides the rule cross-dialect
@@ -297,12 +336,19 @@ type Capabilities struct {
 	// takes on /v1/chat/completions: "max_tokens" or "max_completion_tokens".
 	OutputLimitField string `yaml:"output_limit_field,omitempty" json:"output_limit_field,omitempty"`
 
+	// ChatCompletions says whether an OpenAI-dialect provider serves the model
+	// on /v1/chat/completions. False sends every Chat Completions, Messages and
+	// /v1/systemone request marv would send there to /v1/responses instead,
+	// translated and stateless (store: false); it is for models that need the
+	// Responses API, at all or to call tools while reasoning. It never prunes
+	// a target (though a request the Responses API cannot express moves on from
+	// it) and is never found out at request time: unset means true.
+	ChatCompletions *bool `yaml:"chat_completions,omitempty" json:"chat_completions,omitempty"`
 	// ResponsesAPI says whether the model can be reached through the OpenAI
-	// Responses API (POST /v1/responses) on its provider. False sends a
-	// /v1/responses request to the model translated to Chat Completions, and
-	// prunes the model before dispatch for a request that cannot be translated
-	// (server-held state, built-in tools). Unknown is found out at request
-	// time: a 404/405 retries a translatable request as Chat Completions.
+	// Responses API (POST /v1/responses) on its provider. /v1/responses is
+	// relayed only, never translated, so false prunes the model before
+	// dispatch for every /v1/responses request. Unknown is found out at
+	// request time: a 404/405 moves the request on to the next candidate.
 	ResponsesAPI *bool `yaml:"responses_api,omitempty" json:"responses_api,omitempty"`
 	// HostedTools is the set of Responses API built-in tool types (every tool
 	// type other than "function" and "custom") the model supports on its
@@ -343,30 +389,25 @@ func cloneStringsPtr(p *[]string) *[]string {
 	if p == nil {
 		return nil
 	}
-	// Always a non-nil slice: a set-but-empty hosted_tools must marshal as []
-	// (none supported), never as null.
+	// Always a non-nil slice: a set-but-empty hosted_tools or thinking_levels
+	// must marshal as [] (none supported / no levels accepted), never as null.
 	v := make([]string, len(*p))
 	copy(v, *p)
 	return &v
 }
 
 // Merge returns a new Capabilities where non-nil fields in override take precedence over base.
-// Slice fields are always deep-copied, and an empty-but-non-nil slice counts as
-// unset so callers cannot alias the base's backing array or record provenance
-// for a field whose merged value is nil. (Config validation rejects explicit
-// empty thinking_levels lists, so this cannot swallow an operator's intent.)
-// HostedTools is the exception: it is a pointer, and a non-nil pointer to an
-// empty list is a set value ("none supported") that overrides like any other.
+// Pointer-to-slice fields are always deep-copied so callers cannot alias the
+// base's backing array. ThinkingLevels and HostedTools are pointers: a non-nil
+// pointer to an empty list is a set value ("no levels accepted" / "no tools
+// supported") that overrides like any other, and nil stays unknown.
 func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	out := &Capabilities{}
 	if c != nil {
 		*out = *c
-		if len(c.ThinkingLevels) > 0 {
-			out.ThinkingLevels = append([]string(nil), c.ThinkingLevels...)
-		} else {
-			out.ThinkingLevels = nil
-		}
+		out.ThinkingLevels = cloneStringsPtr(c.ThinkingLevels)
 		out.SamplingParams = cloneBoolPtr(c.SamplingParams)
+		out.ChatCompletions = cloneBoolPtr(c.ChatCompletions)
 		out.ResponsesAPI = cloneBoolPtr(c.ResponsesAPI)
 		out.HostedTools = cloneStringsPtr(c.HostedTools)
 	}
@@ -389,8 +430,8 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 		v := *override.Reasoning
 		out.Reasoning = &v
 	}
-	if len(override.ThinkingLevels) > 0 {
-		out.ThinkingLevels = append([]string(nil), override.ThinkingLevels...)
+	if override.ThinkingLevels != nil {
+		out.ThinkingLevels = cloneStringsPtr(override.ThinkingLevels)
 	}
 	if override.ContextWindow != nil {
 		v := *override.ContextWindow
@@ -412,6 +453,9 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	}
 	if override.OutputLimitField != "" {
 		out.OutputLimitField = override.OutputLimitField
+	}
+	if override.ChatCompletions != nil {
+		out.ChatCompletions = cloneBoolPtr(override.ChatCompletions)
 	}
 	if override.ResponsesAPI != nil {
 		out.ResponsesAPI = cloneBoolPtr(override.ResponsesAPI)
@@ -777,7 +821,74 @@ const (
 	// EngineOllaya is Ollaya, a self-hosted server for decision models that speaks the
 	// TypeSafe wire (/v1/systemone, /v1/models) and reports queue depth on /metrics.
 	EngineOllaya = "ollaya"
+	// EngineGemini is the Gemini API's OpenAI-compatibility layer
+	// (generativelanguage.googleapis.com/v1beta/openai). See ProviderEndpoint.Engine.
+	EngineGemini = "gemini"
 )
+
+// GeminiAPIHost is the Gemini API's host; a base_url on it implies EngineGemini.
+// GeminiDefaultBaseURL is where its OpenAI-compatibility layer is served.
+const (
+	GeminiAPIHost        = "generativelanguage.googleapis.com"
+	GeminiDefaultBaseURL = "https://" + GeminiAPIHost + "/v1beta/openai"
+)
+
+// CerebrasAPIHost is the Cerebras inference API's host. A provider whose
+// normalized base_url is on it also gets Cerebras's public model-metadata
+// endpoint (/public/v1/models) merged into discovery (see
+// internal/catalog/cerebras.go); a Cerebras reached through a gateway does
+// not, because the gateway does not serve that path.
+const CerebrasAPIHost = "api.cerebras.ai"
+
+// providerDefaults are the base URLs that follow from a provider's name. Every
+// entry is a first-party hosted API marv can reach with just a key and a wire
+// dialect; anything else requires an explicit endpoint.base_url. Names are
+// matched exactly (before the usual lower-casing/trimming of declarations, the
+// map key is used as written).
+type providerDefault struct {
+	baseURL  string
+	dialects []string // nil means the generic [openai] default
+	// dialectBaseURLs gives the base URL for a non-primary dialect the provider
+	// serves natively under a different URL prefix (nil = none). applyDefaults
+	// injects an entry only when the operator left dialect_base_urls for that
+	// dialect unset, the dialect is in the effective dialects list, and the
+	// effective normalized base_url equals baseURL — a base_url other than the
+	// cloud default (a gateway, say) keeps every dialect on that gateway.
+	// Compared against NormalizeBaseURL(baseURL), so table entries may be
+	// written non-canonically without silently disabling the injection.
+	dialectBaseURLs map[string]string
+}
+
+var providerDefaults = map[string]providerDefault{
+	"anthropic":  {baseURL: "https://api.anthropic.com", dialects: []string{"anthropic"}},
+	"openai":     {baseURL: "https://api.openai.com"},
+	"openrouter": {baseURL: "https://openrouter.ai/api"},
+	"google":     {baseURL: GeminiDefaultBaseURL},
+	"typesafe":   {baseURL: "https://api.typesafe.ai", dialects: []string{DialectTypeSafe}},
+	// OpenAI-compatible hosts, bearer auth; /v1/models discovery where the vendor
+	// serves one in a shape marv parses (data envelope or bare array; Mistral
+	// serves the bare array, #108; Fireworks serves an undocumented-but-real
+	// list that parses).
+	"xai":     {baseURL: "https://api.x.ai"},
+	"groq":    {baseURL: "https://api.groq.com/openai"},
+	"mistral": {baseURL: "https://api.mistral.ai"},
+	// DeepSeek serves the Anthropic Messages API under an /anthropic prefix
+	// (probe-verified 2026-12-13), so its anthropic dialect gets its own base.
+	"deepseek": {
+		baseURL:         "https://api.deepseek.com",
+		dialects:        []string{"openai", "anthropic"},
+		dialectBaseURLs: map[string]string{"anthropic": "https://api.deepseek.com/anthropic"},
+	},
+	"cerebras": {baseURL: "https://" + CerebrasAPIHost},
+	"together": {baseURL: "https://api.together.xyz"},
+	// Fireworks serves Anthropic Messages at the same base as its OpenAI
+	// endpoint (probe-verified 2026-12-13), so it has no dialect_base_urls entry:
+	// BaseURLFor("anthropic") stays equal to BaseURLFor("openai").
+	"fireworks": {
+		baseURL:  "https://api.fireworks.ai/inference",
+		dialects: []string{"openai", "anthropic"},
+	},
+}
 
 // Upstream auth header styles accepted in dialect_auth.
 const (

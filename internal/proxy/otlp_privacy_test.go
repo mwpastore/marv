@@ -194,6 +194,7 @@ func TestOTLPErrorTypeKnowsProxyAndRouterSentinels(t *testing.T) {
 		router.ErrNoEligibleTarget:                       "no_eligible_target",
 		router.ErrRoutingLoop:                            "routing_loop",
 		router.ErrCapabilityMismatch:                     "capability_mismatch",
+		router.ErrClassifierUnsupported:                  "classifier_unsupported",
 		router.ErrDialectMismatch:                        "dialect_mismatch",
 		config.ErrUnknownModifier:                        "unknown_modifier",
 		fmt.Errorf("%w: \"x\"", router.ErrModelNotFound): "model_not_found",

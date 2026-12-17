@@ -283,6 +283,15 @@ func TestDashboardUIRenderersInNode(t *testing.T) {
 			degraded.Models[i].Capabilities.MaxInputTokens = &maxIn
 		}
 	}
+	// A synthetic observed-union gap row (issue #74): a listed model whose
+	// vision gap is auto* because another entry of the same provider's last
+	// successful sweep stated it. Exercises the auto* badge + title branch.
+	degraded.CapabilityGaps = append(degraded.CapabilityGaps, ModelCapabilityGap{
+		ID:           "synthetic/union-model",
+		Provider:     "synthetic",
+		Engine:       "openai",
+		MissingAttrs: []AttrGap{{Name: "vision", Discoverable: true}},
+	})
 	degradedJSON, err := json.Marshal(degraded)
 	if err != nil {
 		t.Fatalf("marshal degraded state: %v", err)
@@ -404,6 +413,15 @@ assert.ok(modelsHTML.includes("capabilities_from: anthropic/claude-opus-5-5"), "
 const gapsHTML = renderGaps();
 assert.ok(gapsHTML.includes("max_output_tokens from table"), "gaps view must mark table-filled attributes: " + gapsHTML);
 assert.ok(gapsHTML.includes('href="https://platform.claude.com/docs/en/models/sonnet-5-5/overview"'), "gaps view must link the rule source: " + gapsHTML);
+// Issue #74 observed-union badges: the synthetic auto* row renders the badge
+// with the sweep-union title, and the legend states the union semantics.
+assert.ok(gapsHTML.includes('title="in this provider\'s last successful discovery sweep some entry stated it, but not this model\'s own entry; define it manually unless the provider\'s list later states it for this model">vision auto*'),
+  "gaps view must render the auto* badge with the union title: " + gapsHTML);
+assert.ok(gapsHTML.includes("<b>auto*</b> = this field appeared in this provider's last successful discovery sweep (at least one entry), but this model's entry did not state it; define it manually."),
+  "gaps legend must state the observed-union auto* semantics: " + gapsHTML);
+assert.ok(gapsHTML.includes("<b>manual</b> = not in the provider's last successful discovery sweep's union (or the model is not listed) — only config."),
+  "gaps legend must state the manual semantics: " + gapsHTML);
+assert.ok(gapsHTML.includes("synthetic/union-model"), "gaps view must render the synthetic union row: " + gapsHTML);
 assert.equal(sourceLink("javascript:alert(1)"), "", "sourceLink must only link https URLs");
 
 // Issue #54: legends are per-entry lists, not run-on lines. Pin the structure

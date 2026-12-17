@@ -41,6 +41,10 @@ sessions:
   max_entries: 10000
   escalation_policy: high_water_mark # default; on a trigger, never step down to an earlier-declared class. reclassify_on_trigger: any eligible class, so sessions can move down (and oscillate)
 
+responses_state:
+  ttl: 720h
+  max_entries: 50000
+
 circuit_breakers:
   default:
     ttft_threshold: 5s
@@ -68,6 +72,12 @@ providers:
       - "claude-*-5-5"
     models:
       claude-opus-5-5:
+        # Identity hint: the embedded table and the dialect name rules run
+        # under this model ID (here the same name; typically a private
+        # deployment name pointing at a real model). Explicit capabilities
+        # below still win, and on a local provider the hint never supplies
+        # token limits (they are dropped as a set, by design).
+        known_as: claude-opus-5-5
         capabilities:
           vision: true
           tools: true
@@ -80,6 +90,7 @@ providers:
           thinking_form: adaptive
           sampling_params: false
           output_limit_field: max_tokens
+          chat_completions: true
           responses_api: false
           hosted_tools: []
 

@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"regexp"
@@ -62,6 +63,12 @@ func Validate(cfg *Config) error {
 	if cfg.Sessions.EscalationPolicy != "" && cfg.Sessions.EscalationPolicy != "high_water_mark" && cfg.Sessions.EscalationPolicy != "reclassify_on_trigger" {
 		errs = append(errs, fmt.Errorf("sessions.escalation_policy must be 'high_water_mark' or 'reclassify_on_trigger', got %q", cfg.Sessions.EscalationPolicy))
 	}
+	if ttl := cfg.ResponsesState.TTL.Duration; ttl < 0 {
+		errs = append(errs, fmt.Errorf("responses_state.ttl must not be negative (0 means the default), got %s", ttl))
+	}
+	if n := cfg.ResponsesState.MaxEntries; n < 0 {
+		errs = append(errs, fmt.Errorf("responses_state.max_entries must not be negative (0 means the default), got %d", n))
+	}
 	errs = append(errs, validateQueueDepth("circuit_breakers.default", cfg.CircuitBreakers.Default, nil)...)
 	for poolName, pol := range cfg.CircuitBreakers.Pools {
 		errs = append(errs, validateQueueDepth(fmt.Sprintf("circuit_breakers.pools.%s", poolName), cfg.CircuitBreakers.Default, &pol)...)
@@ -83,15 +90,24 @@ func Validate(cfg *Config) error {
 			continue
 		}
 		errs = append(errs, ValidateCapabilities(fmt.Sprintf("provider %q: default_capabilities", id), p.DefaultCapabilities)...)
+		errs = append(errs, validateChatCompletions(id, p)...)
 		for m, mv := range p.Models {
 			if mv == nil {
 				continue
 			}
 			errs = append(errs, ValidateCapabilities(fmt.Sprintf("provider %q: models.%s.capabilities", id, m), mv.Capabilities)...)
+			if knownAsHasGlobChars(mv.KnownAs) {
+				errs = append(errs, fmt.Errorf("provider %q: models.%s: known_as %q must be a literal model id, not a glob (no * ? [ ] { } characters)", id, m, mv.KnownAs))
+			}
 		}
 		ep := p.Endpoint
-		if ep.Engine != "" && ep.Engine != EngineLlamaCpp && ep.Engine != EngineVLLM && ep.Engine != EngineOllaya {
-			errs = append(errs, fmt.Errorf("provider %q: unsupported endpoint.engine %q (expected 'llamacpp', 'vllm' or 'ollaya')", id, ep.Engine))
+		if ep.Engine != "" && ep.Engine != EngineLlamaCpp && ep.Engine != EngineVLLM && ep.Engine != EngineOllaya && ep.Engine != EngineGemini {
+			errs = append(errs, fmt.Errorf("provider %q: unsupported endpoint.engine %q (expected 'llamacpp', 'vllm', 'ollaya' or 'gemini')", id, ep.Engine))
+		}
+		if ep.Engine == EngineGemini && len(ep.Dialects) > 0 && ep.Dialects[0] != "openai" {
+			// The engine is the OpenAI-compatibility layer: discovery and the
+			// thought-signature handling both assume that wire.
+			errs = append(errs, fmt.Errorf("provider %q: endpoint.engine 'gemini' requires 'openai' as the primary dialect (got endpoint.dialects %v)", id, ep.Dialects))
 		}
 		if ep.Engine == EngineOllaya && len(ep.Dialects) > 0 && ep.Dialects[0] != DialectTypeSafe {
 			// Ollaya serves no chat API: discovery and inference would both hit endpoints it lacks.
@@ -151,6 +167,17 @@ func Validate(cfg *Config) error {
 			errs = append(errs, fmt.Errorf("provider %q: endpoint.base_url is required", id))
 		} else if parsed, err := url.Parse(ep.BaseURL); err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			errs = append(errs, fmt.Errorf("provider %q: invalid endpoint.base_url %q (expected http:// or https:// URL)", id, ep.BaseURL))
+		} else if p.Local {
+			// A local provider's privacy guarantee rests on its traffic staying on
+			// the LAN, but a name-defaulted provider resolves to a public cloud
+			// endpoint: `local: true` under a known cloud name without stating its
+			// own base_url would silently treat a cloud provider as on-prem.
+			// NormalizeBaseURL(def.baseURL) for the same reason the injection rule
+			// normalizes: a future table entry written non-canonically must not
+			// silently disable this privacy guard while the injection still fires.
+			if def, ok := providerDefaults[id]; ok && ep.BaseURL == NormalizeBaseURL(def.baseURL) {
+				errs = append(errs, fmt.Errorf("provider %q: local: true cannot use %q, the cloud endpoint providerDefaults assigns to this name; a local provider must state its own endpoint.base_url", id, ep.BaseURL))
+			}
 		}
 		for i, k := range p.Keys {
 			if strings.TrimSpace(k) == "" {
@@ -318,6 +345,9 @@ func Validate(cfg *Config) error {
 			errs = append(errs, fmt.Errorf("virtual model %q: response_model_mode must be 'requested' or 'upstream'", fullID))
 		}
 		errs = append(errs, ValidateCapabilities(fmt.Sprintf("virtual model %q: capabilities", fullID), vm.Capabilities)...)
+		if vm.Capabilities != nil && vm.Capabilities.ChatCompletions != nil {
+			errs = append(errs, fmt.Errorf("virtual model %q: capabilities: chat_completions says how a provider serves a model; declare it on the target", fullID))
+		}
 		switch vm.Type {
 		case "simple":
 			validateRoute(fullID+".route", vm.Route, false)
@@ -392,35 +422,52 @@ const (
 	MaxDashboardSessionTTL = 7 * 24 * time.Hour
 )
 
+// knownAsHasGlobChars reports whether s carries glob metacharacters. known_as
+// is a literal model id, never a pattern (passthrough entries and alias matches
+// are the glob-bearing config fields), so a metacharacter is a typo worth
+// rejecting. The character set matches catalog.isGlobPattern, which config must
+// not import; keep the two in sync.
+func knownAsHasGlobChars(s string) bool {
+	return strings.ContainsAny(s, "*?[]{}")
+}
+
 // ValidateCapabilityLevels validates the configured thinking_levels set:
 // every entry must name a canonical thinking level (see internal/thinking for
-// the scale), the list may not be empty (omit it to leave the set unknown), and
-// it must carry at least one level other than "none" — a none-only set declares
-// no usable level, yet suppresses translation's default clamp. Valid sets are
-// normalized in place (case-folded, deduplicated, trimmed, sorted on the scale)
-// so everything downstream — /v1/models marv_capabilities included — sees the
-// clean ordered set rather than the raw YAML text.
+// the scale). An explicit empty list, or one carrying only "none", is a
+// stated empty set — legal, and normalized in place to a non-nil empty slice
+// so it marshals as [] and stays distinct from unknown (nil). Any other valid
+// set is normalized in place (case-folded, deduplicated, trimmed, sorted on
+// the scale) so everything downstream — /v1/models marv_capabilities included
+// — sees the clean ordered set rather than the raw YAML text.
 func ValidateCapabilityLevels(path string, caps *Capabilities) []error {
 	if caps == nil || caps.ThinkingLevels == nil {
 		return nil
 	}
-	normalized, err := thinking.Normalize(caps.ThinkingLevels)
+	normalized, err := thinking.Normalize(*caps.ThinkingLevels)
 	if err != nil {
 		return []error{fmt.Errorf("%s: %w", path, err)}
 	}
-	// Side-effect free on every failure path: caps keeps its original slice so a
+	// Side-effect free on every failure path: caps keeps its original pointer so a
 	// rejected struct stays byte-for-byte rejected (and re-validating it reproduces
 	// the same errors). Only an accepted set replaces the raw YAML text.
-	if len(normalized) == 0 {
-		return []error{fmt.Errorf("%s: thinking_levels must not be empty (omit it to leave the level set unknown)", path)}
-	}
-	for _, l := range normalized {
-		if l != "none" {
-			caps.ThinkingLevels = normalized
-			return nil
+	statedEmpty := len(normalized) == 0
+	if !statedEmpty {
+		allNone := true
+		for _, l := range normalized {
+			if l != "none" {
+				allNone = false
+				break
+			}
 		}
+		statedEmpty = allNone
 	}
-	return []error{fmt.Errorf("%s: thinking_levels must include at least one level other than \"none\" (a none-only set declares no usable level)", path)}
+	if statedEmpty {
+		// A none-only set states no usable level; fold it onto the explicit-empty
+		// form (owner decision) so both spellings land on one value.
+		normalized = []string{}
+	}
+	caps.ThinkingLevels = &normalized
+	return nil
 }
 
 // ValidateCapabilities validates one capabilities block: thinking_levels (see
@@ -470,6 +517,45 @@ func ValidateCapabilities(path string, caps *Capabilities) []error {
 		if ok {
 			slices.Sort(normalized)
 			caps.HostedTools = &normalized
+		}
+	}
+	return errs
+}
+
+// validateChatCompletions checks chat_completions: false against what it relies on, per
+// model as resolved from the provider default, the model's variant bases and its own
+// block: the provider has to speak openai and the model must not be declared responses_api: false, or no route to
+// the model would be left.
+func validateChatCompletions(id string, p *ProviderConfig) []error {
+	var errs []error
+	check := func(path string, caps *Capabilities) {
+		if caps == nil || caps.ChatCompletions == nil || *caps.ChatCompletions {
+			return
+		}
+		if !p.Speaks("openai") {
+			errs = append(errs, fmt.Errorf("provider %q: %s: chat_completions: false needs a provider that speaks openai", id, path))
+		}
+		if caps.ResponsesAPI != nil && !*caps.ResponsesAPI {
+			errs = append(errs, fmt.Errorf("provider %q: %s: chat_completions: false and responses_api: false leave no way to reach the model", id, path))
+		}
+	}
+	check("default_capabilities", p.DefaultCapabilities)
+	for _, m := range slices.Sorted(maps.Keys(p.Models)) {
+		if p.Models[m] == nil {
+			continue
+		}
+		if own := p.Models[m].Capabilities; own != nil && (own.ChatCompletions != nil || own.ResponsesAPI != nil) {
+			chain := []*Capabilities{own}
+			for base, ok := SplitVariantSuffix(m); ok; base, ok = SplitVariantSuffix(base) {
+				if b := p.Models[base]; b != nil {
+					chain = append(chain, b.Capabilities)
+				}
+			}
+			resolved := p.DefaultCapabilities
+			for _, caps := range slices.Backward(chain) {
+				resolved = resolved.Merge(caps)
+			}
+			check("models."+m+".capabilities", resolved)
 		}
 	}
 	return errs

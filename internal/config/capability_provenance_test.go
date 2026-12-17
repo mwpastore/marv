@@ -11,16 +11,21 @@ func TestCapabilitiesSetFields(t *testing.T) {
 		t.Fatalf("nil caps: want no fields, got %v", got)
 	}
 	all := &Capabilities{
-		Vision: &b, Tools: &b, StructuredOutputs: &b, Reasoning: &b, ThinkingLevels: []string{"low"},
+		Vision: &b, Tools: &b, StructuredOutputs: &b, Reasoning: &b, ThinkingLevels: thinkingLevelsPtr("low"),
 		ContextWindow: &n, MaxInputTokens: &n, MaxOutputTokens: &n,
 		ThinkingForm: ThinkingFormAdaptive, SamplingParams: &b, OutputLimitField: OutputLimitMaxTokens,
-		ResponsesAPI: &b, HostedTools: &[]string{},
+		ChatCompletions: &b, ResponsesAPI: &b, HostedTools: &[]string{},
 	}
 	if got := all.SetFields(); !reflect.DeepEqual(got, CapabilityFields) {
 		t.Fatalf("all set: want %v, got %v", CapabilityFields, got)
 	}
 	if got := (&Capabilities{Tools: &b, MaxOutputTokens: &n}).SetFields(); !reflect.DeepEqual(got, []string{"tools", "max_output_tokens"}) {
 		t.Fatalf("partial: got %v", got)
+	}
+	// A stated-empty thinking_levels set (pointer to empty) counts as set:
+	// stated-empty is a value, not unknown (issue #73).
+	if got := (&Capabilities{ThinkingLevels: thinkingLevelsPtr()}).SetFields(); !reflect.DeepEqual(got, []string{"thinking_levels"}) {
+		t.Fatalf("stated-empty: got %v", got)
 	}
 }
 

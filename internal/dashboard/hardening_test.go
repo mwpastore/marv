@@ -488,6 +488,90 @@ func TestDashboardProviderOutageDoesNotFloodHealthView(t *testing.T) {
 	}
 }
 
+// TestDashboardGapUnionSurvivesFailedRefresh pins issue #74 decision 3
+// directly: a failed refresh keeps the last successful sweep's observed
+// union (markProbeError never touches pr.discovered), so a listed model's
+// gap stays auto* across an outage.
+func TestDashboardGapUnionSurvivesFailedRefresh(t *testing.T) {
+	var failing atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		if failing.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+			return
+		}
+		// "stated" carries the vision statement; "plain" is a listed bare entry
+		// whose vision gap must ride the provider union.
+		_, _ = w.Write([]byte(`{"data":[{"id":"stated","capabilities":{"image_input":{"supported":true}}},{"id":"plain"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &config.Config{
+		Version: 2,
+		Server: config.ServerConfig{
+			Listen: ":8080", MaxNestingDepth: 3, ResponseModelMode: "requested",
+			AllowAnonymous: true,
+			Timeouts:       config.TimeoutConfig{HealthCheck: config.Duration{Duration: 2 * time.Second}},
+		},
+		Providers: map[string]*config.ProviderConfig{
+			"remote": {
+				Endpoint: config.ProviderEndpoint{Dialects: []string{"openai"}, BaseURL: srv.URL},
+				Local:    false, Keys: []string{"k"},
+				Passthrough: []string{"stated", "plain"},
+			},
+		},
+	}
+	if err := config.Validate(cfg); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(context.Background())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	dash, err := New(testDashCfg(), cat, rt, nil, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("dashboard: %v", err)
+	}
+
+	check := func(phase string) {
+		t.Helper()
+		union, ok := cat.DiscoverableCapFields("remote")
+		if !ok || !union["vision"] {
+			t.Fatalf("%s: expected vision in the observed union, got %v (ok=%v)", phase, union, ok)
+		}
+		gap := findGap(t, dash.buildState(), "remote/plain")
+		if gap == nil {
+			t.Fatalf("%s: expected a capability gap for remote/plain", phase)
+		}
+		found := false
+		for _, g := range gap.MissingAttrs {
+			if g.Name == "vision" {
+				found = true
+				if !g.Discoverable {
+					t.Fatalf("%s: listed model's vision gap must be auto* while the union states it, got %+v", phase, gap.MissingAttrs)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s: expected a vision gap for remote/plain, got %+v", phase, gap.MissingAttrs)
+		}
+	}
+	check("before outage")
+
+	failing.Store(true)
+	cat.RefreshAll(context.Background())
+	check("after failed refresh")
+}
+
 // base_url may legitimately contain userinfo; the state document may not.
 func TestDashboardStateNeverSurfacesSecrets(t *testing.T) {
 	fx := setupDash(t, nil, testDashCfg())
@@ -840,13 +924,28 @@ func TestDashboardMetricsStatusZeroAndNoAliasDoubleCounting(t *testing.T) {
 
 func TestDashboardSnapshotEdgeCases(t *testing.T) {
 	t.Run("missingCapabilities handles nil caps without panicking", func(t *testing.T) {
-		gaps := missingCapabilities("openai", nil)
+		union := map[string]bool{"vision": true, "context_window": true}
+		gaps := missingCapabilities(nil, false, nil)
 		if len(gaps) != 8 {
 			t.Fatalf("expected 8 missing attrs for nil caps, got %d: %+v", len(gaps), gaps)
 		}
-		llamaGaps := missingCapabilities("llamacpp", nil)
-		if len(llamaGaps) != 8 {
-			t.Fatalf("expected 8 missing attrs for llamacpp nil caps, got %d", len(llamaGaps))
+		for _, g := range gaps {
+			if g.Discoverable {
+				t.Fatalf("no union and not listed: %s must be manual", g.Name)
+			}
+		}
+		listedGaps := missingCapabilities(union, true, nil)
+		if len(listedGaps) != 8 {
+			t.Fatalf("expected 8 missing attrs for listed nil caps, got %d", len(listedGaps))
+		}
+		auto := 0
+		for _, g := range listedGaps {
+			if g.Discoverable {
+				auto++
+			}
+		}
+		if auto != 2 {
+			t.Fatalf("expected exactly the 2 union fields auto* for a listed model, got %d: %+v", auto, listedGaps)
 		}
 	})
 
@@ -854,14 +953,14 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 	// flagging a gap there would be un-clearable noise for operators.
 	t.Run("missingCapabilities skips thinking_levels when reasoning is off", func(t *testing.T) {
 		no, yes := false, true
-		off := missingCapabilities("openai", &config.Capabilities{Reasoning: &no})
+		off := missingCapabilities(nil, false, &config.Capabilities{Reasoning: &no})
 		for _, g := range off {
 			if g.Name == "thinking_levels" {
 				t.Fatalf("reasoning:false must not report a thinking_levels gap: %+v", off)
 			}
 		}
 		// Unknown or true reasoning still reports it when unset.
-		trueCaps := missingCapabilities("openai", &config.Capabilities{Reasoning: &yes})
+		trueCaps := missingCapabilities(nil, false, &config.Capabilities{Reasoning: &yes})
 		found := false
 		for _, g := range trueCaps {
 			if g.Name == "thinking_levels" {
@@ -872,7 +971,7 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 			t.Fatalf("reasoning:true with unset levels must report the gap: %+v", trueCaps)
 		}
 		// Reasoning set but off does clear it even though other fields are unset.
-		offFull := missingCapabilities("openai", &config.Capabilities{Reasoning: &no, Vision: &no})
+		offFull := missingCapabilities(nil, false, &config.Capabilities{Reasoning: &no, Vision: &no})
 		for _, g := range offFull {
 			if g.Name == "thinking_levels" {
 				t.Fatalf("reasoning:false must suppress the gap regardless of other attrs: %+v", offFull)
@@ -880,8 +979,35 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 		}
 	})
 
+	// A stated-empty thinking_levels set (pointer to empty) is not a gap: the
+	// vendor stated the model accepts no levels, which is knowledge, not
+	// missing metadata (issue #73).
+	t.Run("missingCapabilities treats stated-empty thinking_levels as set", func(t *testing.T) {
+		yes := true
+		statedEmpty := missingCapabilities(nil, false, &config.Capabilities{Reasoning: &yes, ThinkingLevels: &[]string{}})
+		for _, g := range statedEmpty {
+			if g.Name == "thinking_levels" {
+				t.Fatalf("stated-empty levels must not report a gap: %+v", statedEmpty)
+			}
+		}
+		// The same caps with levels nil (unknown) still reports the gap.
+		unknown := missingCapabilities(nil, false, &config.Capabilities{Reasoning: &yes})
+		found := false
+		for _, g := range unknown {
+			if g.Name == "thinking_levels" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("nil levels must report the gap: %+v", unknown)
+		}
+	})
+
 	t.Run("0-hit failing alias stays visible and enters Health.Models", func(t *testing.T) {
-		srv := fakeProvider(t, `{"data":[{"id":"unrelated-model"}]}`)
+		// The listed model states vision, so the provider's observed union is
+		// non-empty; the 0-hit alias must STILL show every gap manual because
+		// the list never names it (issue #74 listed gate).
+		srv := fakeProvider(t, `{"data":[{"id":"unrelated-model","capabilities":{"image_input":{"supported":true}}}]}`)
 		cfg := &config.Config{
 			Version: 2,
 			Server: config.ServerConfig{
@@ -921,6 +1047,18 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 		if s.Overview.ModelsFailing != 1 || len(s.Health.Models) != 1 || s.Health.Models[0].ID != "remote/expected" {
 			t.Fatalf("expected 0-hit alias in Health.Models, got overview=%+v health=%+v", s.Overview, s.Health.Models)
 		}
+		if union, ok := cat.DiscoverableCapFields("remote"); !ok || !union["vision"] {
+			t.Fatalf("fixture must state vision on the listed model, got union=%v ok=%v", union, ok)
+		}
+		aliasGap := findGap(t, s, "remote/expected")
+		if aliasGap == nil || len(aliasGap.MissingAttrs) != 8 {
+			t.Fatalf("expected 8 manual gaps for the 0-hit alias, got %+v", aliasGap)
+		}
+		for _, g := range aliasGap.MissingAttrs {
+			if g.Discoverable {
+				t.Fatalf("a model the list does not name must never show auto*, even when the provider union has it: %s", g.Name)
+			}
+		}
 	})
 
 	t.Run("StatusUnknown provider is excluded from Health.Providers", func(t *testing.T) {
@@ -944,7 +1082,7 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("buildState purges expired control override before reading router snapshot", func(t *testing.T) {
+	t.Run("buildState shows an expired override in neither the list nor the route", func(t *testing.T) {
 		fx := setupDash(t, nil, testDashCfg())
 		st0 := fx.mgr.State()
 		if _, err := fx.mgr.UpdateRoute(context.Background(), control.UpdateRouteRequest{
@@ -953,14 +1091,16 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 		}, "test", ""); err != nil {
 			t.Fatalf("update route: %v", err)
 		}
-		time.Sleep(30 * time.Millisecond)
 		s := fx.dash.buildState()
+		for deadline := time.Now().Add(10 * time.Second); findVM(t, s, "virtual/fast").Route.Target != "vllm[iapetus]/qwen3.8-7b" && time.Now().Before(deadline); s = fx.dash.buildState() {
+			time.Sleep(time.Millisecond)
+		}
 		if len(s.Health.Overrides) != 0 {
-			t.Fatalf("expected expired override purged, got %+v", s.Health.Overrides)
+			t.Fatalf("expected expired override not listed, got %+v", s.Health.Overrides)
 		}
 		vm := findVM(t, s, "virtual/fast")
 		if vm.Route.Overridden || vm.Route.Target != "vllm[iapetus]/qwen3.8-7b" {
-			t.Fatalf("expected router snapshot to reflect reverted route after purge, got %+v", vm.Route)
+			t.Fatalf("expected router snapshot to reflect reverted route after expiry, got %+v", vm.Route)
 		}
 	})
 }

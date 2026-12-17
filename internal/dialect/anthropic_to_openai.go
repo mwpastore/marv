@@ -41,6 +41,7 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string, opts *RequestOp
 		ToolCallID       string           `json:"tool_call_id,omitempty"`
 		ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
 		ReasoningContent string           `json:"reasoning_content,omitempty"`
+		MarvReasoning    []string         `json:"marv_reasoning,omitempty"`
 	}
 
 	outMsgs := make([]openAIMessageOut, 0, len(in.Messages)+1)
@@ -132,6 +133,7 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string, opts *RequestOp
 		case "assistant":
 			var textParts []string
 			var thinkingParts []string
+			var carried []string
 			var toolCalls []openAIToolCall
 			for _, b := range blocks {
 				switch b.Type {
@@ -140,6 +142,9 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string, opts *RequestOp
 						textParts = append(textParts, b.Text)
 					}
 				case "thinking":
+					if enc := opts.ReasoningCarrier.open(b.Signature); enc != "" {
+						carried = append(carried, enc)
+					}
 					if b.Thinking != "" {
 						thinkingParts = append(thinkingParts, b.Thinking)
 					}
@@ -177,6 +182,7 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string, opts *RequestOp
 				Content:          content,
 				ToolCalls:        toolCalls,
 				ReasoningContent: strings.Join(thinkingParts, ""),
+				MarvReasoning:    carried,
 			})
 
 		default:
@@ -202,6 +208,7 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string, opts *RequestOp
 		ParallelToolCalls   *bool              `json:"parallel_tool_calls,omitempty"`
 		ResponseFormat      any                `json:"response_format,omitempty"`
 		ReasoningEffort     string             `json:"reasoning_effort,omitempty"`
+		Reasoning           *openAIReasoning   `json:"reasoning,omitempty"` // only toward the Responses API
 		User                string             `json:"user,omitempty"`
 	}{
 		Model:       upstreamModel,
@@ -290,32 +297,40 @@ func anthropicToOpenAIRequest(body []byte, upstreamModel string, opts *RequestOp
 	}
 
 	// Thinking / effort -> reasoning_effort. output_config.effort is valid without a
-	// thinking field (always-adaptive models), so it is read on its own.
-	effort := ""
-	if in.OutputConfig != nil {
-		effort = openAIEffortForAnthropic(in.OutputConfig.Effort)
-	}
-	switch {
-	case in.Thinking != nil && in.Thinking.Type == "disabled":
-	case in.Thinking != nil && in.Thinking.Type == "enabled":
-		switch {
-		case in.Thinking.BudgetTokens <= 2048:
-			out.ReasoningEffort = "low"
-		case in.Thinking.BudgetTokens <= 8192:
-			out.ReasoningEffort = "medium"
-		default:
-			out.ReasoningEffort = "high"
+	// thinking field (always-adaptive models), so it is read on its own. An upstream
+	// declared to accept no reasoning at all (reasoning: false) gets none: the whole
+	// mapping is skipped, so a dropped field cannot trigger OnThinkingAdjustment.
+	if opts.Reasoning == nil || *opts.Reasoning {
+		effort := ""
+		if in.OutputConfig != nil {
+			effort = openAIEffortForAnthropic(in.OutputConfig.Effort)
 		}
-	case effort != "":
-		out.ReasoningEffort = effort
-	case in.Thinking != nil && in.Thinking.Type == "adaptive":
-		out.ReasoningEffort = "medium"
+		switch {
+		case in.Thinking != nil && in.Thinking.Type == "disabled":
+		case in.Thinking != nil && in.Thinking.Type == "enabled":
+			switch {
+			case in.Thinking.BudgetTokens <= 2048:
+				out.ReasoningEffort = "low"
+			case in.Thinking.BudgetTokens <= 8192:
+				out.ReasoningEffort = "medium"
+			default:
+				out.ReasoningEffort = "high"
+			}
+		case effort != "":
+			out.ReasoningEffort = effort
+		case in.Thinking != nil && in.Thinking.Type == "adaptive":
+			out.ReasoningEffort = "medium"
+		}
+		// Constrain the chosen level to what the target actually accepts: its declared
+		// thinking_levels, or {low, medium, high} when undeclared or stated-empty
+		// (OpenAI's reasoning_effort is documented to accept those everywhere). A
+		// mismatch maps to the nearest supported level, ties up.
+		out.ReasoningEffort = mapThinkingLevel(opts, out.ReasoningEffort, defaultOpenAIReasoningLevels)
+		// A client that asks to see thinking gets the summary the Responses API can write.
+		if opts.ReasoningCarrier.usesBlocks() && in.Thinking != nil && in.Thinking.Type != "disabled" && in.Thinking.Display == "summarized" {
+			out.Reasoning = &openAIReasoning{Summary: "auto"}
+		}
 	}
-	// Constrain the chosen level to what the target actually accepts: its declared
-	// thinking_levels, or {low, medium, high} when undeclared (OpenAI's
-	// reasoning_effort is documented to accept those everywhere). A mismatch maps
-	// to the nearest supported level, ties up.
-	out.ReasoningEffort = mapThinkingLevel(opts, out.ReasoningEffort, defaultOpenAIReasoningLevels)
 
 	// Structured outputs: output_config.format (GA) or deprecated output_format -> response_format
 	var outFmt *anthropicOutputFormat
@@ -570,10 +585,10 @@ func openAIEffortForAnthropic(effort string) string {
 	return e
 }
 
-// usesMaxCompletionTokens reports whether an OpenAI model needs max_completion_tokens
+// UsesMaxCompletionTokens reports whether an OpenAI model needs max_completion_tokens
 // instead of max_tokens: the o-series and GPT-5 family reasoning models. An optional
 // routing prefix such as "openai/" is ignored.
-func usesMaxCompletionTokens(model string) bool {
+func UsesMaxCompletionTokens(model string) bool {
 	m := strings.ToLower(model)
 	if i := strings.LastIndexByte(m, '/'); i >= 0 {
 		m = m[i+1:]

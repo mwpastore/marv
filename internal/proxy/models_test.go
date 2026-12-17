@@ -284,6 +284,14 @@ func TestListModelsSupersetEnvelope(t *testing.T) {
 			t.Fatalf("decode model: %v", err)
 		}
 		byID[m["id"].(string)] = m
+		// Operator-facing ModelEntry fields (issue #74 `discovered`) must never
+		// reach /v1/models: modelObject is a whitelist, so this pins the boundary.
+		if _, ok := m["discovered"]; ok {
+			t.Errorf("%s: operator-facing 'discovered' field leaked into /v1/models", m["id"])
+		}
+		if _, ok := m["known_as"]; ok {
+			t.Errorf("%s: operator-facing 'known_as' field leaked into /v1/models", m["id"])
+		}
 		if _, ok := wantTokenLimits[m["id"].(string)]; ok {
 			assertAnthropicNullables(t, m["id"].(string), d)
 		}
@@ -651,8 +659,9 @@ virtual_providers:
 		if hasCaps != wantHasCaps {
 			t.Errorf("%s: marv_capabilities present=%v, want %v (body=%s)", id, hasCaps, wantHasCaps, body)
 		}
-		// Never leak operator-only provenance or backing target IDs to /v1/models clients.
-		for _, forbidden := range []string{"capabilities_from", "marv_capabilities_from", "capability_sources"} {
+		// Never leak operator-only provenance, listing state or backing target IDs to /v1/models clients.
+		// (No "via": it only appears nested inside provenance objects, never top-level.)
+		for _, forbidden := range []string{"capabilities_from", "marv_capabilities_from", "capability_sources", "known_as", "discovered"} {
 			if _, leaked := m[forbidden]; leaked {
 				t.Errorf("%s: leaked operator field %q in /v1/models response", id, forbidden)
 			}

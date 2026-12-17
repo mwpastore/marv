@@ -205,6 +205,7 @@ const SOURCE_LABELS = {
 function sourceTitle(s) {
   if (!s) return "source not recorded";
   let t = "from " + (SOURCE_LABELS[s.source] || s.source);
+  if (s.via) t += " via known_as " + s.via;
   if (s.rule) t += " (rule " + s.rule + ")";
   if (s.url) t += " — " + s.url;
   return t;
@@ -238,6 +239,7 @@ function capsCompact(c, src) {
   if (c.thinking_form) add("thinking_form", "thinking " + c.thinking_form);
   if (c.sampling_params != null) add("sampling_params", c.sampling_params ? "sampling" : "no sampling");
   if (c.output_limit_field) add("output_limit_field", "limit " + c.output_limit_field);
+  if (c.chat_completions != null) add("chat_completions", c.chat_completions ? "chat" : "chat via responses");
   if (c.responses_api != null) add("responses_api", c.responses_api ? "responses" : "no responses");
   if (Array.isArray(c.hosted_tools)) add("hosted_tools", c.hosted_tools.length ? "hosted " + c.hosted_tools.join(", ") : "no hosted tools");
   return items.length ? '<span class="reason">' + items.join(" · ") + "</span>" : '<span class="reason">unknown</span>';
@@ -507,23 +509,22 @@ function renderGaps() {
     html += "<tr><td><code>" + esc(m.id) + "</code></td><td>" + (m.engine ? esc(m.engine) : "—") + "</td><td>";
     for (const a of (m.missing_attrs || [])) {
       html += a.discoverable
-        ? '<span class="badge meta" title="marv auto-discovers this when the server reports it">' + esc(a.name) + " auto*</span> "
-        : '<span class="badge unknown" title="never auto-discovered; define manually in config">' + esc(a.name) + " manual</span> ";
+        ? '<span class="badge meta" title="in this provider\'s last successful discovery sweep some entry stated it, but not this model\'s own entry; define it manually unless the provider\'s list later states it for this model">' + esc(a.name) + " auto*</span> "
+        : '<span class="badge unknown" title="not in this provider\'s last successful discovery sweep\'s union (or this model is not listed); define manually in config">' + esc(a.name) + " manual</span> ";
     }
     html += "</td><td>";
     const ta = m.table_attrs || [];
     for (const a of ta) {
-      html += '<span class="badge meta" title="' + esc("embedded table rule " + a.rule + (a.url ? " — " + a.url : "")) + '">' +
-        esc(a.name) + " from table</span> ";
+      html += '<span class="badge meta" title="' + esc("embedded table rule " + a.rule + (a.via ? " via known_as " + a.via : "") + (a.url ? " — " + a.url : "")) + '">' +
+        esc(a.name) + (a.via ? " from table via known_as" : " from table") + "</span> ";
     }
-    if (ta.length) html += '<div class="reason">rule <code>' + esc(ta[0].rule) + "</code>" + sourceLink(ta[0].url) + "</div>";
+    if (ta.length) html += '<div class="reason">rule <code>' + esc(ta[0].rule) + "</code>" + (ta[0].via ? " via known_as <code>" + esc(ta[0].via) + "</code>" : "") + sourceLink(ta[0].url) + "</div>";
     html += "</td></tr>";
   }
   html += "</table>";
   html += '<div class="legend"><ul role="list">' +
-    "<li><b>manual</b> = never auto-discovered — only config.</li>" +
-    "<li><b>auto*</b> = marv discovers it from this engine when the server reports it (llama.cpp <code>/props</code>: vision, n_ctx; vLLM <code>max_model_len</code>); " +
-    "if still unknown the server likely does not report it, so define it manually.</li>" +
+    "<li><b>manual</b> = not in the provider's last successful discovery sweep's union (or the model is not listed) — only config.</li>" +
+    "<li><b>auto*</b> = this field appeared in this provider's last successful discovery sweep (at least one entry), but this model's entry did not state it; define it manually.</li>" +
     "<li><b>from table</b> = value filled by the embedded capability table rule shown (nothing in config or discovery set it).</li>" +
     "<li>Virtual models are not listed (they route fail-open).</li>" +
     "</ul></div>";

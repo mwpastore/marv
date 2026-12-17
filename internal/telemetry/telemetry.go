@@ -49,7 +49,10 @@ type DecisionRecord struct {
 	// the StatePin* values, or "" when it did not. It is set as soon as the state decides
 	// something, so it is present on a request that was then refused or never reached an
 	// upstream, and it is never weakened by a later candidate.
-	StatePin          string        `json:"state_pin,omitempty"`
+	StatePin string `json:"state_pin,omitempty"`
+	// StateRefusal says why a request continuing upstream-held Responses API state was
+	// refused for naming a virtual model: one of the StateRefusal* values, else "".
+	StateRefusal      string        `json:"state_refusal,omitempty"`
 	VirtualPath       []string      `json:"virtual_path,omitempty"`
 	PrunedClasses     []PrunedClass `json:"pruned_classes,omitempty"`
 	ClassifierModel   string        `json:"classifier_model,omitempty"`
@@ -211,22 +214,31 @@ const (
 	StatePinTargetKey = "target+key" // both
 )
 
+// The values of DecisionRecord.StateRefusal, which are also the `reason` label values of
+// marv_response_state_refused_requests_total.
+const (
+	StateRefusalUnknown       = "unknown"        // marv does not know which target holds the state
+	StateRefusalNotRouted     = "not_routed"     // it does, but the requested virtual model does not route to that target
+	StateRefusalItemReference = "item_reference" // the state is named only by an item_reference, which marv does not track
+)
+
 type Collector struct {
-	cfg        config.TelemetryConfig
-	logger     *slog.Logger
-	ring       *RingBuffer
-	registry   *prometheus.Registry
-	reqTotal   *prometheus.CounterVec
-	reqDur     *prometheus.HistogramVec
-	ttftDur    *prometheus.HistogramVec
-	clfDur     *prometheus.HistogramVec
-	fbTotal    *prometheus.CounterVec
-	pruneTotal *prometheus.CounterVec
-	dialectNS  *prometheus.CounterVec
-	countTok   *prometheus.CounterVec
-	statePin   *prometheus.CounterVec
-	tokens     *tokenMetrics
-	otlp       *otlpExporter
+	cfg          config.TelemetryConfig
+	logger       *slog.Logger
+	ring         *RingBuffer
+	registry     *prometheus.Registry
+	reqTotal     *prometheus.CounterVec
+	reqDur       *prometheus.HistogramVec
+	ttftDur      *prometheus.HistogramVec
+	clfDur       *prometheus.HistogramVec
+	fbTotal      *prometheus.CounterVec
+	pruneTotal   *prometheus.CounterVec
+	dialectNS    *prometheus.CounterVec
+	countTok     *prometheus.CounterVec
+	statePin     *prometheus.CounterVec
+	stateRefused *prometheus.CounterVec
+	tokens       *tokenMetrics
+	otlp         *otlpExporter
 }
 
 func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
@@ -294,31 +306,38 @@ func New(cfg config.TelemetryConfig, logger *slog.Logger) *Collector {
 		Help: "Responses API requests steered by upstream-held state marv knew about, by state_pin: key (sent with the provider key holding it), target (sent to the target holding it instead of through the requested virtual model) or target+key.",
 	}, []string{"state_pin"})
 
+	// reason takes only the StateRefusal* values, likewise.
+	stateRefused := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "marv_response_state_refused_requests_total",
+		Help: "Responses API requests for a virtual model refused with 400 because they continue upstream-held state marv cannot route to, by reason: unknown (marv does not know which target holds it: created elsewhere, expired, evicted or from before a restart), not_routed (the virtual model is not configured to route to the target holding it) or item_reference (named only by an item_reference, which marv does not track).",
+	}, []string{"reason"})
+
 	otlpSpans := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "marv_otlp_spans_total",
 		Help: "Trace spans handled by the OTLP exporter, by outcome: exported, rejected (collector partial success), failed (export failed after retries or was abandoned at shutdown) or dropped (queue full, or recorded after shutdown began).",
 	}, []string{"outcome"})
 
-	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS, countTok, statePin, otlpSpans)
+	reg.MustRegister(reqTotal, reqDur, ttftDur, clfDur, fbTotal, pruneTotal, dialectNS, countTok, statePin, stateRefused, otlpSpans)
 	tokens := newTokenMetrics()
 	reg.MustRegister(tokens.collectors()...)
 
 	return &Collector{
-		cfg:        cfg,
-		logger:     logger,
-		ring:       NewRingBuffer(cfg.RingBufferMaxBytes),
-		registry:   reg,
-		reqTotal:   reqTotal,
-		reqDur:     reqDur,
-		ttftDur:    ttftDur,
-		clfDur:     clfDur,
-		fbTotal:    fbTotal,
-		pruneTotal: pruneTotal,
-		dialectNS:  dialectNS,
-		countTok:   countTok,
-		statePin:   statePin,
-		tokens:     tokens,
-		otlp:       newOTLPExporter(cfg.OTLP, logger, otlpSpans),
+		cfg:          cfg,
+		logger:       logger,
+		ring:         NewRingBuffer(cfg.RingBufferMaxBytes),
+		registry:     reg,
+		reqTotal:     reqTotal,
+		reqDur:       reqDur,
+		ttftDur:      ttftDur,
+		clfDur:       clfDur,
+		fbTotal:      fbTotal,
+		pruneTotal:   pruneTotal,
+		dialectNS:    dialectNS,
+		countTok:     countTok,
+		statePin:     statePin,
+		stateRefused: stateRefused,
+		tokens:       tokens,
+		otlp:         newOTLPExporter(cfg.OTLP, logger, otlpSpans),
 	}
 }
 
@@ -440,6 +459,10 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 	switch rec.StatePin {
 	case StatePinTarget, StatePinKey, StatePinTargetKey:
 		c.statePin.WithLabelValues(rec.StatePin).Inc()
+	}
+	switch rec.StateRefusal {
+	case StateRefusalUnknown, StateRefusalNotRouted, StateRefusalItemReference:
+		c.stateRefused.WithLabelValues(rec.StateRefusal).Inc()
 	}
 	if rec.ClassifierModel != "" {
 		outcome := rec.ClassifierChoice

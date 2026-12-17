@@ -7,8 +7,8 @@
 - **Virtual models.** Name a route once (`virtual/coder`) and give it a primary, weighted fallbacks, a local fallback, or an LLM classifier that picks among classes. They nest, and cycles are rejected. → [virtual-models.md](docs/virtual-models.md), [routing.md](docs/routing.md)
 - **Local-first, fail-closed privacy.** Append `:local-only` to a model name, or set `force_local_only` on a key, and nothing leaves your network: non-local targets are pruned, local fallbacks promoted, and a hard transport guard backs it up. → [privacy.md](docs/privacy.md)
 - **Cloud and local providers side by side.** Passthrough, aliasing and multi-key rotation for hosted APIs; discovery, slot and queue awareness for llama.cpp, vLLM and Ollaya. → [cloud-providers.md](docs/cloud-providers.md), [local-providers.md](docs/local-providers.md)
-- **One endpoint, three dialects.** OpenAI Chat Completions and Responses, Anthropic Messages and TypeSafe, passed through losslessly when client and upstream agree and translated (including streaming, tools, vision and thinking) when they do not. → [dialects.md](docs/dialects.md), [responses-api.md](docs/responses-api.md), [typesafe.md](docs/typesafe.md)
-- **Capability-aware, fail-open.** marv prunes targets that are *known* not to fit (no vision, too small a window) before sending, never because it does not know. Discovery, an offline embedded table and per-model overrides, with provenance. → [capabilities.md](docs/capabilities.md)
+- **One endpoint, three dialects.** OpenAI Chat Completions, Anthropic Messages and TypeSafe, passed through losslessly when client and upstream agree and translated (including streaming, tools, vision and thinking) when they do not. OpenAI Responses API requests are relayed, never translated, to upstreams that serve it, and chat clients can use models that need that API. → [dialects.md](docs/dialects.md), [responses-api.md](docs/responses-api.md), [typesafe.md](docs/typesafe.md)
+- **Capability-aware, fail-open.** marv prunes targets that are *known* not to fit (no vision, too small a window) before sending, never because it does not know. Discovery, an offline embedded table and per-model overrides, with provenance; `marv probe` asks local servers for the overrides discovery cannot read. → [capabilities.md](docs/capabilities.md)
 - **Sticky sessions, escalation, circuit breakers.** Conversations stay on one model until they outgrow it; saturated or failing servers are routed around; first-token deadlines let slow targets fall back. → [resilience.md](docs/resilience.md)
 - **Observable.** Structured routing-decision logs, Prometheus metrics, optional OTLP traces. → [observability.md](docs/observability.md)
 - **Operable.** A read-only GitHub-SSO dashboard, and an opt-in REST and MCP control plane to drain targets and re-route live. → [admin.md](docs/admin.md)
@@ -36,6 +36,8 @@ curl localhost:8080/v1/chat/completions \
 ```
 
 Data plane on `:8080`; the admin listener (`/metrics`, `/healthz`, `/readyz`, control plane, dashboard) defaults to `127.0.0.1:9090`. Every `${env.VAR}` in a config must be set, and not empty, at startup.
+
+A config can be split over several files: `marv -config base.yaml -config probed.yaml` merges them left to right. Mappings merge deeply; a scalar or list in a later file replaces the earlier value whole, including an explicit `false`, `0` or `""`. Each file expands its own `${env.VAR}` references and keeps its own anchors, and errors name the file. `version` goes in the first file. See [spec.md §3](docs/spec.md#3-configuration-dsl).
 
 ## Examples
 
@@ -189,17 +191,23 @@ virtual_providers:
 | Topic | |
 |---|---|
 | [Cloud providers and models](docs/cloud-providers.md) | Providers, keys, addressing, passthrough, aliases, serving-tier variants |
+| [OpenAI-compatible hosted APIs](docs/openai-compatible-hosts.md) | xAI, Groq, Mistral, DeepSeek, Cerebras, Together, Fireworks: path prefixes, Anthropic Messages endpoints, per-host quirks |
 | [Local engines, providers and models](docs/local-providers.md) | llama.cpp, vLLM, Ollaya, discovery, GPU pools |
 | [Virtual providers and models](docs/virtual-models.md) | Simple and complex models, classifiers, pruning, nesting |
 | [Routing rules and fallbacks](docs/routing.md) | CEL rules, catch-all, weighted fallbacks, virtual keys |
 | [Local-only routing and local fallbacks](docs/privacy.md) | `:local-only`, `force_local_only`, fail-closed guarantees |
 | [Sticky sessions, escalation, circuit breakers](docs/resilience.md) | Session pinning, spillover, first-token deadline |
 | [Dialects and translation](docs/dialects.md) | Native multi-dialect providers, cross-dialect translation, token counting |
-| [OpenAI Responses API](docs/responses-api.md) | Passthrough, translation, server-held state |
+| [OpenAI Responses API](docs/responses-api.md) | Relay for its own clients, server-held state, and chat clients on models that need it |
 | [TypeSafe and Ollaya](docs/typesafe.md) | The `typesafe` dialect, `/v1/systemone` |
+| [Embeddings and rerank](docs/retrieval.md) | `/v1/embeddings` and `/v1/rerank`: passthrough, routing, local-only |
 | [Capabilities: discovery, gaps, overrides](docs/capabilities.md) | What marv knows about models and how to correct it |
 | [The model list](docs/model-list.md) | `GET /v1/models` for every SDK |
 | [Logs and metrics](docs/observability.md) | Decision logs, Prometheus, OTLP traces |
 | [Dashboard and control plane (MCP)](docs/admin.md) | Admin listener, GitHub SSO dashboard, REST and MCP |
 
 Design and project material: [docs/spec.md](docs/spec.md) (architecture and functional specification), [docs/roadmap.md](docs/roadmap.md) (draft roadmap), [docs/CI.md](docs/CI.md) (workflow suite), [docs/research/](docs/research/) (adversarial review, market survey, implementation options), and [configs/testdata/](configs/testdata/) (valid and invalid DSL fixtures driving the test suite). [docs/comparisons/](docs/comparisons/README.md) compares marv with LiteLLM, Bifrost, Portkey, Envoy AI Gateway, TensorZero, Kong, Higress, Apache APISIX, vLLM Semantic Router, llm-d and Helicone, leading with what marv does not do.
+
+## AI disclosure
+
+Much of marv's code, tests and documentation was written with AI coding assistants. A human maintainer directs the work, reviews changes and decides what is merged. Commits with AI involvement typically carry a `Co-Authored-By` trailer naming the model.

@@ -67,6 +67,78 @@ func tryDecodeLenient(raw []byte, v any) bool {
 	return json.Unmarshal(trimmed, v) == nil
 }
 
+// statedStrictInt decodes raw JSON as a plain integer, tolerating NO float
+// form: "4096.0", "1e300", "big" and anything non-positive all fail. This is
+// max_model_len's documented strictness (issue #108 review), kept separate
+// from lenientInt on purpose — a served window is a hard local-server figure,
+// not a marketing number, and silently rounding it would misstate it.
+func statedStrictInt(raw json.RawMessage) (int, bool) {
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// firstStatedLimit returns the first positive limit that leniently decodes
+// from the given raw fields, in argument order (issue #108): it lets several
+// vendor synonyms for one concept share a single precedence slot without
+// duplicating the decode-and-range-check dance at each call site.
+func firstStatedLimit(raws ...json.RawMessage) (int, bool) {
+	for _, raw := range raws {
+		var n lenientInt
+		if tryDecodeLenient(raw, &n) && n > 0 {
+			return int(n), true
+		}
+	}
+	return 0, false
+}
+
+// statedBool leniently decodes raw JSON as a plain boolean: a stated true or
+// false both come back with ok=true (Mistral's capabilities are exhaustive
+// vendor statements, issue #110, like OpenRouter's input_modalities
+// enumeration), while absence, null and any foreign value leave ok=false so
+// the caller degrades that one flag only.
+func statedBool(raw json.RawMessage) (bool, bool) {
+	var b bool
+	if !tryDecodeLenient(raw, &b) {
+		return false, false
+	}
+	return b, true
+}
+
+// mistralCapabilitiesWire mirrors the subset of Mistral's capabilities object
+// marv maps (issue #110): PLAIN stated booleans, not Anthropic's
+// {"supported":...} wrapper, so it decodes separately from
+// anthropicModelCapabilitiesWire and neither shape can misread the other.
+// Members stay raw so a wrong-typed value degrades that flag only. Mistral's
+// other booleans (completion_chat, embedding, ocr, audio*, classification,
+// fine_tuning, moderation, completion_fim, unified_resources) are
+// deliberately unread, and Mistral publishes no structured_outputs capability
+// marv maps, so that flag stays nil.
+type mistralCapabilitiesWire struct {
+	Vision          json.RawMessage `json:"vision"`
+	FunctionCalling json.RawMessage `json:"function_calling"`
+	Reasoning       json.RawMessage `json:"reasoning"`
+}
+
+// xaiCapabilitiesWire mirrors the subset of xAI's capabilities object marv
+// maps (issue #110): reasoning_effort, the reasoning-effort values the model
+// accepts. default_reasoning_effort is a default, not a stated capability
+// set, and stays unread; xAI's modalities live on /v1/language-models and are
+// out of scope.
+type xaiCapabilitiesWire struct {
+	ReasoningEffort json.RawMessage `json:"reasoning_effort"`
+}
+
+// deepSeekEffortWire mirrors DeepSeek's top-level effort object (issue #110):
+// supported_levels, the reasoning-effort levels the model accepts (the vendor
+// already excludes "none"). default_level is not a marv concept and stays
+// unread.
+type deepSeekEffortWire struct {
+	SupportedLevels json.RawMessage `json:"supported_levels"`
+}
+
 // anthropicModelCapabilitiesWire mirrors the subset of Anthropic's
 // ModelCapabilities object marv maps (issue #34): image_input,
 // structured_outputs, effort and thinking. Members stay raw so one malformed
@@ -170,13 +242,17 @@ func canonicalThinkingLevels(candidates []string) []string {
 // modelListEntry is one entry of a /v1/models-shaped list. Optional vendor
 // fields carry the union of the shapes marv understands so the body is decoded
 // ONCE and each entry is interpreted by whichever fields it actually carries —
-// no global shape sniffing, no misrouting when two upstreams add overlapping
+// no per-entry shape routing, no misrouting when two upstreams add overlapping
 // key names, and a foreign value under any of these keys degrades that field
-// only. max_model_len keeps its original strictly typed decode (pre-existing
-// behaviour, unchanged).
+// only. (Envelope-level shape sniffing — data envelope vs bare array, issue
+// #108 — happens in parseModelsResponse, before entries reach this union.)
+// max_model_len keeps its original no-float strictness ("4096.0" and "1e300"
+// stay rejected) but is decoded leniently at the field level (issue #108
+// review): a wrong-typed value degrades the window, never the entry, so the
+// model stays routable and the next window tier wins.
 type modelListEntry struct {
-	ID          string `json:"id"`
-	MaxModelLen int    `json:"max_model_len"` // vLLM field
+	ID          string          `json:"id"`
+	MaxModelLen json.RawMessage `json:"max_model_len"` // vLLM field
 
 	// Anthropic Models API (all optional).
 	MaxInputTokens json.RawMessage `json:"max_input_tokens"`
@@ -189,6 +265,33 @@ type modelListEntry struct {
 	TopProvider         json.RawMessage `json:"top_provider"`
 	SupportedParameters json.RawMessage `json:"supported_parameters"`
 	Reasoning           json.RawMessage `json:"reasoning"`
+
+	// Mistral (max_context_length) and DeepSeek (context_window,
+	// max_output_tokens) model lists (all optional, issue #108). The two window
+	// fields are synonyms of OpenRouter's context_length and no vendor serves
+	// more than one of them, so they join it in the same lowest window
+	// precedence tier.
+	MaxContextLength json.RawMessage `json:"max_context_length"`
+	ContextWindow    json.RawMessage `json:"context_window"`
+	MaxOutputTokens  json.RawMessage `json:"max_output_tokens"`
+
+	// DeepSeek per-entry capability fields (all optional, issue #110):
+	// input_modalities ("text"/"image" enumeration) and effort
+	// (supported_levels). Both are top-level on a DeepSeek entry; Anthropic's
+	// effort lives inside capabilities. An entry carrying both effort shapes
+	// is decoded by both, and the top-level block runs after the capabilities
+	// block in vendorEntryCaps, so it wins (pinned by
+	// TestParseModelsResponseEffortKeyCollisionLastWriterWins).
+	InputModalities json.RawMessage `json:"input_modalities"`
+	Effort          json.RawMessage `json:"effort"`
+
+	// Fireworks per-entry capability fields (all optional): top-level plain
+	// stated booleans on its /inference/v1/models list. Shape-keyed, not
+	// URL-keyed: ANY entry carrying these keys is read as stated booleans,
+	// whichever host serves it (today no other vendor's shape uses these key
+	// names, so the union stays collision-free).
+	SupportsImageInput json.RawMessage `json:"supports_image_input"`
+	SupportsTools      json.RawMessage `json:"supports_tools"`
 }
 
 // openRouterArchitecture carries the input-modality enumeration marv maps.
@@ -207,12 +310,14 @@ type openRouterReasoning struct {
 //
 // The window and input maximum always come from exactly ONE stated source,
 // resolved in a fixed precedence that governs all three of them —
-// max_model_len > Anthropic max_input_tokens > OpenRouter context_length
-// (first stated wins; the pair is set together or not at all, and an
-// unusable higher-ranked value falls through rather than blocking the next)
-// — so one entry never mixes two sources into one limit pair. On hosts
-// without max_model_len a bare context_length often means the TRAINED context
-// rather than the served window, which is why the more specific figures win.
+// max_model_len > Anthropic max_input_tokens > the context-window synonyms
+// (OpenRouter context_length, Mistral max_context_length, DeepSeek
+// context_window; first stated wins within that lowest tier, and the pair is
+// set together or not at all), and an unusable higher-ranked value falls
+// through rather than blocking the next — so one entry never mixes two
+// sources into one limit pair. On hosts without max_model_len a bare
+// context_length often means the TRAINED context rather than the served
+// window, which is why the more specific figures win.
 // The bullets below describe each source's mapping once it has won that
 // resolution; the output cap (max_tokens) is its own concept and maps
 // independently of the window source.
@@ -226,9 +331,45 @@ type openRouterReasoning struct {
 //     batches (issue #34 note);
 //   - Anthropic capabilities.image_input / structured_outputs / thinking
 //     .supported -> Vision / StructuredOutputs / Reasoning; capabilities.effort
-//     per-level flags (gated on effort.supported) -> ThinkingLevels;
+//     per-level flags (gated on effort.supported) -> ThinkingLevels, with
+//     effort.supported stated false mapping to a stated-empty set (no levels
+//     accepted, issue #73);
 //     capabilities.thinking.types.adaptive / .enabled -> ThinkingForm (see
 //     anthropicThinkingStates.form);
+//   - Mistral max_context_length / DeepSeek context_window -> ContextWindow
+//     ONLY, in the same lowest tier as OpenRouter context_length (they are
+//     synonyms of it and no vendor serves more than one, so the tier order
+//     among them is context_length, then max_context_length, then
+//     context_window). DeepSeek max_output_tokens -> MaxOutputTokens, its own
+//     concept, ranked with Anthropic max_tokens in the same slot.
+//   - Mistral capabilities.vision / function_calling / reasoning -> Vision /
+//     Tools / Reasoning as PLAIN stated booleans (issue #110): a stated false
+//     is vendor knowledge and maps, so both directions are pinned. Mistral
+//     publishes no structured_outputs capability marv maps, so that flag
+//     stays nil. The object decodes through mistralCapabilitiesWire,
+//     separately from the Anthropic wire, so neither shape can misread the
+//     other.
+//   - DeepSeek input_modalities containing "image" -> Vision, and false when
+//     a present, non-empty array enumerates without image (the same
+//     exhaustive enumeration rule as OpenRouter's
+//     architecture.input_modalities); DeepSeek effort.supported_levels ->
+//     ThinkingLevels via the canonical scale (issue #110).
+//     effort.default_level is not a marv concept.
+//   - xAI capabilities.reasoning_effort -> ThinkingLevels via the canonical
+//     scale (issue #110); capabilities.default_reasoning_effort is a default,
+//     not a stated set, and stays unread. xAI's top-level context_length maps
+//     through the OpenRouter-shaped field above.
+//   - Fireworks top-level supports_image_input / supports_tools -> Vision /
+//     Tools as plain stated booleans, both directions (a stated false is
+//     vendor knowledge and maps). Interpretation is shape-keyed, not
+//     URL-keyed: any entry carrying these keys is read this way regardless of
+//     host or provider. supports_chat is deliberately unmapped — marv has no
+//     capability field for chat-gating (a future one could use it); kind is a
+//     serving-technology label, not a capability. The list mixes
+//     accounts/fireworks/models/... and accounts/fireworks/routers/... entries
+//     and both are kept: routers are invocable invocation recipes and client
+//     exposure is already gated by passthrough globs, so filtering discovery
+//     would remove callable IDs without a safety gain.
 //   - OpenRouter top-level context_length -> ContextWindow ONLY.
 //     top_provider.max_completion_tokens is deliberately NOT mapped: it
 //     describes a single endpoint whose fan-out marv does not see, and 124 of
@@ -258,14 +399,18 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 
 	// Window + input maximum: exactly one stated source, fixed precedence
 	// (PR #72 review): a local server's served window (max_model_len) outranks
-	// Anthropic's stated input window, which outranks a generic
-	// context_length — on hosts without max_model_len a bare context_length
-	// often means the TRAINED context rather than the served window.
+	// Anthropic's stated input window, which outranks the context-window
+	// synonyms — on hosts without max_model_len a bare context_length often
+	// means the TRAINED context rather than the served window.
+	var maxLen int
+	var maxLenOK bool
+	if n, ok := statedStrictInt(item.MaxModelLen); ok {
+		maxLen, maxLenOK = n, true
+	}
 	switch {
-	case item.MaxModelLen > 0:
-		n := item.MaxModelLen
-		caps.ContextWindow = &n
-		caps.MaxInputTokens = &n
+	case maxLenOK:
+		caps.ContextWindow = &maxLen
+		caps.MaxInputTokens = &maxLen
 		stated = true
 	default:
 		var maxIn lenientInt
@@ -282,13 +427,15 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 			n := int(item.ContextLength)
 			caps.ContextWindow = &n
 			stated = true
+		} else if n, ok := firstStatedLimit(item.MaxContextLength, item.ContextWindow); ok {
+			caps.ContextWindow = &n
+			stated = true
 		}
 	}
 	// Output cap is its own concept and maps independently of the window
-	// source.
-	var maxOut lenientInt
-	if tryDecodeLenient(item.MaxTokens, &maxOut) && maxOut > 0 {
-		n := int(maxOut)
+	// source: Anthropic max_tokens, then DeepSeek max_output_tokens (issue
+	// #108); no vendor serves both, so the order only fixes determinism.
+	if n, ok := firstStatedLimit(item.MaxTokens, item.MaxOutputTokens); ok {
 		caps.MaxOutputTokens = &n
 		stated = true
 	}
@@ -320,28 +467,116 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 				}
 			}
 			var effort anthropicEffortStates
-			if tryDecodeLenient(wire.Effort, &effort) && effort.Supported != nil && *effort.Supported {
-				var candidates []string
-				for _, lvl := range []struct {
-					name string
-					src  *capabilitySupport
-				}{
-					{"low", effort.Low},
-					{"medium", effort.Medium},
-					{"high", effort.High},
-					{"xhigh", effort.XHigh},
-					{"max", effort.Max},
-				} {
-					if lvl.src != nil && lvl.src.Supported != nil && *lvl.src.Supported {
-						candidates = append(candidates, lvl.name)
+			if tryDecodeLenient(wire.Effort, &effort) && effort.Supported != nil {
+				if *effort.Supported {
+					var candidates []string
+					for _, lvl := range []struct {
+						name string
+						src  *capabilitySupport
+					}{
+						{"low", effort.Low},
+						{"medium", effort.Medium},
+						{"high", effort.High},
+						{"xhigh", effort.XHigh},
+						{"max", effort.Max},
+					} {
+						if lvl.src != nil && lvl.src.Supported != nil && *lvl.src.Supported {
+							candidates = append(candidates, lvl.name)
+						}
 					}
-				}
-				if levels := canonicalThinkingLevels(candidates); len(levels) > 0 {
-					caps.ThinkingLevels = levels
+					if levels := canonicalThinkingLevels(candidates); len(levels) > 0 {
+						caps.ThinkingLevels = &levels
+						stated = true
+					}
+				} else {
+					// effort.supported stated false: the model states it accepts no
+					// thinking levels. That is vendor knowledge, so it maps as a
+					// stated-empty set (pointer to empty), never as unknown.
+					empty := []string{}
+					caps.ThinkingLevels = &empty
 					stated = true
 				}
 			}
 		}
+
+		// Mistral's capabilities object: plain stated booleans (issue #110),
+		// decoded through their own wire so a Mistral object and an Anthropic
+		// object under the same key can never cross-map. Each flag degrades on
+		// its own: a wrong-typed member leaves that one flag unstated. An entry
+		// carries at most one Vision source today (write order: Anthropic
+		// image_input, Mistral capabilities, DeepSeek input_modalities, Fireworks
+		// supports_image_input, OpenRouter architecture); if two ever appear on
+		// one entry, the later block wins.
+		var mistral mistralCapabilitiesWire
+		if tryDecodeLenient(item.Capabilities, &mistral) {
+			if v, ok := statedBool(mistral.Vision); ok {
+				caps.Vision = &v
+				stated = true
+			}
+			if v, ok := statedBool(mistral.FunctionCalling); ok {
+				caps.Tools = &v
+				stated = true
+			}
+			if v, ok := statedBool(mistral.Reasoning); ok {
+				caps.Reasoning = &v
+				stated = true
+			}
+		}
+
+		// xAI's capabilities object (issue #110): reasoning_effort lists the
+		// accepted levels; anything else in the object
+		// (default_reasoning_effort et al.) is unread.
+		var xai xaiCapabilitiesWire
+		if tryDecodeLenient(item.Capabilities, &xai) {
+			var levels []string
+			if tryDecodeLenient(xai.ReasoningEffort, &levels) {
+				if canonical := canonicalThinkingLevels(levels); len(canonical) > 0 {
+					caps.ThinkingLevels = &canonical
+					stated = true
+				}
+			}
+		}
+	}
+
+	// DeepSeek per-entry capability fields (issue #110): the modalities
+	// enumeration and the effort level set, each degraded on its own. An entry
+	// carries at most one Vision source today (write order: Anthropic
+	// image_input, Mistral capabilities, DeepSeek input_modalities, Fireworks
+	// supports_image_input, OpenRouter architecture); if two ever appear on one
+	// entry, the later block wins.
+	if len(item.InputModalities) > 0 {
+		var mods []string
+		if tryDecodeLenient(item.InputModalities, &mods) && len(mods) > 0 {
+			vision := slices.Contains(mods, "image")
+			caps.Vision = &vision
+			stated = true
+		}
+	}
+	if len(item.Effort) > 0 {
+		var effort deepSeekEffortWire
+		if tryDecodeLenient(item.Effort, &effort) {
+			var levels []string
+			if tryDecodeLenient(effort.SupportedLevels, &levels) {
+				if canonical := canonicalThinkingLevels(levels); len(canonical) > 0 {
+					caps.ThinkingLevels = &canonical
+					stated = true
+				}
+			}
+		}
+	}
+
+	// Fireworks per-entry booleans: top-level plain stated booleans, each
+	// degraded on its own (statedBool), shape-keyed like every other field in
+	// this union. supports_chat and kind stay unread (see the doc comment).
+	// OpenRouter's supported_parameters is a later Tools writer; if both ever
+	// appear on one entry, that block wins, as for Vision.
+	if v, ok := statedBool(item.SupportsImageInput); ok {
+		caps.Vision = &v
+		stated = true
+	}
+	if v, ok := statedBool(item.SupportsTools); ok {
+		caps.Tools = &v
+		stated = true
 	}
 
 	// top_provider is deliberately unread: its max_completion_tokens is
@@ -391,7 +626,7 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 					v := true
 					caps.Reasoning = &v
 				}
-				caps.ThinkingLevels = levels
+				caps.ThinkingLevels = &levels
 				stated = true
 			}
 		}

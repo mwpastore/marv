@@ -27,6 +27,10 @@ type CapabilitySource struct {
 	Rule string `json:"rule,omitempty"`
 	// URL is the citation for the value (the table rule's `source:`).
 	URL string `json:"url,omitempty"`
+	// Via names a model whose identity the lookup ran under instead of the
+	// upstream ID: the embedded table looked up a `known_as` hint rather than
+	// the deployment's own name (the Kind stays SourceEmbeddedTable).
+	Via string `json:"via,omitempty"`
 }
 
 // CapabilityProvenance maps a capability field name (its YAML key, e.g.
@@ -55,6 +59,7 @@ var CapabilityFields = []string{
 	"thinking_form",
 	"sampling_params",
 	"output_limit_field",
+	"chat_completions",
 	"responses_api",
 	"hosted_tools",
 }
@@ -70,13 +75,14 @@ func (c *Capabilities) SetFields() []string {
 		c.Tools != nil,
 		c.StructuredOutputs != nil,
 		c.Reasoning != nil,
-		len(c.ThinkingLevels) > 0,
+		c.ThinkingLevels != nil,
 		c.ContextWindow != nil,
 		c.MaxInputTokens != nil,
 		c.MaxOutputTokens != nil,
 		c.ThinkingForm != "",
 		c.SamplingParams != nil,
 		c.OutputLimitField != "",
+		c.ChatCompletions != nil,
 		c.ResponsesAPI != nil,
 		c.HostedTools != nil,
 	}

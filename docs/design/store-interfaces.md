@@ -1,14 +1,14 @@
 # Design: store interfaces for durable state (WI-08)
 
-**Status:** draft for review. Covers WI-08 and prepares WI-09 (both in [work-items-now.md](../work-items-now.md)) (Postgres) and roadmap 15(c) (Valkey). Read from `internal/store` and its callers on 2026-12-05.
+**Status:** WI-08 is implemented (sections 3, 5 for sessions and response states, 6, and 7). So is WI-08b (sections 4 except G, and 5 for drains). WI-09 is not, and until then nothing sets a backend but tests. Covers WI-08 and prepares WI-09 (both in [work-items-now.md](../work-items-now.md)) (Postgres) and roadmap 15(c) (Valkey). Read from `internal/store` and its callers on 2026-12-05.
 
 ## 1. What the code does today
 
-`internal/store` holds four memory-only interfaces. Its package comment says the interfaces are shaped so "a persistent or shared backend could be slotted in later without touching their call sites". Reading the call sites shows that is not true for three of the four.
+`internal/store` holds five memory-only interfaces. Its package comment says the interfaces are shaped so "a persistent or shared backend could be slotted in later without touching their call sites". Reading the call sites shows that is not true for all five: four are analysed below; `ThoughtSignatureStore` was added after this review and its Get also runs on the request path.
 
 | Store | Callers | How it is called | Problem for a network backend |
 |---|---|---|---|
-| `SessionStore` (sticky pins) | `router/router.go:535` (Get), `:701` (Set) | On **every** routed request, in the request path | A slow or failing backend would add latency to, or fail, every request. |
+| `SessionStore` (sticky pins) | `router/router.go`: Get in `Route`, Update in `CommitSessionPin` (a Set when this was written) | On **every** routed request, in the request path | A slow or failing backend would add latency to, or fail, every request. |
 | `ResponseStateStore` | `proxy/responses_state.go:38` (Get, in `lookupResponsesState`, called from `proxy.go:319`) and `:169-190` (`rememberResponsesState`: six store calls in all, including a get-then-set read-modify-write) | Get on each `/v1/responses` continuation; the writes run **after the response has been relayed** and take no context today | Same as sessions, on the Responses path. |
 | `DrainStore` | `router/breaker.go:259,267,274,285` | **Under the circuit breaker's mutex**, in the admission check (the file says this keeps "drain checks atomic with admission") | Network I/O while holding the breaker lock would stall every admission decision. |
 | `OverrideStore` | `control/manager.go:216,245,364,372,507,537,579,581,592,662` | `Load` returns a shared map that callers must not mutate; `Replace` swaps the whole set, all under the manager's mutex | Both stay in-memory and infallible; durable writes go through `ControlBackend` (section 4). |
@@ -41,10 +41,11 @@ Sketch only; names are open to review.
 type SessionStore interface {
     Get(ctx context.Context, key SessionKey) (SessionPin, bool)
     Set(ctx context.Context, key SessionKey, pin SessionPin)
+    Update(ctx context.Context, key SessionKey, next func(cur SessionPin, found bool) SessionPin) // atomic in this process (issue #40)
     Delete(ctx context.Context, key SessionKey)
     Approx() int // replaces Len(): never does I/O; exact for memory, local view otherwise
 }
-// Same shape for ResponseStateStore (Get, Set, Approx).
+// Same shape for ResponseStateStore (Get, Set, SetIfAbsent, Approx, and its Evictions counter).
 
 // DrainStore and OverrideStore are UNCHANGED (synchronous, no context, infallible). They stay
 // the in-memory read models. DrainStore is called under the breaker lock. Everything the
@@ -61,13 +62,13 @@ type SessionBackend interface {
 }
 type ResponseStateBackend interface { /* same shape, with ResponseStateEntry, plus SetIfAbsent (4I) */ }
 // Everything the control-plane Manager persists, behind one atomic commit (section 4H).
-// Implemented by Postgres (WI-09). A memory implementation makes Commit a no-op.
+// Implemented by Postgres (WI-09). Without one (nil) nothing is committed anywhere.
 type ControlBackend interface {
     Load(ctx context.Context) (ControlState, error)   // boot, before the listeners start
-    Commit(ctx context.Context, c Commit) error        // atomic: one transaction in Postgres
-    ReadVersion(ctx context.Context) (uint64, error)   // cheap; used to resolve an ambiguous commit (4I)
+    Commit(ctx context.Context, c ControlCommit) error // atomic: one transaction in Postgres
+    ReadVersion(ctx context.Context) (version uint64, commitID string, err error) // cheap; used to resolve an ambiguous commit (4I)
     AppendAudit(ctx context.Context, e AuditEntry) error // entries that change no state; best effort
-    Prune(ctx context.Context, p PruneSpec) error      // expired rows, old history, audit retention
+    Prune(ctx context.Context, p ControlPrune) error   // expired drains, old history, audit retention
 }
 type ControlState struct {
     Version   uint64
@@ -76,15 +77,15 @@ type ControlState struct {
     History   []VersionRecord           // most recent 50
     Audit     []AuditEntry              // most recent 500
 }
-type Commit struct {
-    ExpectedPersistedVersion uint64     // compare-and-set; ErrVersionConflict if the stored version differs
-    NewVersion               uint64
-    ConfigDigest             string    // reload only (4G); stored on the history row
-    Audit                    AuditEntry
-    History                  VersionRecord  // always recorded, including for drain changes
-    Overrides                *map[string]RouteOverride // non-nil when the override set changes
-    DrainSave                *DrainEntry
-    DrainRemove              []string
+type ControlCommit struct {
+    ID               string        // unique; tells whose commit of a version was stored (4I)
+    ExpectedVersion  uint64        // compare-and-set; ErrCommitConflict if the stored version differs (0 when empty)
+    ConfigDigest     string        // reload only (4G); stored on the history row; added by WI-02
+    Audit            AuditEntry
+    History          VersionRecord // the new version and the overrides in force; always recorded, including for drain changes
+    ReplaceOverrides bool          // History.Overrides becomes the stored set
+    DrainSave        *DrainEntry
+    DrainRemove      []string
 }
 ```
 
@@ -101,7 +102,7 @@ With a single replica, Postgres is the durable copy for overrides, drains, versi
 
 ### Retention, eviction and boot loading (decided; resolves review finding R5)
 
-**The problem.** The memory stores are bounded: sessions at 10,000 entries (45-minute TTL) and response states at 50,000 (30-day TTL), both LRU, with expiry applied lazily on `Get`. A backend that only receives `Set` never learns about evictions or expiry. It would grow without limit and hold rows nothing can read, and the design text "memory is the full working set, loaded at boot" was wrong once the memory cap is smaller than the table.
+**The problem.** The memory stores are bounded: sessions at 10,000 entries (45-minute TTL) and response states at 50,000 (30-day TTL) by default, both LRU. Expiry is applied lazily on `Get` for sessions; response states are also swept on `Set` and `Approx`. A backend that only receives `Set` never learns about evictions or expiry. It would grow without limit and hold rows nothing can read, and the design text "memory is the full working set, loaded at boot" was wrong once the memory cap is smaller than the table.
 
 **Design.**
 
@@ -109,8 +110,9 @@ With a single replica, Postgres is the durable copy for overrides, drains, versi
 2. **Boot loads only the newest N rows.** `LoadRecent(n)` returns the `n` most recently updated unexpired rows, with `n` equal to the memory store's cap (10,000 and 50,000), so the in-memory set at boot is exactly what the LRU would have kept. Boot never loads a whole table.
 3. **Response states read through; sessions do not.** On a memory miss the response-state adapter asks the backend (50 ms timeout, error means miss) and, on a hit, repopulates memory. This is what keeps a continuation working after its entry was evicted, which is the failure that matters: the upstream still holds the state and marv would otherwise route the continuation to the wrong place. It also covers a restart, since the warm-up is capped. Sessions never read through on a single replica, because a miss is the normal first turn; they would read through only with a shared Valkey backend and several replicas.
 4. **Sessions are not persisted by default.** A pin expires after 45 minutes, so persistence only helps across a restart, and it costs a write per turn on the hottest path. The default is memory; operators can turn it on with `state.stores.sessions: postgres`. Response states, overrides, drains, versions and audit persist by default when `state.postgres` is set.
-5. **Conformance.** The shared suite (WI-08) gains tests for TTL expiry, `Prune` over the cap deleting the oldest rows first, and `LoadRecent` ordering and limit, and runs against every backend.
-6. **Privacy (P1).** Rows hold the virtual-key ID, base model, a hashed session ID, target IDs and key fingerprints: routing metadata only, so the store-locality rule permits a non-local database.
+5. **`Update` is atomic per process.** The router merges a session's escalation floors into the current pin when a turn commits. The adapter does that on the pin in memory and then writes the result, which is enough for one replica. With a shared backend and several replicas (15(c)) two replicas could still overwrite each other's floor, so `SessionBackend` will need a compare-and-swap then.
+6. **Conformance.** The shared suite (WI-08) gains tests for TTL expiry, `Prune` over the cap deleting the oldest rows first, and `LoadRecent` ordering and limit, and runs against every backend.
+7. **Privacy (P1).** Rows hold the virtual-key ID, base model, a hashed session ID, target IDs and key fingerprints: routing metadata only, so the store-locality rule permits a non-local database.
 
 **Choices for R5 (all decided)**
 1. **Retention in the backend contract:** `expires_at` on every row, and `Prune` removing expired rows and then the oldest over a cap (default 10 times the memory cap), every 10 minutes; memory evictions are not mirrored.
@@ -122,9 +124,9 @@ With a single replica, Postgres is the durable copy for overrides, drains, versi
 
 **Status:** decided, including the three choices at the end of this section.
 
-### What the code does today
+### What the code did before WI-08b
 
-Every override mutation follows one shape: compute the next set from `m.overrides`, build the effective config (`baseCfg` plus overrides), validate it, then `catalog.ApplyConfig`, `router.SwapConfig`, and finally `overrides.Replace` (in memory). Three paths do this: `UpdateRoute` (three phases; the middle one runs unlocked because it probes upstreams), `Rollback`, and the expiry purge. Boot applies no overrides today: `NewManager` only reads the router's snapshot version. The expiry purge is reached from a `time.AfterFunc` timer **and** from the start of `UpdateRoute`, `Drain`, `Rollback` and `State()`, all under `m.mu`.
+Every override mutation followed one shape: compute the next set from `m.overrides`, build the effective config (`baseCfg` plus overrides), validate it, then `catalog.ApplyConfig`, `router.SwapConfig`, and finally `overrides.Replace` (in memory). Three paths do this: `UpdateRoute` (three phases; the middle one runs unlocked because it probes upstreams), `Rollback`, and the expiry purge. Boot applies no overrides today: `NewManager` only reads the router's snapshot version. The expiry purge is reached from a `time.AfterFunc` timer **and** from the start of `UpdateRoute`, `Drain`, `Rollback` and `State()`, all under `m.mu`.
 
 ### Problems with writing the database inside that shape
 
@@ -182,11 +184,11 @@ Because every durable mutation holds `persistMu` from step 1 to step 4, the vers
 **Design.**
 
 1. **The Manager's version is the single authority.** `Router.CommitConfig(prepared, version)` takes it from the Manager instead of computing `prev.Version + 1`, and `bumpVersionFromRouterLocked` goes away. Drains and overrides both bump it, as today.
-2. **One atomic `Commit`.** The new version, the history row, the audit entry and the state change (override set, drain save or removals) are written in one transaction through `ControlBackend` (section 3). This replaces the separate drain and override backends, since both are written only by the Manager. `Commit` also carries `ExpectedPersistedVersion`, a compare-and-set: the transaction updates the stored version only if it still equals the Manager's previous version, and otherwise fails with `ErrVersionConflict`. That catches a second marv process writing to the same database, for example the overlap during a Kubernetes rolling update, instead of letting two instances interleave versions. The losing instance returns an error naming the cause; it does not retry silently. *(Recovery and the error type are revised by section 4I, decided.)*
+2. **One atomic `Commit`.** The new version, the history row, the audit entry and the state change (override set, drain save or removals) are written in one transaction through `ControlBackend` (section 3). This replaces the separate drain and override backends, since both are written only by the Manager. `Commit` also carries `ExpectedVersion`, a compare-and-set: the transaction updates the stored version only if it still equals the Manager's previous version, and otherwise fails with `ErrCommitConflict`. That catches a second marv process writing to the same database, for example the overlap during a Kubernetes rolling update, instead of letting two instances interleave versions. The losing instance returns an error naming the cause; it does not retry silently. *(Recovery and the error type are revised by section 4I, decided.)*
 3. **Boot.** `Load` returns the persisted version, overrides, unexpired drains, the last 50 history rows and the last 500 audit rows. `m.version` is set to the persisted version (or to the router's initial 1 on an empty database), and the in-memory history and audit ring are warmed from the rows. Reapplying persisted state is not a mutation, so the version does not change; only if boot drops an override or purges an expired one does it commit a new version with an audit entry (sections 4E and 4C).
 4. **History** (rollback targets) is persisted, capped at 50 by `Prune`, so `rollback to_version` works across restarts. Rollback still restores overrides only (section 4G).
-5. **Audit.** Entries for state changes are inside the `Commit`, so a persisted version always has its audit row and vice versa. Entries that change no state (dry runs, rejected mutations, rejected reloads) go through `AppendAudit`, best effort on a bounded drop-oldest queue like the other writers (`marv_store_queue_dropped_total{store="audit"}`). The existing `control_audit` log line is unchanged and stays the always-on record. Retention is `state.audit_retention` (default 90 days), enforced by `Prune`. `GET /admin/v1/audit` keeps serving the in-memory ring (the last 500, warmed at boot); older rows are reachable in the database, and an API for paging them is out of scope here.
-6. **Memory-only deployments** use a memory `ControlBackend` whose `Commit` is a no-op, so versions behave exactly as today within a process.
+5. **Audit.** Entries for state changes are inside the `Commit`, so a persisted version always has its audit row and vice versa. Entries that change no state (dry runs, rejected mutations, rejected reloads) go through `AppendAudit`, best effort on a bounded drop-oldest queue like the other writers (`marv_store_queue_dropped_total{store="control"}`). The existing `control_audit` log line is unchanged and stays the always-on record. Retention is `state.audit_retention` (default 90 days), enforced by `Prune`. `GET /admin/v1/audit` keeps serving the in-memory ring (the last 500, warmed at boot); older rows are reachable in the database, and an API for paging them is out of scope here.
+6. **Memory-only deployments** have no `ControlBackend`, so versions behave exactly as today within a process.
 7. **Privacy (P1).** History rows hold override sets and audit rows hold target names, reasons and the caller-asserted actor: routing metadata only, no prompts, so the store-locality rule allows a non-local database.
 
 **Choices for R4 (all decided)**
@@ -210,13 +212,19 @@ A second independent review found that sections 4C, 4D and 4H.2 interact badly. 
 *Proposed:*
 - **A version exists only once it is committed.** Expiry applies in memory under `m.mu` alone: no `persistMu`, no I/O, and no change to `m.version`. A latest-wins persist loop then takes `persistMu`, re-reads the current in-memory state, and issues a normal `Commit` with `NewVersion = m.version + 1`, retrying with backoff until it succeeds; it does nothing if the state is already persisted (for example because another mutation wrote the pruned set first). Memory is applied immediately, so an expired override is never kept live; the version number simply follows the write.
 - **Every reload commits** (section 4G, step 4), so nothing bumps a version without a write.
-- **An ambiguous commit is resolved by reading back.** On a timeout or connection error after the request was sent, the Manager calls `ControlBackend.ReadVersion`: if the stored version equals `NewVersion` the commit happened and memory is applied; if it equals the previous version it did not and the error is returned; anything else is a conflict (below).
+- **An ambiguous commit is resolved by reading back.** On a timeout or connection error after the request was sent, the Manager calls `ControlBackend.ReadVersion`: if the stored version equals `NewVersion` the commit happened and memory is applied; if it equals the previous version it did not and the error is returned; anything else is a conflict (below). *As built:* every commit also has a unique ID, which `ReadVersion` returns with the version. Two instances can both try to write version N+1, and without the ID the one whose commit failed would take the other's for its own and report success. If `ReadVersion` fails too, the caller gets `ErrBackendOutcomeUnknown`, also a 503 (see the note on reloading below).
+- *As built:* a mutation that finds an expiry applied but not yet saved commits that first, as its own version with its own audit entry, instead of folding it into its own commit. So an `expected_version` from before the expiry still conflicts, as it did before.
+- *As built:* an expired override without which the config is invalid (it broke a routing cycle that a later override closed) stays in force and listed in `State()`, as before, until another change or expiry makes its removal possible. Loading state, at a restart or after a conflict, does not keep it: it is dropped, and so is the newer override that is invalid without it.
+
+- *As built:* after an unknown outcome the Manager also reloads the stored state in the background, with retries, and before any other change, so a commit that was stored after all gets into force.
 
 **2. Conflicts need recovery and the right error.** In a rolling-update overlap the old pod can commit a drain at version N+1 and acknowledge it, while the new pod loaded version N and never applies it; every later mutation on the new pod then conflicts, and `ErrVersionConflict` maps to HTTP 409 (`control/http.go:102,134,152,172`), which clients read as "refresh `expected_version` and retry", so they would retry forever against an unchanged `State()`.
 
 *Proposed:* a distinct `ErrBackendConflict`, returned as **HTTP 503** with a message saying another instance wrote to the same database. On it the Manager re-`Load`s the persisted state and reconciles memory: it applies the persisted overrides and drains through prepare and commit, adopts the persisted version, history and audit, and logs the event with `marv_control_conflicts_total`. The Helm chart sets `strategy: Recreate` for the single-replica deployment so two pods do not overlap in the first place (WI-09).
 
-**3. The dashboard's consistency (section 4D).** The dashboard calls `State()` before `Router.Snapshot()` so a purge has already updated the config it displays (`dashboard/snapshot.go`). With the change in point 1 the in-memory expiry runs from the timer under `m.mu` alone, so the gap between an override's deadline and its removal from routing is timer jitter, not a write timeout. `State()` still only filters expired entries from its view.
+*As built:* if the reload fails it is retried in the background, and no change is accepted before it succeeds. If the stored version is **lower** than the one this instance last saw (someone emptied or restored the database), nothing is adopted: that could lift drains, and version numbers would repeat. Every change is then refused until marv is restarted, which takes the stored state as it is. An override the config is invalid with is dropped; if some are only invalid together, the older ones stay. Rolling back to a version from before a restart leaves out overrides that no longer fit the config, and the audit entry names them.
+
+**3. The dashboard's consistency (section 4D).** The dashboard called `State()` before `Router.Snapshot()` so that a purge had already updated the config it displays (`dashboard/snapshot.go`). With the change in point 1 the in-memory expiry runs from the timer under `m.mu` alone, so the gap between an override's deadline and its removal from routing is timer jitter, not a write timeout. `State()` still only filters expired entries from its view.
 
 **4. Smaller points.**
 - **Response-state back-fill.** `rememberResponsesState` back-fills the *previous* response's target with zero tokens (`proxy/responses_state.go:183-190`). If a backend read timed out or memory lacked the entry, that write could overwrite a correct durable row with a wrong one for 30 days. The back-fill uses `SetIfAbsent` (insert, do not overwrite); the primary write for the response just served stays an upsert.
@@ -236,12 +244,12 @@ One table, implemented only in the adapters.
 
 | Store | Backend read fails or times out | Backend write fails | Backend down at boot |
 |---|---|---|---|
-| Sessions | Miss: routed as a new session (may reclassify). Never an error to the client. | Dropped, counted. | Start empty; retry in the background. |
+| Sessions | Miss: routed as a new session (may reclassify). Never an error to the client. | Dropped, counted, retried once by the writer. | Start empty; retry in the background. |
 | Response states | Miss: the request is routed as if no state were known, which is the existing behaviour for an unknown ID. | Dropped, counted, retried once by the writer. | Start empty; warn loudly, since losing these breaks continuations; retry in the background. |
 | Drains | n/a (memory only) | **Returns an error to the admin caller**; nothing applied, because the backend write comes first. | **Refuse to start.** A drain is a safety control, so it must not silently come back empty. |
 | Overrides | n/a (memory only) | **Returns an error to the admin caller**; nothing applied. | **Refuse to start.** Starting empty would drop live route overrides. |
 
-Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` (labels are fixed enums, so bounded). A store that fails repeatedly is skipped for a cooldown rather than retried on every request.
+Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_dropped_total{store}` (labels are fixed enums, so bounded). A store that fails repeatedly (5 times in a row) is skipped for a cooldown (10 s) rather than retried on every request; reads and writes are judged separately, and writes wait in the queue meanwhile. At shutdown a store in cooldown drops what is queued. 
 
 **Boot policy (decided): fail closed only for drains, overrides and keys.** If `state.postgres` is configured and Postgres is unreachable at startup, marv retries the connection and the initial load for a bounded window (`state.connect_timeout`, default 30 s, so a database that starts a few seconds after marv in Kubernetes does not cause a crash loop). It then exits non-zero with an error naming the DSN host, **if any of drains, overrides or database-mode keys depend on it**, because starting with those empty would silently lift drains, drop route overrides or reject every key. Sessions, response states and the ledger never block startup: they start empty or in memory, retry in the background and catch up when the database returns (`marv_store_up{store}` shows which are degraded). There is no global `degrade` mode in v1. A deployment with no `state.postgres` is unaffected and stays memory-only.
 
@@ -262,11 +270,11 @@ Every adapter exports `marv_store_errors_total{store,op}` and `marv_store_queue_
 
 At boot, `Load` runs before the listeners start and each unexpired entry is installed with `CircuitBreaker.InstallDrain`, which keeps the original `CreatedAt` and `ExpiresAt`. The live path uses the same method: the Manager computes `CreatedAt` and `ExpiresAt` before the write (step 2), so it must hand the breaker a finished entry rather than call `Breaker.Drain`, which stamps its own time. Expired rows are ignored on load and removed by `Prune` at boot and hourly. The in-memory `DrainStore` and the breaker's admission logic are otherwise unchanged. The cost: a drain request now takes one database round trip, and a drain cannot be created while Postgres is down (it fails loudly, which is the right behaviour for a safety control).
 
-**Privacy (P1).** The four stores hold routing metadata only: target IDs, class names, floors, key fingerprints (never keys), drain reasons. They carry no prompts or responses, so they may live in a non-local Postgres or Valkey under the store-locality rule in the roadmap. Required tests: (1) a session pin naming a non-local target is refused for a `:local-only` request, even if the backend returned it; (2) a response-state target outside the requested model's route tree is not honoured; (3) a backend failure never makes a `:local-only` request route to a non-local target.
+**Privacy (P1).** The four stores hold routing metadata only: target IDs, class names, floors, key fingerprints (never keys), drain reasons. They carry no prompts or responses. (The two reasoning stores, `ThoughtSignatures` and `EncryptedReasoning`, are not among them: they hold model output, if only its provider can read it, and stay in process.) So the four may live in a non-local Postgres or Valkey under the store-locality rule in the roadmap. Required tests: (1) a session pin naming a non-local target is refused for a `:local-only` request, even if the backend returned it; (2) a response-state target outside the requested model's route tree is not honoured; (3) a backend failure never makes a `:local-only` request route to a non-local target.
 
 ## 6. Conformance suite
 
-Add `internal/store/storetest`, a table of behavioural tests that any implementation of each backend interface must pass: TTL and expiry, overwrite, delete, bounded size, concurrent access under `-race`, and context cancellation. The memory implementations run it now; the Postgres backend runs the same suite in WI-09, and Valkey later. A `FaultyBackend` test double (configurable latency, errors, hangs) drives the adapter tests.
+Add `internal/store/storetest`, a table of behavioural tests that any implementation of each backend interface must pass: TTL and expiry, overwrite, delete, bounded size, concurrent access under `-race`, and context cancellation. The memory implementations run it now; the Postgres backend runs the same suite in WI-09, and Valkey later. A fault-injecting wrapper (`storetest.Fault`, with configurable latency, errors and hangs) drives the adapter tests.
 
 ## 7. Call-site changes
 
@@ -277,7 +285,7 @@ Add `internal/store/storetest`, a table of behavioural tests that any implementa
 | `router/breaker.go` | **One new method**, `InstallDrain(DrainEntry)`, used both live (after the Manager's commit) and at boot, so a drain keeps the timestamps that were persisted. `DrainStore` and the admission logic are unchanged. |
 | `control/manager.go` | All durable mutations commit through one function under `persistMu` (section 4); `Drain`, `Undrain` and rollback's `ClearDrains` persist through `ControlBackend.Commit` before applying (sections 4 and 5); `State()` stops purging; `OverrideStore` is unchanged; `Len` becomes `Approx`. |
 | `router/metrics.go:144`, `dashboard/snapshot.go:60`, `control/manager.go:669` | `Len()` becomes `Approx()`. |
-| `store/store.go` | `Store` gains the adapters and a constructor taking optional backends; `NewMemory` still builds the pure-memory store, so every existing test and the default deployment are unchanged. |
+| `store/store.go` | `Store` gains the adapters, through `WithBackends`, which takes optional backends; `NewMemory` still builds the pure-memory store, so every existing test and the default deployment are unchanged. |
 
 About a dozen non-test call sites change, all mechanical, and the breaker does not change.
 
@@ -291,7 +299,7 @@ About a dozen non-test call sites change, all mechanical, and the breaker does n
 
 **WI-08 (interfaces and adapters), size M, 5 to 7 days**
 1. **Pure refactor.** Add contexts, `Approx`, the `Backend` interfaces, the adapters wrapping memory-only (no backend), and the conformance suite. No behaviour change; all existing tests pass.
-2. **Failure-policy tests** with `FaultyBackend`, including the three P1 tests in section 5.
+2. **Failure-policy tests** with fault injection (`storetest.Fault`), including the three P1 tests in section 5.
 
 **WI-08b (control-plane commit path), size M to L, 6 to 9 days**
 3. **Prepare/commit split** of `Router.SwapConfig`, the single commit function under `persistMu`, `State()` made read-only, and the overrides, expiry and boot behaviour in section 4.

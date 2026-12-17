@@ -57,7 +57,7 @@ Provider IDs may carry a bracketed instance name (`llamacpp[box]`, `vllm[yoshi]`
 |---|---|
 | `local` | `true` only when data never leaves your network. Defaults to `false`. |
 | `discover` | Expose every model the server lists to clients, without a `passthrough` list. Only takes effect on a `local: true` provider. marv polls every provider's model list regardless (`discover_interval` sets the period, default `30s`). |
-| `endpoint.engine` | `llamacpp`, `vllm` or `ollaya`. Turns on engine-specific metadata and capacity probes. Omit it for generic servers. |
+| `endpoint.engine` | `llamacpp`, `vllm` or `ollaya`. Turns on engine-specific metadata and capacity probes. Omit it for generic servers. (`gemini` is the hosted Gemini API: [cloud-providers.md](cloud-providers.md#google-gemini).) |
 | `endpoint.base_url` | Required for any provider that is not a well-known hosted name. |
 | `endpoint.dialects` | What the server speaks natively, primary first. See [dialects.md](dialects.md). |
 | `keys` | Optional; omit for an unauthenticated server. |

@@ -74,7 +74,7 @@ on:
           exact version.
         type: string
         required: false
-        default: 4.3.2
+        default: 4.3.3
 
 jobs:
   chart:
@@ -82,7 +82,7 @@ jobs:
     # Literal, not a workflow input: Renovate's github-actions manager extracts
     # runners from jobs.<id>.runs-on only, and never reads workflow_call input
     # defaults. Same reasoning as _container.yaml.
-    runs-on: shire
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
 
     env:

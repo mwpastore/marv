@@ -130,3 +130,29 @@ func TestDashboardCapabilityProvenance(t *testing.T) {
 		t.Fatalf("state JSON lacks capability_sources / table_attrs")
 	}
 }
+
+// TestTableFilledCapabilitiesCarriesVia checks the gaps view surfaces the
+// known_as hint a table lookup ran under (TableAttr.Via).
+func TestTableFilledCapabilitiesCarriesVia(t *testing.T) {
+	src := config.CapabilityProvenance{
+		"vision": {
+			Kind: config.SourceEmbeddedTable,
+			Rule: "claude-opus-5-5",
+		},
+		"tools": {
+			Kind: config.SourceEmbeddedTable,
+			Rule: "claude-opus-5-5",
+			Via:  "claude-opus-5-5",
+		},
+	}
+	attrs := tableFilledCapabilities(src)
+	if len(attrs) != 2 {
+		t.Fatalf("expected 2 table attrs, got %+v", attrs)
+	}
+	if attrs[0].Via != "" {
+		t.Fatalf("unhinted lookup must carry no Via, got %+v", attrs[0])
+	}
+	if attrs[1].Via != "claude-opus-5-5" {
+		t.Fatalf("hinted lookup must carry Via, got %+v", attrs[1])
+	}
+}

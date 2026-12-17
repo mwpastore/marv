@@ -1,7 +1,16 @@
-# actionlint config: `shire` is the marv ARC scale-set label
-# (homelab k8s/gitops/ci-marv/runners.yaml), not a GitHub-hosted one.
+# actionlint config.
+#
+# `shire` is the marv ARC scale-set label (homelab
+# k8s/gitops/ci-marv/runners.yaml), not a GitHub-hosted one.
+#
+# `ubuntu-26.04` is a GitHub-hosted label the pinned actionlint (v1.7.12)
+# does not know yet -- its built-in list predates the image's GA
+# (actions/runner-images#14747). Listed here so the lint pass stays clean;
+# drop it once a release of actionlint carries the label natively.
+#
 # Run locally with: scripts/lint.sh (pinned actionlint + shellcheck, the same
 # script CI's lint job calls).
 self-hosted-runner:
   labels:
     - shire
+    - ubuntu-26.04

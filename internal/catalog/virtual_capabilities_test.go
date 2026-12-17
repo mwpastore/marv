@@ -346,7 +346,8 @@ virtual_providers:
 	cClass, _ := cat.Get("virtual/complex_from_class")
 	if cClass.CapabilitiesFrom != "cloud/custom-large" ||
 		cClass.Capabilities == nil || *cClass.Capabilities.ContextWindow != 262144 ||
-		!reflect.DeepEqual(cClass.Capabilities.ThinkingLevels, []string{"low", "medium", "high"}) {
+		cClass.Capabilities.ThinkingLevels == nil ||
+		!reflect.DeepEqual(*cClass.Capabilities.ThinkingLevels, []string{"low", "medium", "high"}) {
 		t.Errorf("complex_from_class = %+v", cClass)
 	}
 

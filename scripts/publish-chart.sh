@@ -78,6 +78,7 @@ if [ "${ALLOW_OFFMAIN:-}" != "1" ]; then
 fi
 
 helm lint charts/marv
+scripts/test-chart.sh
 case "${version}" in
     0.0.0-*) app_version="sha-$(git rev-parse HEAD)" ;;
     *)       app_version="${version}" ;;

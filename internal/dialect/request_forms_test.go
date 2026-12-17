@@ -1,6 +1,7 @@
 package dialect
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -147,5 +148,95 @@ func TestDeclaredOutputLimitFieldOverridesNameRule(t *testing.T) {
 	}
 	if got := field("gpt-5.4-mini", &RequestOptions{OutputLimitField: "max_tokens"}); got != "max_tokens" {
 		t.Fatalf("declared max_tokens: %s", got)
+	}
+}
+
+// A declared reasoning: false upstream accepts no reasoning at all: effort and
+// thinking are dropped silently toward it, without a level adjustment; nil or
+// true keeps today's mapping.
+func TestDeclaredReasoningFalseDropsReasoningEffort(t *testing.T) {
+	yes, no := true, false
+	effortBody := `{"model":"x","max_tokens":64,"output_config":{"effort":"high"},"messages":[{"role":"user","content":"q"}]}`
+	thinkingBody := `{"model":"x","max_tokens":64,"thinking":{"type":"enabled","budget_tokens":5000},"messages":[{"role":"user","content":"q"}]}`
+	effort := func(body string, opts *RequestOptions) (string, bool) {
+		t.Helper()
+		out, err := TranslateRequest(Anthropic, OpenAI, []byte(body), "gpt-5.4-mini", opts)
+		if err != nil {
+			t.Fatalf("translate: %v", err)
+		}
+		m := decodeTranslatable(t, out)
+		got, ok := m["reasoning_effort"].(string)
+		return got, ok
+	}
+	for name, body := range map[string]string{"output_config effort": effortBody, "thinking enabled": thinkingBody} {
+		if got, ok := effort(body, &RequestOptions{Reasoning: &no}); ok {
+			t.Fatalf("declared reasoning: false (%s) must not send reasoning_effort, got %q", name, got)
+		}
+	}
+	// A dropped field must not be observable as a level adjustment. The default
+	// {low, medium, high} set maps xhigh to high, so this input WOULD fire
+	// OnThinkingAdjustment without the guard: the false arm discriminates.
+	xhighBody := `{"model":"x","max_tokens":64,"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"q"}]}`
+	adjusted := ""
+	if got, ok := effort(xhighBody, &RequestOptions{Reasoning: &no, OnThinkingAdjustment: func(requested, effective string) { adjusted = requested + "->" + effective }}); ok {
+		t.Fatalf("declared reasoning: false, effort xhigh: must not send reasoning_effort, got %q", got)
+	}
+	if adjusted != "" {
+		t.Fatalf("dropped reasoning_effort must not trigger OnThinkingAdjustment, got %q", adjusted)
+	}
+	// nil (unknown) and true keep today's mapping.
+	for _, opts := range []*RequestOptions{nil, {Reasoning: &yes}} {
+		if got, ok := effort(effortBody, opts); !ok || got != "high" {
+			t.Fatalf("reasoning nil/true, effort high: reasoning_effort = %q (present %v), want high", got, ok)
+		}
+		if got, ok := effort(thinkingBody, opts); !ok || got != "medium" {
+			t.Fatalf("reasoning nil/true, budget 5000: reasoning_effort = %q (present %v), want medium", got, ok)
+		}
+	}
+	// And the same xhigh input in the nil/true arms DOES map (and fire the hook),
+	// so the false arm above proves the guard, not an inert input.
+	for _, declared := range []*bool{nil, &yes} {
+		fired := ""
+		hook := &RequestOptions{Reasoning: declared, OnThinkingAdjustment: func(requested, effective string) { fired = requested + "->" + effective }}
+		if got, ok := effort(xhighBody, hook); !ok || got != "high" {
+			t.Fatalf("reasoning nil/true, effort xhigh: reasoning_effort = %q (present %v), want high", got, ok)
+		}
+		if fired != "xhigh->high" {
+			t.Fatalf("reasoning nil/true, effort xhigh must fire OnThinkingAdjustment xhigh->high, got %q", fired)
+		}
+	}
+}
+
+// The same declaration toward an Anthropic upstream: neither thinking nor an effort is
+// sent, in either thinking form, and what thinking would have displaced (temperature, the
+// max_tokens default) is left as if no reasoning had been asked for.
+func TestDeclaredReasoningFalseDropsThinking(t *testing.T) {
+	yes, no := true, false
+	for _, model := range []string{"claude-sonnet-4-6", "claude-sonnet-4-5"} {
+		for _, reasoning := range []string{`"reasoning_effort":"xhigh"`, `"reasoning":{"effort":"high"}`, `"reasoning":{"max_tokens":5000}`} {
+			const rest = `"model":"x","temperature":0.5,"messages":[{"role":"user","content":"q"}]}`
+			translate := func(body string, opts *RequestOptions) map[string]any {
+				t.Helper()
+				out, err := TranslateRequest(OpenAI, Anthropic, []byte(body), model, opts)
+				if err != nil {
+					t.Fatalf("translate: %v", err)
+				}
+				return decodeTranslatable(t, out)
+			}
+			body := `{` + reasoning + `,` + rest
+			adjusted := ""
+			got := translate(body, &RequestOptions{Reasoning: &no, OnThinkingAdjustment: func(requested, effective string) { adjusted = requested + "->" + effective }})
+			if want := translate(`{`+rest, nil); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s %s: reasoning: false sent\n%v\nwant the request without reasoning\n%v", model, reasoning, got, want)
+			}
+			if adjusted != "" {
+				t.Errorf("%s %s: a dropped effort was recorded as an adjustment: %s", model, reasoning, adjusted)
+			}
+			for _, opts := range []*RequestOptions{nil, {Reasoning: &yes}} {
+				if translate(body, opts)["thinking"] == nil {
+					t.Errorf("%s %s: reasoning nil/true must still send thinking", model, reasoning)
+				}
+			}
+		}
 	}
 }

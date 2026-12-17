@@ -296,27 +296,98 @@ func (h *responsesHarness) lastRecord() telemetry.DecisionRecord {
 	return recent[0]
 }
 
-// A server that speaks OpenAI but not /v1/responses answers 404. For a request that needs
-// the Responses API itself (here a built-in tool) that must not stop a configured
-// fallback from serving it.
+// A server that speaks OpenAI but not /v1/responses answers 404. That moves the request on
+// to the next candidate as it is: it is never retried on the same model as Chat Completions,
+// even though that server would answer Chat Completions. With no other candidate the 404 is
+// relayed. Nothing is learned from it: the next request asks the route again.
 func TestResponsesEndpointMissingFallsBack(t *testing.T) {
 	h := newResponsesHarness(t)
-	for _, stream := range []bool{false, true} {
-		body := fmt.Sprintf(`{"model":"virtual/nores-first","input":"hi","tools":[{"type":"web_search"}],"stream":%v}`, stream)
-		status, hdr, resp := h.post(body)
-		if status != http.StatusOK || hdr.Get("X-Marv-Model") != "good/m" || !strings.Contains(resp, "from-good") {
-			t.Fatalf("stream=%v: expected fallback to good/m, got status=%d model=%q body=%s", stream, status, hdr.Get("X-Marv-Model"), resp)
+	h.nores.serveChat.Store(true)
+	const plain = `"input":[{"role":"user","content":"Weather in Oslo?"}],"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]`
+	for _, rest := range []string{plain, `"input":"hi","tools":[{"type":"web_search"}]`} {
+		for _, stream := range []bool{false, true} {
+			body := fmt.Sprintf(`{"model":"virtual/nores-first",%s,"stream":%v}`, rest, stream)
+			status, hdr, resp := h.post(body)
+			if status != http.StatusOK || hdr.Get("X-Marv-Model") != "good/m" || !strings.Contains(resp, "from-good") {
+				t.Fatalf("stream=%v: expected fallback to good/m, got status=%d model=%q body=%s", stream, status, hdr.Get("X-Marv-Model"), resp)
+			}
 		}
 	}
 	if h.nores.hits.Load() == 0 {
 		t.Fatalf("primary was never tried")
 	}
-	// With no other candidate the upstream 404 is still relayed as-is.
-	if status, _, _ := h.post(`{"model":"nores/m","input":"hi","tools":[{"type":"web_search"}]}`); status != http.StatusNotFound {
-		t.Fatalf("expected the upstream 404 to be relayed for a lone candidate, got %d", status)
+	onlyResponses := func(when string) {
+		t.Helper()
+		for _, p := range h.nores.pathsSeen() {
+			if p != responsesPath {
+				t.Fatalf("%s: the server without /v1/responses was sent %s: %v", when, p, h.nores.pathsSeen())
+			}
+		}
+	}
+	onlyResponses("after fallback")
+
+	// With no other candidate the upstream 404 is still relayed as-is, and asking again
+	// asks the route again: a 404 is not remembered.
+	for i := 1; i <= 2; i++ {
+		h.nores.resetPaths()
+		status, _, resp := h.post(`{"model":"nores/m",` + plain + `}`)
+		if status != http.StatusNotFound {
+			t.Fatalf("request %d: expected the upstream 404 to be relayed for a lone candidate, got %d: %s", i, status, resp)
+		}
+		if paths := h.nores.pathsSeen(); len(paths) != 1 || paths[0] != responsesPath {
+			t.Fatalf("request %d: expected exactly one %s request, got %v", i, responsesPath, paths)
+		}
+	}
+	onlyResponses("lone candidate")
+	if e, ok := h.server.catalog.Get("nores/m"); ok && e.Capabilities != nil && e.Capabilities.ResponsesAPI != nil {
+		t.Fatalf("a 404 must not set responses_api, got %v", *e.Capabilities.ResponsesAPI)
 	}
 	if got := h.lastRecord().Endpoint; got != responsesPath {
 		t.Fatalf("decision record endpoint = %q, want %q", got, responsesPath)
+	}
+}
+
+// A missing /v1/responses route says nothing about the model or its provider: however often
+// it answers 404, health stays as it was, an error streak is neither extended nor reset,
+// and the model still serves Chat Completions.
+func TestResponsesEndpointMissingLeavesHealthAlone(t *testing.T) {
+	h := newResponsesHarness(t)
+	h.nores.serveChat.Store(true)
+	breaker := h.server.router.Breaker()
+	if ok, reason := breaker.Acquire("nores/m", "nores", nil); !ok {
+		t.Fatalf("acquire: %s", reason)
+	}
+	breaker.Release("nores/m", "nores", nil, 0, 0, router.OutcomeModelError, "seed")
+	for i := 0; i < 20; i++ {
+		if status, _, resp := h.post(`{"model":"nores/m","input":"hi"}`); status != http.StatusNotFound {
+			t.Fatalf("request %d: expected the upstream 404, got %d: %s", i, status, resp)
+		}
+	}
+	seen := false
+	for _, b := range breaker.Snapshot() {
+		if b.Scope == "model:nores/m" {
+			seen = true
+			if b.State != router.BreakerClosed || b.ConsecutiveErrors != 1 || b.InFlight != 0 {
+				t.Fatalf("404s from a missing route changed breaker state: %+v", b)
+			}
+		}
+	}
+	if !seen {
+		t.Fatalf("no breaker state for nores/m: %+v", breaker.Snapshot())
+	}
+	if e, ok := h.server.catalog.Get("nores/m"); !ok || e.Status != catalog.StatusHealthy {
+		t.Fatalf("404s from a missing route changed model health: %+v", e)
+	}
+	if st, reason, _, ok := h.server.catalog.ProviderHealth("nores"); !ok || st != catalog.StatusHealthy {
+		t.Fatalf("404s from a missing route changed provider health: %v %q", st, reason)
+	}
+	resp, err := http.Post(h.url+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"nores/m","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Chat Completions after the 404s: got %d, want 200", resp.StatusCode)
 	}
 }
 
@@ -425,18 +496,26 @@ func TestResponsesLocalOnlyRefusesNetworkTools(t *testing.T) {
 	}
 }
 
-// A request that needs the Responses API itself (server-held state, a built-in tool)
-// cannot be translated. An Anthropic-only provider must never receive it, in any form:
-// in particular never as a /v1/messages call with an empty conversation.
+// /v1/responses is never translated. An Anthropic-only provider must never receive such a
+// request, in any form (in particular never as a /v1/messages call), and the client is told
+// why, whatever the request uses.
 func TestResponsesNeverSentToNonNativeProvider(t *testing.T) {
 	h := newResponsesHarness(t)
+	h.anth.serveChat.Store(true) // it could answer /v1/messages
 	for _, body := range []string{
+		`{"model":"anth/m","input":"hello"}`,
+		`{"model":"anth/m","input":[{"role":"user","content":"Weather in Oslo?"}],"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}`,
 		`{"model":"anth/m","input":"hello","previous_response_id":"resp_1"}`,
 		`{"model":"anth/m","input":[{"type":"item_reference","id":"msg_1"}]}`,
 		`{"model":"anth/m","input":"hello","tools":[{"type":"web_search"}]}`,
 	} {
-		if status, _, resp := h.post(body); status != http.StatusBadRequest {
+		status, _, resp := h.post(body)
+		if status != http.StatusBadRequest {
 			t.Fatalf("%s: expected 400 for an Anthropic-only provider, got %d: %s", body, status, resp)
+		}
+		if !strings.Contains(resp, "relayed only to upstreams that serve the OpenAI Responses API and are not translated") ||
+			!strings.Contains(resp, "use /v1/chat/completions or /v1/messages for this model") {
+			t.Fatalf("%s: the 400 must say /v1/responses is relay-only, got %s", body, resp)
 		}
 	}
 	if n := h.anth.hits.Load(); n != 0 {
@@ -446,38 +525,45 @@ func TestResponsesNeverSentToNonNativeProvider(t *testing.T) {
 	}
 }
 
-// checkResponsesEgress is the last guard before a /v1/responses request leaves marv. It
-// must refuse whatever an earlier layer lets through: an untranslated request going
-// anywhere but a native /v1/responses route, and a translated one going to such a route.
+// checkResponsesEgress is the last guard before a request leaves marv for, or from, the
+// Responses API. It must refuse whatever an earlier layer lets through: a /v1/responses
+// request is never translated, so it may go only to a native /v1/responses route on a
+// provider that speaks OpenAI, and any other request may go there only as marv's own
+// stateless translation.
 func TestCheckResponsesEgress(t *testing.T) {
 	openai := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"openai"}}}
 	anthOnly := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"anthropic"}}}
 	anthBoth := &config.ProviderConfig{Endpoint: config.ProviderEndpoint{Dialects: []string{"anthropic", "openai"}}}
 	cases := []struct {
-		name       string
-		endpoint   string
+		name     string
+		endpoint string
+		p        *config.ProviderConfig
+		url      string
+		ok       bool
+
 		translated bool
-		p          *config.ProviderConfig
-		url        string
-		ok         bool
+		body       string
 	}{
-		{"native", responsesPath, false, openai, "http://u/v1/responses", true},
-		{"native with base path", responsesPath, false, openai, "http://u/openai/v1/responses", true},
-		{"anthropic primary that also speaks openai", responsesPath, false, anthBoth, "http://u/v1/responses", true},
-		{"anthropic-only provider", responsesPath, false, anthOnly, "http://u/v1/responses", false},
-		{"untranslated to messages", responsesPath, false, anthOnly, "http://u/v1/messages", false},
-		{"untranslated to chat completions", responsesPath, false, openai, "http://u/v1/chat/completions", false},
-		{"untranslated to messages on an openai provider", responsesPath, false, openai, "http://u/v1/messages", false},
-		{"nil provider", responsesPath, false, nil, "http://u/v1/responses", false},
-		{"translated to chat completions", responsesPath, true, openai, "http://u/v1/chat/completions", true},
-		{"translated to messages", responsesPath, true, anthOnly, "http://u/v1/messages", true},
-		{"translated but sent to a responses route", responsesPath, true, openai, "http://u/v1/responses", false},
-		{"translated with an unparseable URL", responsesPath, true, openai, "http://u/%zz", false},
-		{"other endpoints are not checked", "/v1/chat/completions", false, anthOnly, "http://u/v1/messages", true},
+		{"native", responsesPath, openai, "http://u/v1/responses", true, false, ""},
+		{"native with base path", responsesPath, openai, "http://u/openai/v1/responses", true, false, ""},
+		{"anthropic primary that also speaks openai", responsesPath, anthBoth, "http://u/v1/responses", true, false, ""},
+		{"anthropic-only provider", responsesPath, anthOnly, "http://u/v1/responses", false, false, ""},
+		{"to messages", responsesPath, anthOnly, "http://u/v1/messages", false, false, ""},
+		{"to chat completions", responsesPath, openai, "http://u/v1/chat/completions", false, false, ""},
+		{"to messages on an openai provider", responsesPath, openai, "http://u/v1/messages", false, false, ""},
+		{"nil provider", responsesPath, nil, "http://u/v1/responses", false, false, ""},
+		{"unparseable URL", responsesPath, openai, "http://u/%zz", false, false, ""},
+		{"other endpoints are not checked", "/v1/chat/completions", anthOnly, "http://u/v1/messages", true, false, ""},
+		{"translated chat", "/v1/chat/completions", openai, "http://u/v1/responses", true, true, `{"store":false}`},
+		{"translated messages", "/v1/messages", openai, "http://u/v1/responses", true, true, `{"store":false}`},
+		{"translated chat that stores", "/v1/chat/completions", openai, "http://u/v1/responses", false, true, `{"store":true}`},
+		{"translated chat that does not say", "/v1/chat/completions", openai, "http://u/v1/responses", false, true, `{}`},
+		{"untranslated chat", "/v1/chat/completions", openai, "http://u/v1/responses", false, false, `{"store":false}`},
+		{"translated chat to a provider without openai", "/v1/chat/completions", anthOnly, "http://u/v1/responses", false, true, `{"store":false}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkResponsesEgress(tc.endpoint, tc.translated, tc.p, tc.url)
+			err := checkResponsesEgress(tc.endpoint, tc.translated, []byte(tc.body), tc.p, tc.url)
 			if (err == nil) != tc.ok {
 				t.Fatalf("checkResponsesEgress = %v, want ok=%v", err, tc.ok)
 			}

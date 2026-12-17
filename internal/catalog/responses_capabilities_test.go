@@ -35,6 +35,10 @@ func TestCheckCapabilitiesResponsesAPIAndHostedTools(t *testing.T) {
 	if !errors.As(err, &ce) || ce.Field != "responses_api" || ce.Source == nil || ce.Source.Kind != config.SourceProviderDefault {
 		t.Fatalf("responses_api: false must reject with its source, got %v", err)
 	}
+	// /v1/responses is relay-only: the rejection says so and points elsewhere.
+	if msg := err.Error(); !strings.Contains(msg, "relayed only to upstreams that serve it and are not translated") || !strings.Contains(msg, "/v1/chat/completions or /v1/messages") {
+		t.Fatalf("responses_api: false must explain that /v1/responses is never translated, got %q", msg)
+	}
 
 	err = CheckCapabilitiesWithSources(&config.Capabilities{HostedTools: &[]string{"web_search"}}, sources, responsesReq)
 	if !errors.As(err, &ce) || ce.Field != "hosted_tools" || !strings.Contains(ce.Detail, `"mcp"`) {

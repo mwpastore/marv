@@ -27,34 +27,50 @@ runs. Plain bash, no task runner to install.
 
 ## Runners
 
-Everything is `runs-on: shire` — the marv scale set
-(`homelab k8s/gitops/ci-marv/runners.yaml`), `maxRunners: 2`, containers mode
-(dind) — with two deliberate exceptions (plus `fork-pr`, below):
+Most jobs run on GitHub-hosted `ubuntu-26.04` (pinned to a release, never
+`ubuntu-latest`). The two jobs with real CPU and IO weight stay on **`shire`**
+— the marv scale set (`homelab k8s/gitops/ci-marv/runners.yaml`),
+`maxRunners: 2`, containers mode (dind):
 
-- `cancel-superseded` (in `ci.yaml`) runs hosted on `ubuntu-24.04`: its whole
-  job is cancelling PR runs that may be holding both shire slots, so it must
-  not queue behind them.
-- Jobs that need Go run **inside the digest-pinned `golang:1.27-bookworm`**,
-  the Dockerfile's builder: same toolchain as the shipped binary, and `-race`
-  needs a C compiler the bare runner lacks. Layer pulls go through the scale
-  set's registry mirror (`homelab gitops/registry-mirror`), so the image is
-  not a cold Docker Hub pull.
+- `_build-test.yaml` — race-detected test suite; benefits from the scale set's
+  CPU and the registry mirror, and its minutes do not count against the
+  GitHub Actions quota.
+- `_container.yaml` — architecturally pinned to the cluster: the remote
+  buildx driver reaches `tcp://buildkitd.buildkit.svc:1234` (cluster-internal
+  DNS) over mTLS with the client certificate the scale set mounts at
+  `/etc/buildkit-client`. A hosted runner can do neither.
 
-Pull requests from forks never reach shire. `changes` and `ci` are both
-conditioned on the PR head living in this repository, and every job that
-touches a PR head hangs off `changes`, so on a fork PR the whole suite skips
-and the hosted `fork-pr` job fails with an explanation instead (failing, so
-that an untested PR is not green). To get a CI result for a fork's change, a
-maintainer reviews it and pushes it to a branch here. A new job that runs on
-`pull_request` must either gate on a `needs.changes.outputs.*` value (empty when
-`changes` is skipped) or carry the same condition itself.
+Reserving a shire slot is slow and the scale set caps at two, so small jobs
+(path filter, lint, audit, chart, the aggregate gate, release preflight,
+`cancel-superseded`, `fork-pr`) run hosted: they land immediately instead of
+queuing behind the two slots, and the whole pipeline no longer serializes
+behind slot-reservation latency at its head and tail. The trade is quota
+minutes — a hosted job bills a full minute however short it is, at 2×/min on
+a private repo — which the small jobs barely register.
+
+Jobs that need Go run **inside the digest-pinned `golang:1.27-bookworm`**,
+the Dockerfile's builder: same toolchain as the shipped binary, and `-race`
+needs a C compiler the bare runner lacks. On shire, layer pulls go through
+the scale set's registry mirror (`homelab gitops/registry-mirror`), so the
+image is not a cold Docker Hub pull.
+
+Pull requests from forks still never reach shire, and still get no CI run at
+all: `changes` and `ci` are both conditioned on the PR head living in this
+repository, and every job that touches a PR head hangs off `changes`, so on a
+fork PR the whole suite skips and the hosted `fork-pr` job fails with an
+explanation instead (failing, so that an untested PR is not green). To get a
+CI result for a fork's change, a maintainer reviews it and pushes it to a
+branch here. A new job that runs on `pull_request` must either gate on a
+`needs.changes.outputs.*` value (empty when `changes` is skipped) or carry the
+same condition itself.
 
 `runs-on:` is always a literal, never an input default: Renovate's
 `github-actions` manager only reads `jobs.<id>.runs-on`.
 
-**Platforms:** CI runners (`shire`) and their tool installers (`helm`,
-`shellcheck`) are **linux/amd64 only** — the installers verify amd64
-tarballs and fail loudly on another arch. The container image ships
+**Platforms:** CI runners (both `shire` and the hosted `ubuntu-26.04`) and
+their tool installers (`helm`, `shellcheck`) are **linux/amd64 only** — the
+installers verify amd64 tarballs and fail loudly on another arch. The container
+image ships
 multi-arch (**`linux/amd64,linux/arm64`**), cross-compiled natively by Go
 (`FROM --platform=$BUILDPLATFORM`, `CGO_ENABLED=0`) on the amd64
 `buildkitd` with no QEMU or arm64 builder needed. Before pushing,
@@ -174,7 +190,8 @@ version-pinned in the scripts CI calls; govulncheck additionally
 pins an x/tools bump because x/vuln v1.1.4's bundled one panics on go1.27
 stdlib — rationale in the script, verification via the Go module checksum
 database. No arm64 runner-tool pins exist — adding them is a deliberate
-change, not an accident (the `shire` runners are amd64; the shipped
+change, not an accident (the runners — `shire` and the hosted `ubuntu-26.04`
+— are amd64; the shipped
 container image cross-compiles `linux/arm64` from amd64). `go` is exact in
 both places it is a version rather than an image:
 go.mod's directive and `mise.toml`'s tool pin, so a workstation cannot build

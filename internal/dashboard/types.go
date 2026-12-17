@@ -152,8 +152,12 @@ type ModelView struct {
 // AttrGap is a capability attribute that is unknown (nil) for a model and may
 // need to be defined manually in the config file.
 type AttrGap struct {
-	Name         string `json:"name"`
-	Discoverable bool   `json:"discoverable"` // marv auto-discovers it from this provider type when the server reports it
+	Name string `json:"name"`
+	// Discoverable is true when the field is auto-discoverable for this model
+	// under the observed-union model (issue #74): the provider's last successful
+	// model-list sweep stated it for at least one entry, and this model is
+	// itself named by that list. Otherwise the value must be defined manually.
+	Discoverable bool `json:"discoverable"`
 }
 
 type VirtualModelView struct {
@@ -247,8 +251,10 @@ type OverrideInfo struct {
 // ModelCapabilityGap lists every unknown attribute for one model with its
 // discoverability classification.
 type ModelCapabilityGap struct {
-	ID           string    `json:"id"`
-	Provider     string    `json:"provider"`
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	// Engine is informational only (issue #74): gap discoverability is the
+	// provider's observed model-list union, not a per-engine classification.
 	Engine       string    `json:"engine,omitempty"`
 	MissingAttrs []AttrGap `json:"missing_attrs"`
 	// TableAttrs are attributes known only because marv's embedded capability
@@ -257,11 +263,13 @@ type ModelCapabilityGap struct {
 }
 
 // TableAttr is a capability attribute whose value came from the embedded
-// capability table, with the rule that matched and its source URL.
+// capability table, with the rule that matched, its source URL and (when the
+// lookup ran under a known_as hint instead of the upstream ID) that hint.
 type TableAttr struct {
 	Name string `json:"name"`
 	Rule string `json:"rule"`
 	URL  string `json:"url,omitempty"`
+	Via  string `json:"via,omitempty"`
 }
 
 // ModelMetrics aggregates live Prometheus counters/histograms for one upstream model.

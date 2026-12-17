@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/dialect"
 	"github.com/mwpastore/marv/internal/router"
 )
 
@@ -128,6 +129,8 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "failed to rewrite model field")
 		return
 	}
+	// As for /v1/messages: the upstream would reject reasoning marv carries for another.
+	rewritten, _ = dialect.StripCarriedReasoning(rewritten)
 
 	ctx, cancel := context.WithTimeout(r.Context(), countTokensTimeout(s.ttftTTL))
 	defer cancel()

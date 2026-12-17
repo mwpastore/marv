@@ -6,5 +6,4 @@ metadata:
     app.kubernetes.io/name: marv
     app.kubernetes.io/instance: {{ .Release.Name }}
 data:
-  marv.yaml: |
-{{ .Values.config | indent 4 }}
+  {{- include "marv.configData" . | nindent 2 }}

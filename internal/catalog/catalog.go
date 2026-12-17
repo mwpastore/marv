@@ -63,10 +63,28 @@ type ModelEntry struct {
 	// resolveCaps). Operator-facing only: never serialize it to clients.
 	CapSources config.CapabilityProvenance `json:"capability_sources,omitempty"`
 
+	// KnownAs is the known_as identity hint this entry resolved under (the
+	// model name the config declares this deployment really is; empty when the
+	// entry's config names carry no hint). It drives the embedded-table lookup
+	// and the dialect name rules. Operator-facing only: never serialize it to
+	// clients (/v1/models goes through the modelObject whitelist).
+	KnownAs string `json:"known_as,omitempty"`
+
 	// CapabilitiesFrom is the canonical `<provider>/<model>` target from which a
 	// virtual model inherits capabilities (empty for real models). Operator-facing
 	// only: never serialize it to /v1/models clients.
 	CapabilitiesFrom string `json:"capabilities_from,omitempty"`
+
+	// Discovered is true when the provider's model list names this model (a
+	// discovered canonical entry, or an alias entry whose hits are all listed —
+	// exactly one, or a collision spanning several; a collided alias's caps
+	// resolve from hits[0] every sweep, and its AMBIGUOUS status carries the
+	// warning). ensureTracked rows and 0-hit aliases stay false: a model the
+	// list does not name can never be filled by discovery, so the dashboard
+	// must never show its gaps as auto-discoverable (issue #74). Operator-
+	// facing only: never serialize it to clients (/v1/models goes through the
+	// modelObject whitelist).
+	Discovered bool `json:"discovered,omitempty"`
 
 	// Description and ReleaseDate are what the provider's own model list says about
 	// the model, when it says anything (TypeSafe's does). They are relayed as given.
@@ -149,11 +167,12 @@ type Catalog struct {
 	logger    *slog.Logger
 	providers map[string]*providerRuntime
 
-	rebuildMu sync.Mutex // serializes rebuildEntries so overlapping polls cannot publish a stale table
-	mu        sync.RWMutex
-	models    map[string]*ModelEntry // canonical `<provider>/<model>` -> entry
-	ready     bool
-	capWarned sync.Map // deduplicates warnings when a VM capabilities override exceeds an inherited token limit
+	rebuildMu     sync.Mutex // serializes rebuildEntries so overlapping polls cannot publish a stale table
+	mu            sync.RWMutex
+	models        map[string]*ModelEntry // canonical `<provider>/<model>` -> entry
+	ready         bool
+	capWarned     sync.Map // deduplicates warnings when a VM capabilities override exceeds an inherited token limit
+	knownAsWarned sync.Map // deduplicates warnings when a known_as hint matches no embedded-table rule
 }
 
 // New initializes a Catalog from a validated Config.
@@ -1016,7 +1035,13 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 		if err != nil {
 			return nil, usedKeyIdx, 0, fmt.Errorf("parse /v1/models: %w", err)
 		}
+		if pr.cfg.Endpoint.Engine == config.EngineGemini {
+			pageModels = trimGeminiModelPrefix(pageModels)
+		}
 		for k, v := range pageModels {
+			if isBatchOnlyModelID(k) {
+				continue
+			}
 			all[k] = v
 		}
 
@@ -1025,6 +1050,14 @@ func (c *Catalog) fetchAllModels(ctx context.Context, pr *providerRuntime) (map[
 		}
 		afterID = lastID
 	}
+
+	if pr.cfg.Endpoint.Engine == config.EngineGemini {
+		c.mergeGeminiNativeModels(ctx, pr, all)
+	}
+	// Host-keyed, Cerebras-only public metadata merge (issue #114): no engine
+	// value, no config knob — the merge itself checks the host and returns
+	// for every other provider.
+	c.mergeCerebrasPublicModels(ctx, pr, all)
 
 	return all, usedKeyIdx, 0, nil
 }
@@ -1284,21 +1317,86 @@ func parsePromSampleLine(line string) (name string, val float64, ok bool) {
 }
 
 // parseModelsResponse decodes a /v1/models-shaped list from any upstream marv
-// polls. The entry union and the lenient, per-field decoding rules live in
-// vendor_model_lists.go (issue #34): optional vendor metadata may never fail
-// discovery, so a foreign shape under these keys degrades one field, not the
-// provider. vLLM's max_model_len keeps its original strictly typed decode.
+// polls. The shape is sniffed per response, not per provider name (issue #108):
+// most vendors publish the OpenAI envelope {"object":"list","data":[...]}, but
+// Mistral serves a bare JSON array of model cards. The entry union and the
+// lenient, per-field decoding rules live in vendor_model_lists.go (issue #34):
+// optional vendor metadata may never fail discovery, so a malformed entry or a
+// foreign shape under these keys degrades that entry or field, not the
+// provider. vLLM's max_model_len keeps its no-float strictness but degrades
+// its field, not the entry (issue #108 review).
 func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMore bool, lastID string, err error) {
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '[' {
+		entries, derr := decodeModelListEntries(trimmed)
+		if derr != nil {
+			return nil, false, "", derr
+		}
+		models, lastID = collectDiscoveredModels(entries)
+		return models, false, lastID, nil
+	}
+
 	var envelope struct {
-		Data    []modelListEntry `json:"data"`
-		HasMore bool             `json:"has_more"`
-		LastID  string           `json:"last_id"`
+		Data    json.RawMessage `json:"data"`
+		HasMore bool            `json:"has_more"`
+		LastID  string          `json:"last_id"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, false, "", err
 	}
-	out := make(map[string]*discoveredModel, len(envelope.Data))
-	for _, item := range envelope.Data {
+	entries, derr := decodeModelListEntries(envelope.Data)
+	if derr != nil {
+		return nil, false, "", derr
+	}
+	models, lastID = collectDiscoveredModels(entries)
+	if envelope.LastID != "" {
+		lastID = envelope.LastID
+	}
+	return models, envelope.HasMore, lastID, nil
+}
+
+// decodeModelListEntries decodes a JSON array of model-list entries leniently:
+// an entry that fails to decode (a wrong type under ANY key of the entry union,
+// a bare string, a number) degrades that entry only and is skipped, never
+// failing the whole list (issue #108, extending the issue #34 per-field rule to
+// the entry level). A missing or null array (an envelope without "data")
+// decodes to no entries; a non-array value is an error, as before.
+//
+// Silent-zero guard (issue #108 review, the typesafe.go principle): a list
+// whose raw array is non-empty and non-null but decoded ZERO entries is a
+// non-answer — most likely a shape marv does not understand (e.g. a bare
+// array of plain ID strings) — not an empty catalog. It returns an error so
+// the provider is marked unhealthy instead of silently discovering nothing;
+// a genuinely empty array [] stays a legitimate empty list.
+func decodeModelListEntries(raw json.RawMessage) ([]modelListEntry, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, err
+	}
+	entries := make([]modelListEntry, 0, len(items))
+	for _, item := range items {
+		var entry modelListEntry
+		if err := json.Unmarshal(item, &entry); err != nil {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	if len(items) > 0 && len(entries) == 0 {
+		return nil, fmt.Errorf("model list of %d entries decoded none", len(items))
+	}
+	return entries, nil
+}
+
+// collectDiscoveredModels turns decoded list entries into the discovery map,
+// skipping entries without an ID and returning the last retained ID (the
+// Anthropic pagination-cursor fallback; empty for non-paginated lists).
+func collectDiscoveredModels(entries []modelListEntry) (map[string]*discoveredModel, string) {
+	out := make(map[string]*discoveredModel, len(entries))
+	lastID := ""
+	for _, item := range entries {
 		if item.ID == "" {
 			continue
 		}
@@ -1308,10 +1406,7 @@ func parseModelsResponse(body []byte) (models map[string]*discoveredModel, hasMo
 		}
 		lastID = item.ID
 	}
-	if envelope.LastID != "" {
-		lastID = envelope.LastID
-	}
-	return out, envelope.HasMore, lastID, nil
+	return out, lastID
 }
 
 // ParseRetryAfter parses an HTTP Retry-After value (integer seconds or HTTP-date)
@@ -1446,7 +1541,7 @@ func (c *Catalog) rebuildEntries() {
 			if variantExposed[uid] || uidAlias[uid] != "" {
 				continue
 			}
-			parent, ok := splitVariantSuffix(uid)
+			parent, ok := config.SplitVariantSuffix(uid)
 			if !ok {
 				continue
 			}
@@ -1469,6 +1564,8 @@ func (c *Catalog) rebuildEntries() {
 			_, referenced := refModels[uid]
 			if exposed || referenced {
 				caps, capSrc := resolveCaps(pr.cfg, uid, uid, dm.capabilities)
+				knownAs := knownAsFor(pr.cfg, uid)
+				c.warnKnownAsNoRule(id, uid, knownAs, pr.cfg)
 				canon := id + "/" + uid
 				next[canon] = &ModelEntry{
 					ID:           canon,
@@ -1480,6 +1577,8 @@ func (c *Catalog) rebuildEntries() {
 					StatusReason: pReason,
 					Capabilities: caps,
 					CapSources:   capSrc,
+					KnownAs:      knownAs,
+					Discovered:   true,
 					LastChecked:  pChecked,
 				}
 			}
@@ -1504,6 +1603,8 @@ func (c *Catalog) rebuildEntries() {
 			switch len(hits) {
 			case 0:
 				caps, capSrc := resolveCaps(pr.cfg, a.as, "", nil)
+				knownAs := knownAsFor(pr.cfg, a.as)
+				c.warnKnownAsNoRule(id, a.as, knownAs, pr.cfg)
 				status := StatusUnhealthy
 				reason := fmt.Sprintf("no upstream model matched alias %q", a.raw)
 				if pStatus == StatusUnknown {
@@ -1523,11 +1624,14 @@ func (c *Catalog) rebuildEntries() {
 					StatusReason: reason,
 					Capabilities: caps,
 					CapSources:   capSrc,
+					KnownAs:      knownAs,
 					LastChecked:  pChecked,
 				}
 			case 1:
 				dm := hits[0]
 				caps, capSrc := resolveCaps(pr.cfg, a.as, dm.upstreamID, dm.capabilities)
+				knownAs := knownAsFor(pr.cfg, a.as)
+				c.warnKnownAsNoRule(id, a.as, knownAs, pr.cfg)
 				next[canon] = &ModelEntry{
 					ID:           canon,
 					Provider:     id,
@@ -1538,6 +1642,8 @@ func (c *Catalog) rebuildEntries() {
 					StatusReason: pReason,
 					Capabilities: caps,
 					CapSources:   capSrc,
+					KnownAs:      knownAs,
+					Discovered:   true, // exactly one upstream hit: the list names it
 					LastChecked:  pChecked,
 				}
 			default:
@@ -1546,6 +1652,8 @@ func (c *Catalog) rebuildEntries() {
 					names[i] = h.upstreamID
 				}
 				caps, capSrc := resolveCaps(pr.cfg, a.as, hits[0].upstreamID, hits[0].capabilities)
+				knownAs := knownAsFor(pr.cfg, a.as)
+				c.warnKnownAsNoRule(id, a.as, knownAs, pr.cfg)
 				next[canon] = &ModelEntry{
 					ID:           canon,
 					Provider:     id,
@@ -1556,7 +1664,13 @@ func (c *Catalog) rebuildEntries() {
 					StatusReason: fmt.Sprintf("alias %q collided across multiple models: %s", a.raw, strings.Join(names, ", ")),
 					Capabilities: caps,
 					CapSources:   capSrc,
-					LastChecked:  pChecked,
+					KnownAs:      knownAs,
+					// The alias spans listed models and its caps resolve from
+					// hits[0] every sweep, so its gaps are discovery-fillable;
+					// ambiguity is carried by the AMBIGUOUS status, not by the
+					// listed gate (issue #74).
+					Discovered:  true,
+					LastChecked: pChecked,
 				}
 			}
 		}
@@ -1578,6 +1692,8 @@ func (c *Catalog) rebuildEntries() {
 				reason = fmt.Sprintf("model %q not listed in provider /v1/models", modelName)
 			}
 			caps, capSrc := resolveCaps(pr.cfg, modelName, modelName, nil)
+			knownAs := knownAsFor(pr.cfg, modelName)
+			c.warnKnownAsNoRule(id, modelName, knownAs, pr.cfg)
 			next[canon] = &ModelEntry{
 				ID:           canon,
 				Provider:     id,
@@ -1588,6 +1704,7 @@ func (c *Catalog) rebuildEntries() {
 				StatusReason: reason,
 				Capabilities: caps,
 				CapSources:   capSrc,
+				KnownAs:      knownAs,
 				LastChecked:  pChecked,
 			}
 		}
@@ -1627,7 +1744,7 @@ func (c *Catalog) rebuildEntries() {
 		if canon != e.Provider+"/"+e.UpstreamID {
 			continue
 		}
-		baseUID, ok := splitVariantSuffix(e.UpstreamID)
+		baseUID, ok := config.SplitVariantSuffix(e.UpstreamID)
 		if !ok {
 			continue
 		}
@@ -1763,12 +1880,15 @@ func (c *Catalog) resolveCapsOnlyRealTarget(canonicalID string) *ModelEntry {
 	}
 	pr.mu.RUnlock()
 	caps, prov := resolveCaps(pr.cfg, ref.Model, ref.Model, discovered)
+	knownAs := knownAsFor(pr.cfg, ref.Model)
+	c.warnKnownAsNoRule(ref.Provider, ref.Model, knownAs, pr.cfg)
 	return &ModelEntry{
 		ID:           canonicalID,
 		Provider:     ref.Provider,
 		UpstreamID:   ref.Model,
 		Capabilities: caps,
 		CapSources:   prov,
+		KnownAs:      knownAs,
 	}
 }
 
@@ -1801,6 +1921,28 @@ func (c *Catalog) warnVirtualCapOverrides(vmID, targetID string, inherited, over
 	checkLimit("context_window", override.ContextWindow, inherited.ContextWindow)
 	checkLimit("max_input_tokens", override.MaxInputTokens, inherited.MaxInputTokens)
 	checkLimit("max_output_tokens", override.MaxOutputTokens, inherited.MaxOutputTokens)
+}
+
+// warnKnownAsNoRule logs at most once per (provider, model name, hint) when a
+// known_as hint matches no embedded-table rule, so a typo'd hint does not
+// silently disable the table for that model (capability checks then just fail
+// open on the unknown fields). A typo'd `models.<name>` KEY is inert without
+// warning — same as an explicit capabilities block today, out of scope.
+func (c *Catalog) warnKnownAsNoRule(providerID, modelName, hint string, pCfg *config.ProviderConfig) {
+	if c.logger == nil || hint == "" || pCfg == nil || !pCfg.UseEmbeddedCapabilities() {
+		return
+	}
+	if _, src := lookupEmbeddedCapabilities(hint); src.Kind == config.SourceEmbeddedTable {
+		return
+	}
+	key := providerID + "|" + modelName + "|" + hint
+	if _, loaded := c.knownAsWarned.LoadOrStore(key, struct{}{}); !loaded {
+		c.logger.Warn("known_as hint matches no embedded capability table rule; table lookup skipped for this model (fail-open on unknown fields)",
+			"provider", providerID,
+			"model", modelName,
+			"known_as", hint,
+		)
+	}
 }
 
 // resolveVirtualCaps merges a virtual model's inherited target capabilities with
@@ -1871,24 +2013,22 @@ func resolveVirtualCaps(target *ModelEntry, vm *config.VirtualModel) (*config.Ca
 	return base, prov, inherited
 }
 
-// splitVariantSuffix splits uid at the last ':' inside its final path segment,
-// reporting the candidate base. It returns ok=false when there is no such colon
-// (org-style slashes are never split, and bare model tags like "llama3:8b" without
-// a discovered base are ordinary IDs) or when the suffix is ":local-only": marv
-// reserves that token as a downstream request modifier stripped before catalog
-// lookup, so an upstream literally listing "<base>:local-only" must not become a
-// routable variant identity.
-func splitVariantSuffix(uid string) (base string, ok bool) {
-	slash := strings.LastIndexByte(uid, '/')
-	colon := strings.LastIndexByte(uid, ':')
-	if colon <= slash || colon == len(uid)-1 {
-		return "", false
+// isBatchOnlyModelID reports whether an upstream model ID carries a ":batch"
+// tag in its final path segment ("vendor/model:batch", also stacked as in
+// "model:batch:free"). Upstreams list these for their separate batch endpoint;
+// they do not answer the inference routes marv serves, so discovery drops them
+// before anything else sees them: they are never exposed by a passthrough
+// wildcard, never become a variant, and never verify as a routing target
+// (issue #103).
+func isBatchOnlyModelID(uid string) bool {
+	seg := uid[strings.LastIndexByte(uid, '/')+1:]
+	tags := strings.Split(seg, ":")
+	for _, tag := range tags[1:] {
+		if tag == "batch" {
+			return true
+		}
 	}
-	base = uid[:colon]
-	if base == "" || base+":local-only" == uid {
-		return "", false
-	}
-	return base, true
+	return false
 }
 
 // mergedVariantOverrides layers a model's operator capabilities overrides from
@@ -1902,7 +2042,7 @@ func mergedVariantOverrides(pCfg *config.ProviderConfig, modelName string) *conf
 	var chain []string
 	for cur := modelName; ; {
 		chain = append(chain, cur)
-		base, ok := splitVariantSuffix(cur)
+		base, ok := config.SplitVariantSuffix(cur)
 		if !ok {
 			break
 		}
@@ -1919,10 +2059,39 @@ func mergedVariantOverrides(pCfg *config.ProviderConfig, modelName string) *conf
 	return out
 }
 
+// knownAsFor resolves the known_as identity hint for modelName, mirroring
+// mergedVariantOverrides' chain walk (outermost variant base down to modelName)
+// so a hint set on the base is inherited by its variants and an inner (more
+// specific) entry's hint overrides it. Entries absent or without a hint
+// contribute nothing; the innermost non-empty hint wins, and "" means no hint.
+func knownAsFor(pCfg *config.ProviderConfig, modelName string) string {
+	if pCfg == nil || pCfg.Models == nil {
+		return ""
+	}
+	var chain []string
+	for cur := modelName; ; {
+		chain = append(chain, cur)
+		base, ok := config.SplitVariantSuffix(cur)
+		if !ok {
+			break
+		}
+		cur = base
+	}
+	var hint string
+	for i := len(chain) - 1; i >= 0; i-- {
+		if m, ok := pCfg.Models[chain[i]]; ok && m != nil && m.KnownAs != "" {
+			hint = m.KnownAs
+		}
+	}
+	return hint
+}
+
 // resolveCaps merges a model's capabilities (lowest -> highest): the embedded
 // table, provider default_capabilities, runtime discovery, per-model overrides.
 //
-// The embedded table is looked up by upstreamID only. modelName is the name the
+// The embedded table is looked up by upstreamID only, unless modelName's config
+// chain declares a known_as hint: the hint then REPLACES the lookup key (no
+// fallback to upstreamID on a table miss). modelName is the name the
 // model is exposed as, which for an alias is an arbitrary operator-chosen label
 // (often a familiar model name pointed at a different local model), so it says
 // nothing about what the model is; pass "" when the upstream is not known.
@@ -1942,8 +2111,16 @@ func resolveCaps(pCfg *config.ProviderConfig, modelName, upstreamID string, disc
 
 	var embedded *config.Capabilities
 	var tableSrc config.CapabilitySource
-	if upstreamID != "" && pCfg.UseEmbeddedCapabilities() {
-		embedded, tableSrc = lookupEmbeddedCapabilities(upstreamID)
+	tableID := upstreamID
+	hint := knownAsFor(pCfg, modelName)
+	if hint != "" {
+		tableID = hint
+	}
+	if tableID != "" && pCfg.UseEmbeddedCapabilities() {
+		embedded, tableSrc = lookupEmbeddedCapabilities(tableID)
+		if hint != "" && tableSrc.Kind == config.SourceEmbeddedTable {
+			tableSrc.Via = hint
+		}
 	}
 	if embedded != nil && (pCfg.Local || hasTokenLimit(pCfg.DefaultCapabilities) || hasTokenLimit(discovered) || hasTokenLimit(override)) {
 		embedded.ContextWindow, embedded.MaxInputTokens, embedded.MaxOutputTokens = nil, nil, nil

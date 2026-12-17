@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -26,44 +27,73 @@ type LoadOptions struct {
 
 // LoadFile reads, expands `${env.VAR}` (`$${env.VAR}` escapes it), decodes, applies defaults, and validates a YAML config file.
 func LoadFile(path string, opts LoadOptions) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read config %q: %w", path, err)
+	return LoadFiles([]string{path}, opts)
+}
+
+// LoadFiles loads one config made of several YAML files merged in order; see
+// mergeSources for the rules. One path behaves exactly like LoadFile.
+func LoadFiles(paths []string, opts LoadOptions) (*Config, error) {
+	if len(paths) == 0 {
+		return nil, errors.New("no config file given")
 	}
-	return Load(data, opts)
+	srcs := make([]source, 0, len(paths))
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read config %q: %w", path, err)
+		}
+		srcs = append(srcs, source{name: path, data: data})
+	}
+	return load(srcs, opts)
 }
 
 // Load parses YAML bytes, expands `${env.VAR}` in scalar nodes, applies defaults, and validates.
 func Load(data []byte, opts LoadOptions) (*Config, error) {
+	return load([]source{{data: data}}, opts)
+}
+
+// source is one config file: its name (empty for bytes given directly) and contents.
+type source struct {
+	name string
+	data []byte
+}
+
+// errorf prefixes an error with the file it came from, when there is a name to give.
+func (s source) errorf(err error) error {
+	if s.name == "" {
+		return err
+	}
+	return fmt.Errorf("config %q: %w", s.name, err)
+}
+
+func load(srcs []source, opts LoadOptions) (*Config, error) {
 	lookup := opts.LookupEnv
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
 
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("parse yaml: %w", err)
-	}
-
 	usedPlaceholder := false
-	if err := expandEnvNodes(&doc, lookup, opts.AllowMissingEnv, &usedPlaceholder); err != nil {
-		return nil, err
+	docs := make([]*yaml.Node, len(srcs))
+	for i, src := range srcs {
+		doc, err := parseSource(src.data, lookup, opts.AllowMissingEnv, &usedPlaceholder)
+		if err != nil {
+			return nil, src.errorf(err)
+		}
+		docs[i] = doc
 	}
 
 	var cfg Config
-	if doc.Kind != 0 {
-		var buf bytes.Buffer
-		enc := yaml.NewEncoder(&buf)
-		if err := enc.Encode(&doc); err != nil {
-			return nil, fmt.Errorf("re-encode expanded yaml: %w", err)
+	if len(srcs) == 1 {
+		if err := decodeStrict(docs[0], &cfg); err != nil {
+			return nil, srcs[0].errorf(err)
 		}
-		if err := enc.Close(); err != nil {
-			return nil, fmt.Errorf("close yaml encoder: %w", err)
+	} else {
+		merged, err := mergeSources(srcs, docs)
+		if err != nil {
+			return nil, err
 		}
-		dec := yaml.NewDecoder(&buf)
-		dec.KnownFields(true)
-		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("decode config: %w", err)
+		if err := decodeStrict(merged, &cfg); err != nil {
+			return nil, fmt.Errorf("merged config: %w", err)
 		}
 	}
 	cfg.HasPlaceholderEnv = usedPlaceholder
@@ -75,6 +105,40 @@ func Load(data []byte, opts LoadOptions) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// parseSource parses one file and expands its `${env.NAME}` references.
+func parseSource(data []byte, lookup func(string) (string, bool), allowMissing bool, usedPlaceholder *bool) (*yaml.Node, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse yaml: %w", err)
+	}
+	if err := expandEnvNodes(&doc, lookup, allowMissing, usedPlaceholder); err != nil {
+		return nil, err
+	}
+	return &doc, nil
+}
+
+// decodeStrict decodes a node tree into cfg, rejecting unknown fields. An empty
+// document leaves cfg unchanged.
+func decodeStrict(doc *yaml.Node, cfg *Config) error {
+	if doc == nil || doc.Kind == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	if err := enc.Encode(doc); err != nil {
+		return fmt.Errorf("re-encode expanded yaml: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("close yaml encoder: %w", err)
+	}
+	dec := yaml.NewDecoder(&buf)
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("decode config: %w", err)
+	}
+	return nil
 }
 
 func expandEnvNodes(node *yaml.Node, lookup func(string) (string, bool), allowMissing bool, usedPlaceholder *bool) error {
@@ -174,6 +238,12 @@ func applyDefaults(cfg *Config) {
 	if cfg.Sessions.MaxEntries == 0 {
 		cfg.Sessions.MaxEntries = 10000
 	}
+	if cfg.ResponsesState.TTL.Duration == 0 {
+		cfg.ResponsesState.TTL.Duration = 30 * 24 * time.Hour
+	}
+	if cfg.ResponsesState.MaxEntries == 0 {
+		cfg.ResponsesState.MaxEntries = 50000
+	}
 	if cfg.Sessions.EscalationPolicy == "" {
 		cfg.Sessions.EscalationPolicy = "high_water_mark"
 	}
@@ -190,29 +260,50 @@ func applyDefaults(cfg *Config) {
 		}
 		p.Endpoint.DialectBaseURLs = normalizeDialectMap(p.Endpoint.DialectBaseURLs, NormalizeBaseURL)
 		p.Endpoint.DialectAuth = normalizeDialectMap(p.Endpoint.DialectAuth, normalizeDialectName)
+		def := providerDefaults[id]
 		if p.Endpoint.Dialects == nil {
 			switch {
-			case id == "anthropic":
-				p.Endpoint.Dialects = []string{"anthropic"}
-			case id == "typesafe", p.Endpoint.Engine == EngineOllaya:
+			case len(def.dialects) > 0:
+				p.Endpoint.Dialects = append([]string(nil), def.dialects...)
+			case p.Endpoint.Engine == EngineOllaya:
 				p.Endpoint.Dialects = []string{DialectTypeSafe}
 			default:
 				p.Endpoint.Dialects = []string{"openai"}
 			}
 		}
 		if p.Endpoint.BaseURL == "" {
-			switch id {
-			case "anthropic":
-				p.Endpoint.BaseURL = "https://api.anthropic.com"
-			case "openai":
-				p.Endpoint.BaseURL = "https://api.openai.com"
-			case "openrouter":
-				p.Endpoint.BaseURL = "https://openrouter.ai/api"
-			case "typesafe":
-				p.Endpoint.BaseURL = "https://api.typesafe.ai"
-			}
+			p.Endpoint.BaseURL = def.baseURL
 		}
 		p.Endpoint.BaseURL = NormalizeBaseURL(p.Endpoint.BaseURL)
+		// Name-defaulted per-dialect bases (DeepSeek's /anthropic prefix). Injection happens
+		// only while the provider is still at the cloud endpoint the name describes: an
+		// operator entry for the dialect wins, the dialect must be in the effective dialects
+		// list, and the effective normalized base_url must equal the name's default — an
+		// operator who points base_url at their own gateway keeps every dialect on that
+		// gateway. This runs after dialect and base_url normalization so all comparisons
+		// see canonical values; the default itself is normalized here too, so a table
+		// entry written with a trailing /v1 cannot silently disable the injection.
+		if def.dialectBaseURLs != nil && p.Endpoint.BaseURL == NormalizeBaseURL(def.baseURL) {
+			for dialect, u := range def.dialectBaseURLs {
+				if _, ok := p.Endpoint.DialectBaseURLs[dialect]; ok {
+					continue // operator value wins
+				}
+				if !p.Speaks(dialect) {
+					continue // operator narrowed dialects; do not inject
+				}
+				if p.Endpoint.DialectBaseURLs == nil {
+					p.Endpoint.DialectBaseURLs = make(map[string]string, len(def.dialectBaseURLs))
+				}
+				p.Endpoint.DialectBaseURLs[dialect] = NormalizeBaseURL(u)
+			}
+		}
+		// The Gemini API needs engine-specific handling under any provider name, so the
+		// engine follows the host unless one is declared.
+		if p.Endpoint.Engine == "" {
+			if u, err := url.Parse(p.Endpoint.BaseURL); err == nil && strings.EqualFold(u.Hostname(), GeminiAPIHost) {
+				p.Endpoint.Engine = EngineGemini
+			}
+		}
 		if p.DiscoverInterval.Duration == 0 {
 			p.DiscoverInterval.Duration = 30 * time.Second
 		}
@@ -245,13 +336,45 @@ func normalizeDialectMap(in map[string]string, normValue func(string) string) ma
 // NormalizeBaseURL trims trailing slashes and a single trailing "/v1" segment so
 // both "https://api.openai.com" and "https://api.openai.com/v1" (or
 // "https://openrouter.ai/api/v1") append "/v1/..." without producing "/v1/v1/...".
+// Only the path is examined; a URL that fails to parse is left otherwise
+// untouched apart from trailing-slash trimming (validation reports the
+// malformed URL separately).
 func NormalizeBaseURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if strings.HasSuffix(u, "/v1") {
-		u = strings.TrimSuffix(u, "/v1")
-		u = strings.TrimRight(u, "/")
+	if u == "" {
+		return u
 	}
-	return u
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return u
+	}
+	p := parsed.Path
+	if !strings.HasSuffix(p, "/v1") {
+		return strings.TrimRight(parsed.String(), "/")
+	}
+	segs := strings.Split(strings.Trim(p, "/"), "/")
+	// Trim only when something remains before the "/v1"; a base that is just
+	// "https://host/v1" collapses to the host, since marv appends "/v1/..."
+	// itself. "https://api.groq.com/openai/v1" therefore normalizes to
+	// "https://api.groq.com/openai", which is where Groq's OpenAI-compatible
+	// API lives (/openai/v1/...).
+	if len(segs) >= 2 {
+		segs = segs[:len(segs)-1]
+	} else {
+		segs = nil
+	}
+	// Keep the path rooted explicitly rather than relying on URL.String()
+	// re-inserting the leading slash for hosts (it does not for hostless URLs,
+	// which validation rejects anyway; the rooted form only changes the value
+	// echoed in that rejection). An empty segment list stays an empty path: a
+	// rooted "/" would render as "https://host/?x=1" when a query follows,
+	// which TrimRight cannot fix.
+	if len(segs) > 0 {
+		parsed.Path = "/" + strings.Join(segs, "/")
+	} else {
+		parsed.Path = ""
+	}
+	return strings.TrimRight(parsed.String(), "/")
 }
 
 // UnimplementedWarnings reports configured sections that are parsed by the v2

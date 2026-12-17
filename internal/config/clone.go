@@ -83,6 +83,7 @@ func (c *Config) Clone() *Config {
 					}
 					pc.Models[mk] = &ModelOverrideCfg{
 						Capabilities: cloneCapabilities(mv.Capabilities),
+						KnownAs:      mv.KnownAs,
 					}
 				}
 			}
@@ -173,13 +174,14 @@ func cloneCapabilities(c *Capabilities) *Capabilities {
 		Tools:             cloneBoolPtr(c.Tools),
 		StructuredOutputs: cloneBoolPtr(c.StructuredOutputs),
 		Reasoning:         cloneBoolPtr(c.Reasoning),
-		ThinkingLevels:    append([]string(nil), c.ThinkingLevels...),
+		ThinkingLevels:    cloneStringsPtr(c.ThinkingLevels),
 		ContextWindow:     cloneIntPtr(c.ContextWindow),
 		MaxInputTokens:    cloneIntPtr(c.MaxInputTokens),
 		MaxOutputTokens:   cloneIntPtr(c.MaxOutputTokens),
 		ThinkingForm:      c.ThinkingForm,
 		SamplingParams:    cloneBoolPtr(c.SamplingParams),
 		OutputLimitField:  c.OutputLimitField,
+		ChatCompletions:   cloneBoolPtr(c.ChatCompletions),
 		ResponsesAPI:      cloneBoolPtr(c.ResponsesAPI),
 		HostedTools:       cloneStringsPtr(c.HostedTools),
 	}

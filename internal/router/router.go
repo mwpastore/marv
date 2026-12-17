@@ -21,14 +21,15 @@ import (
 )
 
 var (
-	ErrUnauthorized       = errors.New("invalid or missing virtual key")
-	ErrModelNotAllowed    = errors.New("model not allowed for virtual key")
-	ErrModelNotFound      = errors.New("model not found")
-	ErrLocalOnlyViolation = errors.New("local-only privacy constraint prohibits routing to non-local provider")
-	ErrNoEligibleTarget   = errors.New("no healthy/eligible upstream target available")
-	ErrRoutingLoop        = errors.New("runtime routing loop or max nesting depth exceeded")
-	ErrCapabilityMismatch = errors.New("model does not satisfy request capabilities")
-	ErrDialectMismatch    = errors.New("upstream provider dialect does not match endpoint dialect")
+	ErrUnauthorized          = errors.New("invalid or missing virtual key")
+	ErrModelNotAllowed       = errors.New("model not allowed for virtual key")
+	ErrModelNotFound         = errors.New("model not found")
+	ErrLocalOnlyViolation    = errors.New("local-only privacy constraint prohibits routing to non-local provider")
+	ErrNoEligibleTarget      = errors.New("no healthy/eligible upstream target available")
+	ErrRoutingLoop           = errors.New("runtime routing loop or max nesting depth exceeded")
+	ErrCapabilityMismatch    = errors.New("model does not satisfy request capabilities")
+	ErrDialectMismatch       = errors.New("upstream provider dialect does not match endpoint dialect")
+	ErrClassifierUnsupported = errors.New("endpoint cannot run a virtual-model classifier")
 )
 
 // AuthResult binds an authenticated virtual key to the exact immutable Snapshot
@@ -71,7 +72,7 @@ type Request struct {
 	// Dialect is the incoming API dialect ("openai", "anthropic" or "typesafe"), or empty to disable dialect checks.
 	Dialect string
 	// RequireNativeDialect restricts routing to providers that natively speak Dialect
-	// (no cross-dialect translation), used by endpoints such as /v1/messages/count_tokens.
+	// (no cross-dialect translation), used by /v1/messages/count_tokens and /v1/responses.
 	RequireNativeDialect bool
 	SessionID            string
 	Headers              map[string]string
@@ -82,6 +83,27 @@ type Request struct {
 	// spend a classifier call). It does not affect sticky sessions: a caller that must
 	// not read or write pins leaves SessionID empty.
 	SkipClassifier bool
+	// RejectClassifierVMs refuses a complex virtual model with ErrClassifierUnsupported
+	// instead of resolving it (to its catch_all or a classified class). Endpoints with
+	// no prompt to classify — /v1/embeddings and /v1/rerank — set it: a complex model
+	// there is a caller mistake, not something to paper over with a catch_all route.
+	// It covers nested complex models too (a class or fallback VM reached through a
+	// simple one), because the check lives where a complex model is resolved. The
+	// refusal names the model only when the caller named it (top-level or through a
+	// `:modifier` of it); a model reached through a routing rule or nesting gets the
+	// generic "the model this request is routed to" phrasing, as elsewhere, and the
+	// name goes to the log for the operator.
+	RejectClassifierVMs bool
+	// NoTopCatchAll makes an unknown model a 404 instead of routing it to the
+	// top-level routing.catch_all. Endpoints whose wire shape a dialect cannot
+	// express (POST /v1/embeddings, POST /v1/rerank) set it: the dialect check
+	// cannot tell "speaks OpenAI" from "serves /v1/embeddings", so a catch_all
+	// chat target would silently answer embeddings requests — and a llama.cpp or
+	// vLLM server started with --embeddings answers 200 with vectors from a chat
+	// model, turning the misroute into silent garbage. Routing rules still apply:
+	// an operator rule is an explicit choice, unlike a catch-all for whatever the
+	// caller did not name.
+	NoTopCatchAll bool
 	// StateTarget is the concrete `<provider>/<model>` known to hold upstream state the
 	// request continues (an OpenAI Responses API stored response or conversation), or
 	// empty. That state can be served from nowhere else, so when the request would be
@@ -217,7 +239,9 @@ type Router struct {
 
 // New builds a router over the default pure in-memory store.
 func New(cfg *config.Config, cat *catalog.Catalog, clf Classifier) (*Router, error) {
-	return NewWithStore(cfg, cat, clf, store.NewMemory(cfg.Sessions.MaxEntries, cfg.Sessions.TTL.Duration))
+	return NewWithStore(cfg, cat, clf, store.NewMemory(
+		cfg.Sessions.MaxEntries, cfg.Sessions.TTL.Duration,
+		cfg.ResponsesState.MaxEntries, cfg.ResponsesState.TTL.Duration))
 }
 
 // NewWithStore builds a router whose sticky sessions and drains live in st. The
@@ -280,19 +304,31 @@ func stateTargetError(err error) error {
 // server.max_nesting_depth. Classifier routes do not count: they serve the classifier,
 // not the request. It says nothing about health or eligibility.
 func (s *Snapshot) virtualModelRoutesTo(vmID, target string) bool {
-	if s == nil || s.Cfg == nil || target == "" {
+	if target == "" {
 		return false
 	}
-	if _, targetIsVM := s.VirtualModels[target]; targetIsVM {
+	return s.anyConcreteTarget(vmID, true, func(id string, _ bool) bool { return id == target })
+}
+
+// anyConcreteTarget reports whether match holds for any concrete target the virtual
+// model is configured to route to, as virtualModelRoutesTo lists them; local_fallback
+// targets, which routing uses only for local-only requests, count only if localFallbacks
+// is set. match is told whether the target is reached as a catch_all, which routing never
+// capability-checks.
+func (s *Snapshot) anyConcreteTarget(vmID string, localFallbacks bool, match func(id string, isCatchAll bool) bool) bool {
+	if s == nil || s.Cfg == nil {
 		return false
 	}
 	visited := map[string]bool{}
 	var walkVM func(id string, depth int) bool
-	walkRoute := func(route *config.RouteSpec, depth int) bool {
+	walkRoute := func(route *config.RouteSpec, depth int, isCatchAll bool) bool {
 		if route == nil {
 			return false
 		}
-		ids := []string{route.Target, route.LocalFallback}
+		ids := []string{route.Target}
+		if localFallbacks {
+			ids = append(ids, route.LocalFallback)
+		}
 		for _, fb := range route.Fallbacks {
 			ids = append(ids, fb.Target)
 		}
@@ -300,10 +336,11 @@ func (s *Snapshot) virtualModelRoutesTo(vmID, target string) bool {
 			if id == "" {
 				continue
 			}
-			if id == target {
-				return true
-			}
-			if _, isVM := s.VirtualModels[id]; isVM && walkVM(id, depth) {
+			if _, isVM := s.VirtualModels[id]; isVM {
+				if walkVM(id, depth) {
+					return true
+				}
+			} else if match(id, isCatchAll) {
 				return true
 			}
 		}
@@ -315,11 +352,13 @@ func (s *Snapshot) virtualModelRoutesTo(vmID, target string) bool {
 			return false
 		}
 		visited[id] = true
-		if walkRoute(vm.Route, depth+1) || walkRoute(vm.CatchAll, depth+1) {
+		// Config lets a route name only complex virtual models, whose classes are
+		// capability-checked even when the model itself is reached as a catch_all.
+		if walkRoute(vm.Route, depth+1, false) || walkRoute(vm.CatchAll, depth+1, true) {
 			return true
 		}
 		for _, cls := range vm.Classes {
-			if walkRoute(cls.Route, depth+1) {
+			if walkRoute(cls.Route, depth+1, false) {
 				return true
 			}
 		}
@@ -328,12 +367,67 @@ func (s *Snapshot) virtualModelRoutesTo(vmID, target string) bool {
 	return walkVM(vmID, 0)
 }
 
+// responsesUnservableError explains an empty plan for a Responses API request to a
+// virtual model when config or known capabilities, not health, are the reason: none of
+// its targets serves the API, or none that does supports the built-in tools the request
+// uses. Retrying cannot help, so these are client errors; nil means some target may be able
+// to serve the request once it is available. The check errs that way: it does not see that
+// routing drops a whole class whose primary lacks a hosted tool its fallback has.
+// Local-only requests fail with their own error and never get here. vmID is named only
+// when the client asked for it.
+func (r *Router) responsesUnservableError(s *Snapshot, vmID string, req Request, named bool) error {
+	if !req.Capabilities.ResponsesAPI {
+		return nil
+	}
+	if _, isVM := s.VirtualModels[vmID]; !isVM {
+		return nil
+	}
+	api := catalog.RequestCapabilities{ResponsesAPI: true}
+	servesAPI := func(id string, _ bool) bool {
+		return r.isTargetDialectCompatible(s, id, req.Dialect, req.RequireNativeDialect) && r.checkTargetCapabilities(id, api) == nil
+	}
+	subject := "the model this request is routed to"
+	if named {
+		subject = fmt.Sprintf("virtual model %q", vmID)
+	}
+	if !s.anyConcreteTarget(vmID, false, servesAPI) {
+		return fmt.Errorf("%w: no target of %s serves the OpenAI Responses API", ErrDialectMismatch, subject)
+	}
+	tools := catalog.RequestCapabilities{ResponsesAPI: true, HostedTools: req.Capabilities.HostedTools}
+	if !s.anyConcreteTarget(vmID, false, func(id string, isCatchAll bool) bool {
+		return servesAPI(id, isCatchAll) && (isCatchAll || r.checkTargetCapabilities(id, tools) == nil)
+	}) {
+		return fmt.Errorf("%w: no target of %s supports all the hosted tools this request uses", ErrCapabilityMismatch, subject)
+	}
+	return nil
+}
+
 // ResponseStates returns the store that maps Responses API state to the upstream holding it.
 func (r *Router) ResponseStates() store.ResponseStateStore {
 	if r == nil || r.store == nil {
 		return nil
 	}
 	return r.store.ResponseStates
+}
+
+// EncryptedReasoning returns the store that remembers, for Chat Completions clients, the
+// encrypted reasoning behind a tool call a Responses API upstream made, or nil when the
+// router has no store.
+func (r *Router) EncryptedReasoning() store.ThoughtSignatureStore {
+	if r == nil || r.store == nil {
+		return nil
+	}
+	return r.store.EncryptedReasoning
+}
+
+// ThoughtSignatures returns the store that remembers the Gemini thought
+// signatures upstreams issued for tool calls, scoped per provider and virtual
+// key (issue #105), or nil when the router has no store.
+func (r *Router) ThoughtSignatures() store.ThoughtSignatureStore {
+	if r == nil || r.store == nil {
+		return nil
+	}
+	return r.store.ThoughtSignatures
 }
 
 // Store returns the runtime state store shared with the control plane.
@@ -351,19 +445,42 @@ func (r *Router) Snapshot() *Snapshot {
 	return r.snap.Load()
 }
 
-// SwapConfig validates, compiles, and atomically swaps in a new routing snapshot.
-// Note: SwapConfig updates the Router's routing snapshot only; the Catalog, proxy
-// transports, and admin HTTP mux continue using the config they were built with.
-func (r *Router) SwapConfig(cfg *config.Config) error {
+// PreparedConfig is a config validated and compiled for CommitConfig.
+type PreparedConfig struct{ snap *Snapshot }
+
+// Config returns the config it was prepared from.
+func (p *PreparedConfig) Config() *config.Config { return p.snap.Cfg }
+
+// PrepareConfig validates and compiles a config without putting it into force.
+func (r *Router) PrepareConfig(cfg *config.Config) (*PreparedConfig, error) {
 	if err := config.Validate(cfg); err != nil {
-		return err
+		return nil, err
 	}
-	prev := r.snap.Load()
-	next, err := compileSnapshot(cfg, prev.Version+1)
+	snap, err := compileSnapshot(cfg, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedConfig{snap: snap}, nil
+}
+
+// CommitConfig atomically swaps in a prepared config as the given version, which the control
+// plane assigns. It cannot fail.
+// Note: it updates the Router's routing snapshot only; the Catalog, proxy
+// transports, and admin HTTP mux continue using the config they were built with.
+func (r *Router) CommitConfig(p *PreparedConfig, version uint64) {
+	next := *p.snap
+	next.Version = version
+	r.snap.Store(&next)
+}
+
+// SwapConfig prepares and commits a config in one go. For tests: in production the control
+// plane assigns the versions, and would not know about this one.
+func (r *Router) SwapConfig(cfg *config.Config) error {
+	p, err := r.PrepareConfig(cfg)
 	if err != nil {
 		return err
 	}
-	r.snap.Store(next)
+	r.CommitConfig(p, r.snap.Load().Version+1)
 	return nil
 }
 
@@ -532,7 +649,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		}
 		dec.sessionKey = sessKey
 		dec.sessionsActive = true
-		if pin, ok := r.sessions.Get(sessKey); ok {
+		if pin, ok := r.sessions.Get(ctx, sessKey); ok {
 			dec.sessionFloors = pin.Floors
 			if pinOK, reason := r.validateStickyPin(s, pin, req, localOnly); pinOK {
 				pCopy := pin
@@ -588,7 +705,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 			targetID = baseModel
 		} else if isKnownExposed {
 			targetID = baseModel
-		} else if s.Cfg.Routing.CatchAll != "" {
+		} else if s.Cfg.Routing.CatchAll != "" && !req.NoTopCatchAll {
 			targetID = s.Cfg.Routing.CatchAll
 			dec.UsedTopCatchAll = true
 		} else {
@@ -654,6 +771,11 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	// 6. Resolve target (real or virtual DAG) with visited-set and max_nesting_depth guard.
 	visited := make(map[string]bool)
 	plan, err := r.resolveTarget(ctx, s, targetID, req, dec, visited, 0, false, preferredPin, escalatedPin)
+	if errors.Is(err, ErrNoEligibleTarget) {
+		if unservable := r.responsesUnservableError(s, targetID, req, targetID == baseModel); unservable != nil {
+			return dec, unservable
+		}
+	}
 	if err != nil {
 		return dec, err
 	}
@@ -691,20 +813,28 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 // CommitSessionPin writes (or refreshes) the sticky session pin AFTER an upstream candidate
 // actually served the request, ensuring failed primaries never get pinned over the fallback
 // that actually holds the KV cache.
-func (r *Router) CommitSessionPin(dec *Decision, actualTargetID string) {
+//
+// Turns of one session can overlap. The floors they raised are merged (mergeFloors), so
+// that none is lost; the target and its class are those of the turn that commits last. If
+// that class is below the merged floor, the next turn does not follow the pin
+// (validateStickyPin).
+func (r *Router) CommitSessionPin(ctx context.Context, dec *Decision, actualTargetID string) {
 	if r == nil || r.sessions == nil || dec == nil || !dec.sessionsActive {
 		return
 	}
 	if actualTargetID == "" || len(dec.VirtualPath) == 0 {
 		return
 	}
-	r.sessions.Set(dec.sessionKey, SessionPin{
-		TargetID:       actualTargetID,
-		VirtualModelID: dec.chosenVM,
-		ClassName:      dec.ClassifierChoice,
-		ClassIndex:     dec.chosenClassIndex,
-		UpdatedAt:      time.Now(),
-		Floors:         dec.sessionFloors,
+	snap := r.snap.Load()
+	r.sessions.Update(ctx, dec.sessionKey, func(cur SessionPin, _ bool) SessionPin {
+		return SessionPin{
+			TargetID:       actualTargetID,
+			VirtualModelID: dec.chosenVM,
+			ClassName:      dec.ClassifierChoice,
+			ClassIndex:     dec.chosenClassIndex,
+			UpdatedAt:      time.Now(),
+			Floors:         snap.mergeFloors(cur.Floors, dec.sessionFloors),
+		}
 	})
 }
 
@@ -824,6 +954,9 @@ func (r *Router) validateStickyPin(s *Snapshot, pin SessionPin, req Request, loc
 	if err := r.checkTargetCapabilities(pin.TargetID, req.Capabilities); err != nil {
 		return false, "capability_escalation:" + err.Error()
 	}
+	if classBelowFloor(s.Cfg, s.VirtualModels[pin.VirtualModelID], pin.ClassName, pin.Floors[pin.VirtualModelID]) {
+		return false, "below_high_water_mark" // an overlapping turn reached a higher class
+	}
 	return true, ""
 }
 
@@ -878,8 +1011,8 @@ func (r *Router) resolveTarget(
 	}
 	// Fail-open capability check on real target unless it's a catch-all escape hatch.
 	if !isCatchAll {
-		if err := r.checkTargetCapabilitiesFor(dec, rt.CanonicalID, req.Capabilities); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrCapabilityMismatch, err)
+		if capErr := r.checkTargetCapabilitiesFor(dec, rt.CanonicalID, req.Capabilities); capErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrCapabilityMismatch, capErr)
 		}
 	}
 	return []PlanStep{{Target: &rt}}, nil
@@ -897,6 +1030,24 @@ func (r *Router) resolveComplex(
 	preferredPin *SessionPin,
 	escalatedPin *SessionPin,
 ) ([]PlanStep, error) {
+	// Endpoints without a prompt (embeddings, rerank) refuse complex virtual models
+	// here, before any classification, sticky fast-path or catch_all fallback: the
+	// classifier has no request content to work with, so a complex model is a
+	// configuration/caller mistake the operator should see, not silently reroute.
+	// The client is told the model's name only when it named the model itself;
+	// reached through a routing rule or nesting, it gets the same generic phrasing
+	// the dialect check uses, and the name goes to the log for the operator.
+	if req.RejectClassifierVMs {
+		baseModel, _, _ := config.ParseRequestedModel(req.RequestedModel)
+		if vmID == baseModel {
+			return nil, fmt.Errorf("%w: complex virtual model %q classifies a prompt, and this endpoint carries none; use a simple virtual model, an alias or a direct <provider>/<model> target", ErrClassifierUnsupported, vmID)
+		}
+		r.logger.Info("retrieval endpoint refused a complex virtual model",
+			"virtual_model", vmID,
+			"requested_model", req.RequestedModel)
+		return nil, fmt.Errorf("%w: the model this request is routed to needs an LLM classifier to read a prompt, and this endpoint carries none; it cannot be served here", ErrClassifierUnsupported)
+	}
+
 	hop := RouteHop{
 		VirtualModel:      vmID,
 		ResponseModelMode: vm.ResponseModelMode,
@@ -920,7 +1071,7 @@ func (r *Router) resolveComplex(
 			if cls.Name != preferredPin.ClassName {
 				continue
 			}
-			if ok, _ := r.classEligibleForClassification(s, cls, req, dec.LocalOnly, visited, depth+1, nil); ok {
+			if ok, _ := r.classEligibleForClassification(s, cls, req, dec.LocalOnly, visited, depth+1, dec); ok {
 				steps, err := r.resolveRouteSpec(ctx, s, cls.Route, req, dec, visited, depth+1, false, false, req.Dialect, preferredPin, escalatedPin)
 				if err == nil && len(steps) > 0 {
 					if promoted, matched := promotePinnedTarget(steps, preferredPin.TargetID); matched {
@@ -1126,10 +1277,10 @@ func (r *Router) classEligibleForClassification(
 		if visited[pruned.Target] || depth > s.Cfg.Server.MaxNestingDepth {
 			return false, "cycle_or_depth"
 		}
-		if r.virtualModelReachable(s, pruned.Target, nestedVM, req, localOnly, visited, depth) {
+		if r.virtualModelReachable(s, pruned.Target, nestedVM, req, localOnly, visited, depth, dec) {
 			return true, ""
 		}
-		if r.hasHealthyCapableFallback(s, pruned, req, localOnly) {
+		if r.hasHealthyCapableFallback(s, pruned, req, localOnly, dec) {
 			return true, ""
 		}
 		return false, "nested_unreachable"
@@ -1146,7 +1297,7 @@ func (r *Router) classEligibleForClassification(
 	if r.isTargetDialectCompatible(s, pruned.Target, req.Dialect, req.RequireNativeDialect) && r.isTargetAvailable(s, pruned.Target) {
 		return true, ""
 	}
-	if r.hasHealthyCapableFallback(s, pruned, req, localOnly) {
+	if r.hasHealthyCapableFallback(s, pruned, req, localOnly, dec) {
 		return true, ""
 	}
 	if !r.isTargetDialectCompatible(s, pruned.Target, req.Dialect, req.RequireNativeDialect) {
@@ -1163,6 +1314,7 @@ func (r *Router) virtualModelReachable(
 	localOnly bool,
 	visited map[string]bool,
 	depth int,
+	dec *Decision, // records capability rejections from the nested checks
 ) bool {
 	if visited[vmID] || depth > s.Cfg.Server.MaxNestingDepth {
 		return false
@@ -1178,7 +1330,7 @@ func (r *Router) virtualModelReachable(
 			}
 		}
 		for _, cls := range vm.Classes {
-			if ok, _ := r.classEligibleForClassification(s, cls, req, localOnly, visited, depth+1, nil); ok {
+			if ok, _ := r.classEligibleForClassification(s, cls, req, localOnly, visited, depth+1, dec); ok {
 				return true
 			}
 		}
@@ -1214,7 +1366,7 @@ func (r *Router) hasAnyAvailableTarget(s *Snapshot, pruned *prunedRoute, reqDial
 	return false
 }
 
-func (r *Router) hasHealthyCapableFallback(s *Snapshot, route *prunedRoute, req Request, localOnly bool) bool {
+func (r *Router) hasHealthyCapableFallback(s *Snapshot, route *prunedRoute, req Request, localOnly bool, dec *Decision) bool {
 	check := func(target string) bool {
 		if target == "" {
 			return false
@@ -1231,7 +1383,7 @@ func (r *Router) hasHealthyCapableFallback(s *Snapshot, route *prunedRoute, req 
 		if !r.isTargetAvailable(s, target) {
 			return false
 		}
-		if err := r.checkTargetCapabilities(target, req.Capabilities); err != nil {
+		if err := r.checkTargetCapabilitiesFor(dec, target, req.Capabilities); err != nil {
 			return false
 		}
 		return true

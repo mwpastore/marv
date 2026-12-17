@@ -41,7 +41,7 @@ Scope: gateway features only. Kong's service mesh, developer portal, event gatew
 | Caching | No | Yes: semantic cache; generic proxy-cache | Semantic: Enterprise; `proxy-cache` OSS |
 | Guardrails/PII/prompt guard | No | Yes | Regex Prompt Guard OSS; semantic, sanitizer, vendor guards Enterprise |
 | Local-only/data-locality | Yes: fail-closed `:local-only`, `force_local_only` ([privacy.md](../privacy.md)) | No built-in notion; approximate with routes and plugins (unverified) | n/a |
-| API translation | Yes: chat, responses, messages, streaming, tools | Yes: OpenAI-format to providers; native formats via `preserve` | OSS |
+| API translation | Yes: chat, messages, streaming, tools (`/v1/responses` requests are relayed, not translated) | Yes: OpenAI-format to providers; native formats via `preserve` | OSS |
 | Observability | Yes: Prometheus, OTLP, decision logs | Yes: Prometheus AI metrics, OTel, many loggers | OSS; dashboards Konnect |
 | Admin UI | Partial: read-only | Yes: Kong Manager (read/write) | OSS Manager; RBAC Enterprise |
 | Control plane/API | Partial: in-memory REST/MCP overrides | Yes: Admin API, decK, Konnect API | OSS / Konnect |
@@ -54,7 +54,7 @@ Scope: gateway features only. Kong's service mesh, developer portal, event gatew
 | `GET /v1/models` | Yes: one superset for OpenAI, Anthropic and TypeSafe SDKs, health annotations, `:local-only` variants, key-filtered ([model-list.md](../model-list.md)) | None found (unverified); the `ai-proxy` route types are chat, completions, preserve (and `llm/v1/responses` etc. in newer docs) | n/a |
 | Capability knowledge | Yes: discovery, offline embedded table, overrides, per-value provenance, fail-open ([capabilities.md](../capabilities.md)) | None found (unverified); no capability catalog or pruning in `kong/llm` | n/a |
 | Thinking/request-form translation | Yes: `thinking_levels` nearest-level mapping, `thinking_form`, `sampling_params`, `output_limit_field`, recorded as `thinking_mapping` | None found (unverified) | n/a |
-| Responses API | Yes: passthrough, translation to Chat/Messages, server-held state pinned to creating target and key ([responses-api.md](../responses-api.md)) | `llm/v1/responses` route type, incl. GET/DELETE on stored responses, per current docs; not in the OSS 3.9 schema; no state pinning found | Unverified, newer than OSS 3.9 (docs say 3.11) |
+| Responses API | Yes: its clients are relayed (never translated) to upstreams that serve it, chat clients translated to it for models declared `chat_completions: false`, server-held state pinned to creating target and key ([responses-api.md](../responses-api.md)) | `llm/v1/responses` route type, incl. GET/DELETE on stored responses, per current docs; not in the OSS 3.9 schema; no state pinning found | Unverified, newer than OSS 3.9 (docs say 3.11) |
 | `count_tokens` | Yes: upstream passthrough, local-estimate fallback | None found (unverified) | n/a |
 | Routing ergonomics | Yes: `routing.catch_all` for unknown models only, `response_model_mode`, `X-Marv-Model`/`-Route`/`-Request-ID` ([routing.md](../routing.md)) | Route-based; `X-Kong-Request-Id` exists in core, no AI routing headers or unknown-model catch-all found (unverified) | n/a |
 | Streaming resilience | Yes: client-disconnect cancels upstream, pre-first-byte fallback boundary, TTFT deadline | Timeouts and `failover_criteria` per target; TTFT recorded in AI logs; abort propagation and TTFT-based fallback not found (unverified) | Enterprise (AI Proxy Advanced) |

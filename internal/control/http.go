@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mwpastore/marv/internal/probe"
 )
 
 const maxAdminBodyBytes = 1 * 1024 * 1024 // 1 MiB cap for control-plane JSON payloads
@@ -98,11 +100,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 				DryRun:          body.DryRun,
 			}, "rest", extractClaimedActor(r))
 			if err != nil {
-				status := http.StatusBadRequest
-				if errors.Is(err, ErrVersionConflict) {
-					status = http.StatusConflict
-				}
-				writeErr(w, status, err.Error())
+				writeErr(w, mutationStatus(err), err.Error())
 				return
 			}
 			writeJSON(w, http.StatusOK, ent)
@@ -130,11 +128,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 				DryRun:          dryRun,
 			}, "rest", extractClaimedActor(r))
 			if err != nil {
-				status := http.StatusBadRequest
-				if errors.Is(err, ErrVersionConflict) {
-					status = http.StatusConflict
-				}
-				writeErr(w, status, err.Error())
+				writeErr(w, mutationStatus(err), err.Error())
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"target": target, "removed": removed})
@@ -148,16 +142,44 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 			}
 			st, err := m.UpdateRoute(r.Context(), req, "rest", extractClaimedActor(r))
 			if err != nil {
+				writeErr(w, mutationStatus(err), err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, st)
+		}))
+
+		mux.HandleFunc("POST /admin/v1/probe/{model...}", guard(true, func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Timeout string `json:"timeout"`
+			}
+			// The body is optional: every field has a default.
+			if err := decodeStrictJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+				writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+				return
+			}
+			timeout, err := ParseProbeTimeout(body.Timeout)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			res, err := m.ProbeCapabilities(r.Context(), r.PathValue("model"), timeout, "rest", extractClaimedActor(r))
+			if errors.Is(err, ErrProbeFailed) {
+				// The upstream could not be probed; the report says how far it got.
+				writeJSON(w, http.StatusBadGateway, res)
+				return
+			}
+			if err != nil {
 				status := http.StatusBadRequest
-				if errors.Is(err, ErrVersionConflict) {
+				switch {
+				case errors.Is(err, ErrProbeBusy):
 					status = http.StatusConflict
-				} else if errors.Is(err, ErrNotFound) {
+				case errors.Is(err, probe.ErrNotInCatalog):
 					status = http.StatusNotFound
 				}
 				writeErr(w, status, err.Error())
 				return
 			}
-			writeJSON(w, http.StatusOK, st)
+			writeJSON(w, http.StatusOK, res)
 		}))
 
 		mux.HandleFunc("POST /admin/v1/rollback", guard(true, func(w http.ResponseWriter, r *http.Request) {
@@ -168,11 +190,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 			}
 			st, err := m.Rollback(r.Context(), req, "rest", extractClaimedActor(r))
 			if err != nil {
-				status := http.StatusBadRequest
-				if errors.Is(err, ErrVersionConflict) {
-					status = http.StatusConflict
-				}
-				writeErr(w, status, err.Error())
+				writeErr(w, mutationStatus(err), err.Error())
 				return
 			}
 			writeJSON(w, http.StatusOK, st)
@@ -193,6 +211,21 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 			r = withClaimedActorContext(r, extractClaimedActor(r))
 			roMCPHandler.ServeHTTP(w, r)
 		}))
+	}
+}
+
+// mutationStatus maps a failed mutation to a status. 409 tells the caller to read the state
+// again and retry, which does not help when the state cannot be saved: that is 503.
+func mutationStatus(err error) int {
+	switch {
+	case errors.Is(err, ErrVersionConflict):
+		return http.StatusConflict
+	case errors.Is(err, ErrBackendUnavailable), errors.Is(err, ErrBackendOutcomeUnknown), errors.Is(err, ErrBackendConflict):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, ErrNotFound):
+		return http.StatusNotFound
+	default:
+		return http.StatusBadRequest
 	}
 }
 
