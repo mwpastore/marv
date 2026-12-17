@@ -79,6 +79,14 @@ multi-arch (**`linux/amd64,linux/arm64`**), cross-compiled natively by Go
 (catching regressions such as adding defaults to `ARG TARGETOS`/`TARGETARCH`,
 which would otherwise silently ship an amd64 binary in the arm64 image).
 
+**Version stamp:** the Dockerfile's `ARG VERSION` is linked in as
+`-X main.version=...`, which the dashboard banner and its state API report.
+`_container.yaml` passes the release tag on a release and `sha-<full sha>`
+otherwise, to the architecture check and the real build alike, so the binary
+checked is the one that ships and buildkitd's cache serves both. A bare
+`docker build` leaves it empty, and the binary reports `(devel)`: the build
+context has no `.git` for Go's build info to stamp from.
+
 Multi-line `run:` blocks inside container jobs must declare `shell: bash`:
 the ARC container-job default resolves to dash, which has no `pipefail`
 (observed live: `set: Illegal option -o pipefail`).
@@ -282,8 +290,5 @@ of `library/golang`'s tag list, and digest lookups succeed under that cap.
   check"); admin-update-only to match homelab.
 - The marv `RenovateJob` in mwpastore/homelab, so `renovate.json` actually gets
   read (see Dependency updates).
-- A `version` var in `cmd/marv` + Dockerfile `ARG APP_VERSION` ldflags stamp
-  so the binary can self-report its build — until then `_container.yaml`
-  passes no build-args.
 - golangci-lint if `vet`'s subset starts missing things.
 - Agentic workflows (issue-triage / pr-review style) when the kit is ported.
