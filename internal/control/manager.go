@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,11 +14,6 @@ import (
 	"github.com/mwpastore/marv/internal/router"
 	"github.com/mwpastore/marv/internal/store"
 	"github.com/mwpastore/marv/internal/telemetry"
-)
-
-const (
-	maxHistoryEntries = 50
-	maxAuditEntries   = 500
 )
 
 var (
@@ -30,19 +26,9 @@ var (
 // the router's store.OverrideStore; the alias keeps this package's existing name.
 type RouteOverride = store.RouteOverride
 
-// AuditEntry logs every runtime control-plane mutation.
-// Actor identifies the authenticated control-plane surface ("rest", "mcp", "system").
-// ClaimedActor records any caller-asserted X-Marv-Actor header value — it is a
-// caller claim for attribution among trusted admin-key holders, NOT a verified identity.
-type AuditEntry struct {
-	Timestamp    time.Time `json:"timestamp"`
-	Version      uint64    `json:"version"`
-	Actor        string    `json:"actor"`
-	ClaimedActor string    `json:"claimed_actor,omitempty"`
-	Action       string    `json:"action"`
-	Detail       string    `json:"detail"`
-	DryRun       bool      `json:"dry_run,omitempty"`
-}
+// AuditEntry is one line of the control-plane audit log; the alias keeps this package's
+// existing name.
+type AuditEntry = store.AuditEntry
 
 // StateSnapshot summarizes live routing & control-plane state.
 type StateSnapshot struct {
@@ -53,17 +39,14 @@ type StateSnapshot struct {
 	Overrides      []RouteOverride        `json:"overrides"`
 }
 
-type versionRecord struct {
-	version   uint64
-	overrides map[string]RouteOverride
-}
-
 // Manager coordinates atomic, validated, versioned in-memory routing mutations.
 // Provider URLs, API keys, `local` flags, and `:local-only` rules are strictly immutable here.
-// Upstream catalog verification I/O is always performed outside Manager.mu so State()
-// and Drain() never block behind a slow or hanging provider.
+// Upstream catalog verification I/O is always performed outside its locks so State()
+// and Drain() never block behind a slow or hanging provider. Every mutation commits
+// through commitLocked (see commit.go).
 type Manager struct {
-	mu        sync.Mutex
+	persistMu sync.Mutex // serialises mutations; taken before mu, and held while a change is saved
+	mu        sync.Mutex // guards the fields below; never held across I/O
 	baseCfg   *config.Config
 	router    *router.Router
 	catalog   *catalog.Catalog
@@ -71,11 +54,22 @@ type Manager struct {
 	logger    *slog.Logger
 	now       func() time.Time
 
-	version     uint64
-	overrides   store.OverrideStore // key: vmID + "#" + className; read and replaced only under mu
-	history     []versionRecord
-	audit       []AuditEntry
-	expiryTimer *time.Timer
+	// backend persists every change, or is nil: then state is in memory only. Nothing sets it
+	// yet but tests, with one that is empty: loading what is stored comes first.
+	backend      store.ControlBackend
+	writeTimeout time.Duration
+	savedVersion uint64 // what backend holds; written only under both locks
+
+	version   uint64              // the one authority; a router snapshot has the version it was published at
+	overrides store.OverrideStore // key: vmID + "#" + className; read and replaced only under mu
+	history   []store.VersionRecord
+	audit     []AuditEntry
+
+	expiryTimer   *time.Timer
+	expiryBlocked bool // expired overrides are still in force (see expireLocked)
+	expiryUnsaved bool // expired overrides were taken out of force, but not committed
+	saveTimer     *time.Timer
+	saveRetry     time.Duration
 
 	probing sync.Mutex // held for the length of a capability probe; never acquired while holding mu
 }
@@ -87,17 +81,16 @@ func NewManager(baseCfg *config.Config, rt *router.Router, cat *catalog.Catalog,
 	cloned := baseCfg.Clone()
 	v := rt.Snapshot().Version
 	return &Manager{
-		baseCfg:   cloned,
-		router:    rt,
-		catalog:   cat,
-		telemetry: tel,
-		logger:    slog.Default(),
-		now:       time.Now,
-		version:   v,
-		overrides: rt.Store().Overrides,
-		history: []versionRecord{
-			{version: v, overrides: make(map[string]RouteOverride)},
-		},
+		baseCfg:      cloned,
+		router:       rt,
+		catalog:      cat,
+		telemetry:    tel,
+		logger:       slog.Default(),
+		now:          time.Now,
+		writeTimeout: defaultWriteTimeout,
+		version:      v,
+		overrides:    rt.Store().Overrides,
+		history:      []store.VersionRecord{{Version: v, Overrides: make(map[string]RouteOverride)}},
 	}, nil
 }
 
@@ -111,11 +104,10 @@ func (m *Manager) SetLogger(l *slog.Logger) {
 	m.mu.Unlock()
 }
 
-// State returns current live routing state, purging any expired TTL route overrides first.
+// State returns current live routing state. It changes nothing and waits for no I/O.
 func (m *Manager) State() StateSnapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.purgeExpiredOverridesLocked()
 	return m.stateLocked()
 }
 
@@ -180,43 +172,36 @@ func (m *Manager) Drain(ctx context.Context, req DrainRequest, actor, claimedAct
 	if req.TTL < 0 {
 		return router.DrainEntry{}, StateSnapshot{}, fmt.Errorf("ttl must not be negative (got %s)", req.TTL)
 	}
-	// Validate target (and perform any needed catalog probe) OUTSIDE m.mu!
+	// Validate target (and perform any needed catalog probe) outside both locks!
 	if err := m.validateDrainTarget(ctx, req.Target); err != nil {
 		return router.DrainEntry{}, StateSnapshot{}, err
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.purgeExpiredOverridesLocked()
-
-	if req.ExpectedVersion != 0 && req.ExpectedVersion != m.version {
-		return router.DrainEntry{}, StateSnapshot{}, fmt.Errorf("%w: current=%d expected=%d", ErrVersionConflict, m.version, req.ExpectedVersion)
+	if err := m.begin(ctx, req.ExpectedVersion); err != nil {
+		return router.DrainEntry{}, StateSnapshot{}, err
 	}
+	defer m.end()
 
 	ttl := req.TTL
 	if ttl == 0 && m.baseCfg.ControlPlane.DefaultOverrideTTL.Duration > 0 {
 		ttl = m.baseCfg.ControlPlane.DefaultOverrideTTL.Duration
 	}
+	ent := router.DrainEntry{Target: req.Target, Reason: req.Reason, CreatedAt: m.now()}
+	if ttl > 0 {
+		ent.ExpiresAt = ent.CreatedAt.Add(ttl)
+	}
+	detail := fmt.Sprintf("target=%s ttl=%s reason=%q", req.Target, ttl, req.Reason)
 
 	if req.DryRun {
-		preview := router.DrainEntry{
-			Target:    req.Target,
-			Reason:    req.Reason,
-			CreatedAt: m.now(),
-		}
-		if ttl > 0 {
-			preview.ExpiresAt = preview.CreatedAt.Add(ttl)
-		}
-		m.appendAuditLocked(actor, claimedActor, "drain_target", fmt.Sprintf("target=%s ttl=%s reason=%q (dry-run valid)", req.Target, ttl, req.Reason), true)
-		return preview, m.stateLocked(), nil
+		m.noteLocked(actor, claimedActor, "drain_target", detail+" (dry-run valid)", true)
+		return ent, m.stateLocked(), nil
 	}
-
-	ent := m.router.Breaker().Drain(req.Target, ttl, req.Reason)
-	m.version++
-	// Record this version in rollback history so rollback {to_version: N} works on every version.
-	m.recordHistoryLocked(m.overrides.Load())
-	m.appendAuditLocked(actor, claimedActor, "drain_target", fmt.Sprintf("target=%s ttl=%s reason=%q", req.Target, ttl, req.Reason), false)
+	if err := m.commitLocked(ctx, change{
+		actor: actor, claimedActor: claimedActor, action: "drain_target", detail: detail,
+		drainSave: &ent,
+	}); err != nil {
+		return router.DrainEntry{}, StateSnapshot{}, err
+	}
 	return ent, m.stateLocked(), nil
 }
 
@@ -226,28 +211,33 @@ func (m *Manager) UndrainTarget(target, actor string) bool {
 }
 
 // Undrain removes a drain entry with optional expected_version CAS and dry_run support.
-func (m *Manager) Undrain(_ context.Context, req DrainRequest, actor, claimedActor string) (bool, StateSnapshot, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if req.ExpectedVersion != 0 && req.ExpectedVersion != m.version {
-		return false, StateSnapshot{}, fmt.Errorf("%w: current=%d expected=%d", ErrVersionConflict, m.version, req.ExpectedVersion)
+func (m *Manager) Undrain(ctx context.Context, req DrainRequest, actor, claimedActor string) (bool, StateSnapshot, error) {
+	if err := m.begin(ctx, req.ExpectedVersion); err != nil {
+		return false, StateSnapshot{}, err
 	}
+	defer m.end()
+
 	if req.Target == "" {
 		return false, StateSnapshot{}, fmt.Errorf("target is required")
 	}
 	if req.DryRun {
-		m.appendAuditLocked(actor, claimedActor, "undrain_target", fmt.Sprintf("target=%s (dry-run)", req.Target), true)
+		m.noteLocked(actor, claimedActor, "undrain_target", fmt.Sprintf("target=%s (dry-run)", req.Target), true)
 		return false, m.stateLocked(), nil
 	}
 
-	removed := m.router.Breaker().Undrain(req.Target)
-	if removed {
-		m.version++
-		m.recordHistoryLocked(m.overrides.Load())
+	drained := slices.ContainsFunc(m.router.Breaker().ListDrains(), func(d router.DrainEntry) bool { return d.Target == req.Target })
+	detail := fmt.Sprintf("target=%s removed=%v", req.Target, drained)
+	if !drained {
+		m.noteLocked(actor, claimedActor, "undrain_target", detail, false)
+		return false, m.stateLocked(), nil
 	}
-	m.appendAuditLocked(actor, claimedActor, "undrain_target", fmt.Sprintf("target=%s removed=%v", req.Target, removed), false)
-	return removed, m.stateLocked(), nil
+	if err := m.commitLocked(ctx, change{
+		actor: actor, claimedActor: claimedActor, action: "undrain_target", detail: detail,
+		drainRemove: []string{req.Target},
+	}); err != nil {
+		return false, StateSnapshot{}, err
+	}
+	return true, m.stateLocked(), nil
 }
 
 // UpdateRouteRequest specifies an atomic, validated live mutation to a virtual model route.
@@ -292,91 +282,62 @@ func (m *Manager) UpdateRoute(ctx context.Context, req UpdateRouteRequest, actor
 		return StateSnapshot{}, fmt.Errorf("at least one of target, fallbacks, local_fallback, or clear_override must be provided")
 	}
 
-	// Phase 1 (brief lock, zero I/O): validate CAS, build candidate overrides & static DAG check.
-	m.mu.Lock()
-	m.purgeExpiredOverridesLocked()
-	if req.ExpectedVersion != 0 && req.ExpectedVersion != m.version {
-		cur := m.version
-		m.mu.Unlock()
-		return StateSnapshot{}, fmt.Errorf("%w: current=%d expected=%d", ErrVersionConflict, cur, req.ExpectedVersion)
+	// check builds the next set from the current one and compiles it.
+	check := func() (map[string]RouteOverride, string, *router.PreparedConfig, error) {
+		next, key := m.computeNextOverridesLocked(req, ttl)
+		prepared, err := m.prepare(next)
+		return next, key, prepared, err
 	}
-	preVer := m.version
-	nextOverrides, ovKey, err := m.computeNextOverridesLocked(req, ttl)
-	if err != nil {
-		m.mu.Unlock()
+
+	// Phase 1 (no upstream I/O): validate CAS, build candidate overrides & static DAG check.
+	if err := m.begin(ctx, req.ExpectedVersion); err != nil {
 		return StateSnapshot{}, err
 	}
-	candidateCfg, err := m.buildEffectiveConfigLocked(nextOverrides)
+	next, key, prepared, err := check()
+	m.end()
 	if err != nil {
-		m.mu.Unlock()
 		return StateSnapshot{}, err
 	}
-	if err := config.Validate(candidateCfg); err != nil {
-		m.mu.Unlock()
-		return StateSnapshot{}, fmt.Errorf("validation failed: %w", err)
-	}
-	ovToVerify := nextOverrides[ovKey]
-	m.mu.Unlock()
 
 	// Phase 2 (UNLOCKED): verify newly targeted real models against catalog / upstream /v1/models
-	// honoring caller ctx cancellation so State() and Drain() never block on slow upstreams!
+	// honoring caller ctx cancellation so no other mutation ever blocks on slow upstreams!
 	if !req.ClearOverride && m.catalog != nil {
-		if err := m.verifyRouteTargets(ctx, candidateCfg, ovToVerify); err != nil {
+		if err := m.verifyRouteTargets(ctx, prepared.Config(), next[key]); err != nil {
 			return StateSnapshot{}, fmt.Errorf("catalog target verification failed: %w", err)
 		}
 	}
 
-	// Phase 3 (brief lock, zero I/O): re-check version, apply purely in-memory catalog & router swap!
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if req.DryRun {
-		m.appendAuditLocked(actor, claimedActor, "update_route", fmt.Sprintf("vm=%s class=%s target=%s clear=%v (dry-run valid)", req.VirtualModel, req.ClassName, req.Target, req.ClearOverride), true)
-		return m.stateLocked(), nil
+	// Phase 3: check again, since another write may have landed in the meantime, and commit.
+	if err := m.begin(ctx, req.ExpectedVersion); err != nil {
+		return StateSnapshot{}, err
 	}
-
-	if req.ExpectedVersion != 0 && req.ExpectedVersion != m.version {
-		return StateSnapshot{}, fmt.Errorf("%w: current=%d expected=%d", ErrVersionConflict, m.version, req.ExpectedVersion)
-	}
-	if m.version != preVer {
-		// Another control-plane write landed while we performed unlocked target verification.
-		// Recompute overrides against the latest state and re-validate cleanly.
-		nextOverrides, _, err = m.computeNextOverridesLocked(req, ttl)
-		if err != nil {
-			return StateSnapshot{}, err
-		}
-		candidateCfg, err = m.buildEffectiveConfigLocked(nextOverrides)
-		if err != nil {
-			return StateSnapshot{}, err
-		}
-		if err := config.Validate(candidateCfg); err != nil {
-			return StateSnapshot{}, fmt.Errorf("validation failed: %w", err)
-		}
-	}
-
-	// Apply purely in-memory catalog update BEFORE swapping router snapshot (zero HTTP under lock, zero 503 window).
-	if m.catalog != nil {
-		m.catalog.ApplyConfig(candidateCfg)
-	}
-	if err := m.router.SwapConfig(candidateCfg); err != nil {
+	defer m.end()
+	next, _, prepared, err = check()
+	if err != nil {
 		return StateSnapshot{}, err
 	}
 
-	m.bumpVersionFromRouterLocked()
-	m.overrides.Replace(nextOverrides)
-	m.recordHistoryLocked(nextOverrides)
-	m.scheduleExpiryLocked()
-	m.appendAuditLocked(actor, claimedActor, "update_route", fmt.Sprintf("vm=%s class=%s target=%s fallbacks=%d clear=%v", req.VirtualModel, req.ClassName, req.Target, len(req.Fallbacks), req.ClearOverride), false)
+	if req.DryRun {
+		m.noteLocked(actor, claimedActor, "update_route", fmt.Sprintf("vm=%s class=%s target=%s clear=%v (dry-run valid)", req.VirtualModel, req.ClassName, req.Target, req.ClearOverride), true)
+		return m.stateLocked(), nil
+	}
+	if err := m.commitLocked(ctx, change{
+		actor: actor, claimedActor: claimedActor, action: "update_route",
+		detail:    fmt.Sprintf("vm=%s class=%s target=%s fallbacks=%d clear=%v", req.VirtualModel, req.ClassName, req.Target, len(req.Fallbacks), req.ClearOverride),
+		overrides: next, prepared: prepared,
+	}); err != nil {
+		return StateSnapshot{}, err
+	}
 	return m.stateLocked(), nil
 }
 
-func (m *Manager) computeNextOverridesLocked(req UpdateRouteRequest, ttl time.Duration) (map[string]RouteOverride, string, error) {
+func (m *Manager) computeNextOverridesLocked(req UpdateRouteRequest, ttl time.Duration) (map[string]RouteOverride, string) {
 	nextOverrides := cloneOverrides(m.overrides.Load())
 	key := req.VirtualModel + "#" + req.ClassName
 
 	if req.ClearOverride {
 		delete(nextOverrides, key)
-		return nextOverrides, key, nil
+		return nextOverrides, key
 	}
 
 	ov := nextOverrides[key]
@@ -401,7 +362,7 @@ func (m *Manager) computeNextOverridesLocked(req UpdateRouteRequest, ttl time.Du
 		ov.ExpiresAt = time.Time{}
 	}
 	nextOverrides[key] = ov
-	return nextOverrides, key, nil
+	return nextOverrides, key
 }
 
 func (m *Manager) verifyRouteTargets(ctx context.Context, cfg *config.Config, ov RouteOverride) error {
@@ -446,15 +407,12 @@ type RollbackRequest struct {
 }
 
 // Rollback reverts live routing overrides to a prior version or explicitly resets to startup config.
-func (m *Manager) Rollback(_ context.Context, req RollbackRequest, actor, claimedActor string) (StateSnapshot, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.purgeExpiredOverridesLocked()
-
-	if req.ExpectedVersion != 0 && req.ExpectedVersion != m.version {
-		return StateSnapshot{}, fmt.Errorf("%w: current=%d expected=%d", ErrVersionConflict, m.version, req.ExpectedVersion)
+func (m *Manager) Rollback(ctx context.Context, req RollbackRequest, actor, claimedActor string) (StateSnapshot, error) {
+	if err := m.begin(ctx, req.ExpectedVersion); err != nil {
+		return StateSnapshot{}, err
 	}
+	defer m.end()
+
 	if req.ResetToStartup && req.ToVersion > 0 {
 		return StateSnapshot{}, fmt.Errorf("specify either reset_to_startup=true or to_version>0, not both")
 	}
@@ -468,8 +426,8 @@ func (m *Manager) Rollback(_ context.Context, req RollbackRequest, actor, claime
 	} else {
 		found := false
 		for _, h := range m.history {
-			if h.version == req.ToVersion {
-				targetOverrides = cloneOverrides(h.overrides)
+			if h.Version == req.ToVersion {
+				targetOverrides = unexpired(h.Overrides, m.now())
 				found = true
 				break
 			}
@@ -479,138 +437,34 @@ func (m *Manager) Rollback(_ context.Context, req RollbackRequest, actor, claime
 		}
 	}
 
-	candidateCfg, err := m.buildEffectiveConfigLocked(targetOverrides)
+	prepared, err := m.prepare(targetOverrides)
 	if err != nil {
-		return StateSnapshot{}, err
-	}
-	if err := config.Validate(candidateCfg); err != nil {
-		return StateSnapshot{}, fmt.Errorf("rollback validation failed: %w", err)
+		return StateSnapshot{}, fmt.Errorf("rollback: %w", err)
 	}
 
+	detail := fmt.Sprintf("to_version=%d reset=%v clear_drains=%v", req.ToVersion, req.ResetToStartup, req.ClearDrains)
 	if req.DryRun {
-		m.appendAuditLocked(actor, claimedActor, "rollback", fmt.Sprintf("to_version=%d reset=%v clear_drains=%v (dry-run valid)", req.ToVersion, req.ResetToStartup, req.ClearDrains), true)
+		m.noteLocked(actor, claimedActor, "rollback", detail+" (dry-run valid)", true)
 		return m.stateLocked(), nil
 	}
 
-	if m.catalog != nil {
-		m.catalog.ApplyConfig(candidateCfg)
+	c := change{
+		actor: actor, claimedActor: claimedActor, action: "rollback",
+		detail:    fmt.Sprintf("%s -> new_version=%d", detail, m.version+1),
+		overrides: targetOverrides, prepared: prepared,
 	}
-	if err := m.router.SwapConfig(candidateCfg); err != nil {
-		return StateSnapshot{}, err
-	}
-
 	if req.ClearDrains {
 		for _, d := range m.router.Breaker().ListDrains() {
-			m.router.Breaker().Undrain(d.Target)
+			c.drainRemove = append(c.drainRemove, d.Target)
 		}
 	}
-
-	m.bumpVersionFromRouterLocked()
-	m.overrides.Replace(targetOverrides)
-	m.recordHistoryLocked(targetOverrides)
-	m.scheduleExpiryLocked()
-	m.appendAuditLocked(actor, claimedActor, "rollback", fmt.Sprintf("to_version=%d reset=%v clear_drains=%v -> new_version=%d", req.ToVersion, req.ResetToStartup, req.ClearDrains, m.version), false)
+	if err := m.commitLocked(ctx, c); err != nil {
+		return StateSnapshot{}, err
+	}
 	return m.stateLocked(), nil
 }
 
-func (m *Manager) bumpVersionFromRouterLocked() {
-	rv := m.router.Snapshot().Version
-	if rv > m.version {
-		m.version = rv
-	} else {
-		m.version++
-	}
-}
-
-func (m *Manager) recordHistoryLocked(overrides map[string]RouteOverride) {
-	m.history = append(m.history, versionRecord{
-		version:   m.version,
-		overrides: cloneOverrides(overrides),
-	})
-	if len(m.history) > maxHistoryEntries {
-		m.history = m.history[len(m.history)-maxHistoryEntries:]
-	}
-}
-
-// purgeExpiredOverridesLocked atomically reverts expired TTL route overrides, only
-// mutating m.overrides AFTER building, validating, and swapping the replacement config.
-func (m *Manager) purgeExpiredOverridesLocked() {
-	now := m.now()
-	current := m.overrides.Load()
-	expired := false
-	for _, ov := range current {
-		if !ov.ExpiresAt.IsZero() && !now.Before(ov.ExpiresAt) {
-			expired = true
-			break
-		}
-	}
-	if !expired {
-		return
-	}
-
-	pruned := cloneOverrides(current)
-	for k, ov := range pruned {
-		if !ov.ExpiresAt.IsZero() && !now.Before(ov.ExpiresAt) {
-			delete(pruned, k)
-		}
-	}
-
-	candidateCfg, err := m.buildEffectiveConfigLocked(pruned)
-	if err != nil {
-		if m.logger != nil {
-			m.logger.Warn("failed to build config while expiring route overrides", "error", err)
-		}
-		return
-	}
-	if err := config.Validate(candidateCfg); err != nil {
-		if m.logger != nil {
-			m.logger.Warn("failed to validate config while expiring route overrides", "error", err)
-		}
-		return
-	}
-	if m.catalog != nil {
-		m.catalog.ApplyConfig(candidateCfg)
-	}
-	if err := m.router.SwapConfig(candidateCfg); err != nil {
-		if m.logger != nil {
-			m.logger.Warn("failed to swap router config while expiring route overrides", "error", err)
-		}
-		return
-	}
-
-	m.overrides.Replace(pruned)
-	m.bumpVersionFromRouterLocked()
-	m.recordHistoryLocked(m.overrides.Load())
-	m.appendAuditLocked("system", "", "override_expired", fmt.Sprintf("reverted expired route override(s) -> version=%d", m.version), false)
-	m.scheduleExpiryLocked()
-}
-
-func (m *Manager) scheduleExpiryLocked() {
-	if m.expiryTimer != nil {
-		m.expiryTimer.Stop()
-		m.expiryTimer = nil
-	}
-	var earliest time.Time
-	for _, ov := range m.overrides.Load() {
-		if !ov.ExpiresAt.IsZero() && (earliest.IsZero() || ov.ExpiresAt.Before(earliest)) {
-			earliest = ov.ExpiresAt
-		}
-	}
-	if earliest.IsZero() {
-		return
-	}
-	delay := earliest.Sub(m.now())
-	if delay < time.Millisecond {
-		delay = time.Millisecond
-	}
-	m.expiryTimer = time.AfterFunc(delay, func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		m.purgeExpiredOverridesLocked()
-	})
-}
-
-func (m *Manager) buildEffectiveConfigLocked(overrides map[string]RouteOverride) (*config.Config, error) {
+func (m *Manager) buildEffectiveConfig(overrides map[string]RouteOverride) (*config.Config, error) {
 	cfg := m.baseCfg.Clone()
 
 	for _, ov := range overrides {
@@ -663,7 +517,11 @@ func (m *Manager) buildEffectiveConfigLocked(overrides map[string]RouteOverride)
 func (m *Manager) stateLocked() StateSnapshot {
 	current := m.overrides.Load()
 	ov := make([]RouteOverride, 0, len(current))
+	now := m.now()
 	for _, o := range current {
+		if expired(o, now) && !m.expiryBlocked {
+			continue // the timer is about to remove it
+		}
 		ov = append(ov, o)
 	}
 	sessions := 0
@@ -677,48 +535,4 @@ func (m *Manager) stateLocked() StateSnapshot {
 		Breakers:       m.router.Breaker().Snapshot(),
 		Overrides:      ov,
 	}
-}
-
-func (m *Manager) appendAuditLocked(actor, claimedActor, action, detail string, dryRun bool) {
-	if actor == "" {
-		actor = "admin"
-	}
-	entry := AuditEntry{
-		Timestamp:    m.now().UTC(),
-		Version:      m.version,
-		Actor:        actor,
-		ClaimedActor: claimedActor,
-		Action:       action,
-		Detail:       detail,
-		DryRun:       dryRun,
-	}
-	m.audit = append(m.audit, entry)
-	if len(m.audit) > maxAuditEntries {
-		m.audit = m.audit[len(m.audit)-maxAuditEntries:]
-	}
-	if m.logger != nil {
-		m.logger.Info("control_audit",
-			"version", entry.Version,
-			"actor", entry.Actor,
-			"claimed_actor", entry.ClaimedActor,
-			"action", entry.Action,
-			"detail", entry.Detail,
-			"dry_run", entry.DryRun,
-		)
-	}
-}
-
-func cloneOverrides(in map[string]RouteOverride) map[string]RouteOverride {
-	out := make(map[string]RouteOverride, len(in))
-	for k, v := range in {
-		if v.Fallbacks != nil {
-			v.Fallbacks = append([]config.FallbackTarget(nil), v.Fallbacks...)
-		}
-		if v.LocalFallback != nil {
-			lf := *v.LocalFallback
-			v.LocalFallback = &lf
-		}
-		out[k] = v
-	}
-	return out
 }

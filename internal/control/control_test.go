@@ -289,6 +289,7 @@ func TestControlPlaneOverrideMergeClearLocalFallbackAndTTL(t *testing.T) {
 	}
 	now = now.Add(6 * time.Minute)
 	stAfterExpiry := mgr.State()
+	mgr.expire() // what the timer does at the deadline, which this clock does not reach
 	if len(stAfterExpiry.Overrides) != 0 {
 		t.Fatalf("expected TTL-bounded route override to expire and revert, got %+v", stAfterExpiry.Overrides)
 	}

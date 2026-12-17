@@ -260,6 +260,13 @@ func (cb *CircuitBreaker) Drain(target string, ttl time.Duration, reason string)
 	return ent
 }
 
+// InstallDrain puts a finished drain entry into force, with the times it carries.
+func (cb *CircuitBreaker) InstallDrain(ent DrainEntry) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	cb.drains.Put(ent)
+}
+
 // Undrain removes a drain entry.
 func (cb *CircuitBreaker) Undrain(target string) bool {
 	cb.mu.Lock()

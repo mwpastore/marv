@@ -204,6 +204,8 @@ Totals: 5 S, 6 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b 
 
 ## WI-08b. Durable commit path in the control plane (roadmap 15(a)). Size L (9 to 13 days; raised after the second review)
 
+**Status: first of two parts done.** Done: the prepare/commit split, the one commit function that saves before it applies (route updates, rollback, expiry, drains, undrains), the read-only `State()`, resolving ambiguous commits, `ErrBackendConflict` as 503, and the `ControlBackend` conformance suite with its reference backend. Left: loading at boot (versions, history, audit, overrides, drains) with dropping stale overrides, reconciling after a conflict, `AppendAudit`, `Prune`, and the metrics. Until then no control backend can be configured, and state is in memory only, as before.
+
 **Scope.** Restructure `internal/control/manager.go` so every durable mutation commits through one function, writes the backend without holding `m.mu`, and cannot leave memory and the backend disagreeing. Design in [design/store-interfaces.md](design/store-interfaces.md), sections 4 and 5. Behaviour with the memory backend is unchanged, apart from `State()` no longer mutating.
 
 **Acceptance criteria**

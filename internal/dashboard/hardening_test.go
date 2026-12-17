@@ -1082,7 +1082,7 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("buildState purges expired control override before reading router snapshot", func(t *testing.T) {
+	t.Run("buildState shows an expired override in neither the list nor the route", func(t *testing.T) {
 		fx := setupDash(t, nil, testDashCfg())
 		st0 := fx.mgr.State()
 		if _, err := fx.mgr.UpdateRoute(context.Background(), control.UpdateRouteRequest{
@@ -1094,11 +1094,11 @@ func TestDashboardSnapshotEdgeCases(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 		s := fx.dash.buildState()
 		if len(s.Health.Overrides) != 0 {
-			t.Fatalf("expected expired override purged, got %+v", s.Health.Overrides)
+			t.Fatalf("expected expired override not listed, got %+v", s.Health.Overrides)
 		}
 		vm := findVM(t, s, "virtual/fast")
 		if vm.Route.Overridden || vm.Route.Target != "vllm[iapetus]/qwen3.8-7b" {
-			t.Fatalf("expected router snapshot to reflect reverted route after purge, got %+v", vm.Route)
+			t.Fatalf("expected router snapshot to reflect reverted route after expiry, got %+v", vm.Route)
 		}
 	})
 }
