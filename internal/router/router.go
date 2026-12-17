@@ -445,19 +445,42 @@ func (r *Router) Snapshot() *Snapshot {
 	return r.snap.Load()
 }
 
-// SwapConfig validates, compiles, and atomically swaps in a new routing snapshot.
-// Note: SwapConfig updates the Router's routing snapshot only; the Catalog, proxy
-// transports, and admin HTTP mux continue using the config they were built with.
-func (r *Router) SwapConfig(cfg *config.Config) error {
+// PreparedConfig is a config validated and compiled for CommitConfig.
+type PreparedConfig struct{ snap *Snapshot }
+
+// Config returns the config it was prepared from.
+func (p *PreparedConfig) Config() *config.Config { return p.snap.Cfg }
+
+// PrepareConfig validates and compiles a config without putting it into force.
+func (r *Router) PrepareConfig(cfg *config.Config) (*PreparedConfig, error) {
 	if err := config.Validate(cfg); err != nil {
-		return err
+		return nil, err
 	}
-	prev := r.snap.Load()
-	next, err := compileSnapshot(cfg, prev.Version+1)
+	snap, err := compileSnapshot(cfg, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedConfig{snap: snap}, nil
+}
+
+// CommitConfig atomically swaps in a prepared config as the given version, which the control
+// plane assigns. It cannot fail.
+// Note: it updates the Router's routing snapshot only; the Catalog, proxy
+// transports, and admin HTTP mux continue using the config they were built with.
+func (r *Router) CommitConfig(p *PreparedConfig, version uint64) {
+	next := *p.snap
+	next.Version = version
+	r.snap.Store(&next)
+}
+
+// SwapConfig prepares and commits a config in one go. For tests: in production the control
+// plane assigns the versions, and would not know about this one.
+func (r *Router) SwapConfig(cfg *config.Config) error {
+	p, err := r.PrepareConfig(cfg)
 	if err != nil {
 		return err
 	}
-	r.snap.Store(next)
+	r.CommitConfig(p, r.snap.Load().Version+1)
 	return nil
 }
 

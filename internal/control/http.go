@@ -100,11 +100,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 				DryRun:          body.DryRun,
 			}, "rest", extractClaimedActor(r))
 			if err != nil {
-				status := http.StatusBadRequest
-				if errors.Is(err, ErrVersionConflict) {
-					status = http.StatusConflict
-				}
-				writeErr(w, status, err.Error())
+				writeErr(w, mutationStatus(err), err.Error())
 				return
 			}
 			writeJSON(w, http.StatusOK, ent)
@@ -132,11 +128,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 				DryRun:          dryRun,
 			}, "rest", extractClaimedActor(r))
 			if err != nil {
-				status := http.StatusBadRequest
-				if errors.Is(err, ErrVersionConflict) {
-					status = http.StatusConflict
-				}
-				writeErr(w, status, err.Error())
+				writeErr(w, mutationStatus(err), err.Error())
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"target": target, "removed": removed})
@@ -150,13 +142,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 			}
 			st, err := m.UpdateRoute(r.Context(), req, "rest", extractClaimedActor(r))
 			if err != nil {
-				status := http.StatusBadRequest
-				if errors.Is(err, ErrVersionConflict) {
-					status = http.StatusConflict
-				} else if errors.Is(err, ErrNotFound) {
-					status = http.StatusNotFound
-				}
-				writeErr(w, status, err.Error())
+				writeErr(w, mutationStatus(err), err.Error())
 				return
 			}
 			writeJSON(w, http.StatusOK, st)
@@ -204,11 +190,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 			}
 			st, err := m.Rollback(r.Context(), req, "rest", extractClaimedActor(r))
 			if err != nil {
-				status := http.StatusBadRequest
-				if errors.Is(err, ErrVersionConflict) {
-					status = http.StatusConflict
-				}
-				writeErr(w, status, err.Error())
+				writeErr(w, mutationStatus(err), err.Error())
 				return
 			}
 			writeJSON(w, http.StatusOK, st)
@@ -229,6 +211,21 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux, wrapAuth func(http.HandlerF
 			r = withClaimedActorContext(r, extractClaimedActor(r))
 			roMCPHandler.ServeHTTP(w, r)
 		}))
+	}
+}
+
+// mutationStatus maps a failed mutation to a status. 409 tells the caller to read the state
+// again and retry, which does not help when the state cannot be saved: that is 503.
+func mutationStatus(err error) int {
+	switch {
+	case errors.Is(err, ErrVersionConflict):
+		return http.StatusConflict
+	case errors.Is(err, ErrBackendUnavailable), errors.Is(err, ErrBackendOutcomeUnknown), errors.Is(err, ErrBackendConflict):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, ErrNotFound):
+		return http.StatusNotFound
+	default:
+		return http.StatusBadRequest
 	}
 }
 

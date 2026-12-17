@@ -6,8 +6,9 @@
 // v1 ships only the in-memory implementations here (spec §4: single replica,
 // state resets on restart). Memory serves every request; WithBackends adds a
 // durable copy of the sessions and the Responses API state behind it, whose
-// failures callers never see (docs/design/store-interfaces.md). No backend
-// exists yet outside storetest.
+// failures callers never see (docs/design/store-interfaces.md). The control plane
+// saves what it changes through a ControlBackend itself. No backend exists yet
+// outside storetest.
 //
 // This package is a leaf: it imports nothing from marv except internal/config,
 // so router and control can both depend on it without a cycle. The value types

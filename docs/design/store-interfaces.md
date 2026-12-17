@@ -1,6 +1,6 @@
 # Design: store interfaces for durable state (WI-08)
 
-**Status:** WI-08 is implemented (sections 3, 5 for sessions and response states, 6, and 7 except `InstallDrain` and the control plane); WI-08b and WI-09 are not. Covers WI-08 and prepares WI-09 (both in [work-items-now.md](../work-items-now.md)) (Postgres) and roadmap 15(c) (Valkey). Read from `internal/store` and its callers on 2026-12-05.
+**Status:** WI-08 is implemented (sections 3, 5 for sessions and response states, 6, and 7). The first half of WI-08b is too: the commit path of section 4 (A to D and F, and 4I except recovery from a conflict), with `ControlBackend`'s `Load`, `Commit` and `ReadVersion` and their conformance suite. Its second half (loading at boot, recovery from a conflict, `AppendAudit`, `Prune`, metrics) and WI-09 are not, and until then nothing sets a control backend but tests. Covers WI-08 and prepares WI-09 (both in [work-items-now.md](../work-items-now.md)) (Postgres) and roadmap 15(c) (Valkey). Read from `internal/store` and its callers on 2026-12-05.
 
 ## 1. What the code does today
 
@@ -66,7 +66,7 @@ type ResponseStateBackend interface { /* same shape, with ResponseStateEntry, pl
 type ControlBackend interface {
     Load(ctx context.Context) (ControlState, error)   // boot, before the listeners start
     Commit(ctx context.Context, c Commit) error        // atomic: one transaction in Postgres
-    ReadVersion(ctx context.Context) (uint64, error)   // cheap; used to resolve an ambiguous commit (4I)
+    ReadVersion(ctx context.Context) (version uint64, commitID string, err error) // cheap; used to resolve an ambiguous commit (4I)
     AppendAudit(ctx context.Context, e AuditEntry) error // entries that change no state; best effort
     Prune(ctx context.Context, p PruneSpec) error      // expired rows, old history, audit retention
 }
@@ -77,15 +77,15 @@ type ControlState struct {
     History   []VersionRecord           // most recent 50
     Audit     []AuditEntry              // most recent 500
 }
-type Commit struct {
-    ExpectedPersistedVersion uint64     // compare-and-set; ErrVersionConflict if the stored version differs
-    NewVersion               uint64
-    ConfigDigest             string    // reload only (4G); stored on the history row
-    Audit                    AuditEntry
-    History                  VersionRecord  // always recorded, including for drain changes
-    Overrides                *map[string]RouteOverride // non-nil when the override set changes
-    DrainSave                *DrainEntry
-    DrainRemove              []string
+type ControlCommit struct {
+    ID               string        // unique; tells whose commit of a version was stored (4I)
+    ExpectedVersion  uint64        // compare-and-set; ErrCommitConflict if the stored version differs (0 when empty)
+    ConfigDigest     string        // reload only (4G); stored on the history row; added by WI-02
+    Audit            AuditEntry
+    History          VersionRecord // the new version and the overrides in force; always recorded, including for drain changes
+    ReplaceOverrides bool          // History.Overrides becomes the stored set
+    DrainSave        *DrainEntry
+    DrainRemove      []string
 }
 ```
 
@@ -124,9 +124,9 @@ With a single replica, Postgres is the durable copy for overrides, drains, versi
 
 **Status:** decided, including the three choices at the end of this section.
 
-### What the code does today
+### What the code did before WI-08b
 
-Every override mutation follows one shape: compute the next set from `m.overrides`, build the effective config (`baseCfg` plus overrides), validate it, then `catalog.ApplyConfig`, `router.SwapConfig`, and finally `overrides.Replace` (in memory). Three paths do this: `UpdateRoute` (three phases; the middle one runs unlocked because it probes upstreams), `Rollback`, and the expiry purge. Boot applies no overrides today: `NewManager` only reads the router's snapshot version. The expiry purge is reached from a `time.AfterFunc` timer **and** from the start of `UpdateRoute`, `Drain`, `Rollback` and `State()`, all under `m.mu`.
+Every override mutation followed one shape: compute the next set from `m.overrides`, build the effective config (`baseCfg` plus overrides), validate it, then `catalog.ApplyConfig`, `router.SwapConfig`, and finally `overrides.Replace` (in memory). Three paths do this: `UpdateRoute` (three phases; the middle one runs unlocked because it probes upstreams), `Rollback`, and the expiry purge. Boot applies no overrides today: `NewManager` only reads the router's snapshot version. The expiry purge is reached from a `time.AfterFunc` timer **and** from the start of `UpdateRoute`, `Drain`, `Rollback` and `State()`, all under `m.mu`.
 
 ### Problems with writing the database inside that shape
 
@@ -212,13 +212,15 @@ A second independent review found that sections 4C, 4D and 4H.2 interact badly. 
 *Proposed:*
 - **A version exists only once it is committed.** Expiry applies in memory under `m.mu` alone: no `persistMu`, no I/O, and no change to `m.version`. A latest-wins persist loop then takes `persistMu`, re-reads the current in-memory state, and issues a normal `Commit` with `NewVersion = m.version + 1`, retrying with backoff until it succeeds; it does nothing if the state is already persisted (for example because another mutation wrote the pruned set first). Memory is applied immediately, so an expired override is never kept live; the version number simply follows the write.
 - **Every reload commits** (section 4G, step 4), so nothing bumps a version without a write.
-- **An ambiguous commit is resolved by reading back.** On a timeout or connection error after the request was sent, the Manager calls `ControlBackend.ReadVersion`: if the stored version equals `NewVersion` the commit happened and memory is applied; if it equals the previous version it did not and the error is returned; anything else is a conflict (below).
+- **An ambiguous commit is resolved by reading back.** On a timeout or connection error after the request was sent, the Manager calls `ControlBackend.ReadVersion`: if the stored version equals `NewVersion` the commit happened and memory is applied; if it equals the previous version it did not and the error is returned; anything else is a conflict (below). *As built:* every commit also has a unique ID, which `ReadVersion` returns with the version. Two instances can both try to write version N+1, and without the ID the one whose commit failed would take the other's for its own and report success. If `ReadVersion` fails too, the caller gets `ErrBackendOutcomeUnknown`, also a 503; should the commit have been stored after all, the next one is a conflict and recovers from it.
+- *As built:* a mutation that finds an expiry applied but not yet saved commits that first, as its own version with its own audit entry, instead of folding it into its own commit. So an `expected_version` from before the expiry still conflicts, as it did before.
+- *As built:* an expired override without which the config is invalid (it broke a routing cycle that a later override closed) stays in force and listed in `State()`, as before, until another change or expiry makes its removal possible.
 
 **2. Conflicts need recovery and the right error.** In a rolling-update overlap the old pod can commit a drain at version N+1 and acknowledge it, while the new pod loaded version N and never applies it; every later mutation on the new pod then conflicts, and `ErrVersionConflict` maps to HTTP 409 (`control/http.go:102,134,152,172`), which clients read as "refresh `expected_version` and retry", so they would retry forever against an unchanged `State()`.
 
 *Proposed:* a distinct `ErrBackendConflict`, returned as **HTTP 503** with a message saying another instance wrote to the same database. On it the Manager re-`Load`s the persisted state and reconciles memory: it applies the persisted overrides and drains through prepare and commit, adopts the persisted version, history and audit, and logs the event with `marv_control_conflicts_total`. The Helm chart sets `strategy: Recreate` for the single-replica deployment so two pods do not overlap in the first place (WI-09).
 
-**3. The dashboard's consistency (section 4D).** The dashboard calls `State()` before `Router.Snapshot()` so a purge has already updated the config it displays (`dashboard/snapshot.go`). With the change in point 1 the in-memory expiry runs from the timer under `m.mu` alone, so the gap between an override's deadline and its removal from routing is timer jitter, not a write timeout. `State()` still only filters expired entries from its view.
+**3. The dashboard's consistency (section 4D).** The dashboard called `State()` before `Router.Snapshot()` so that a purge had already updated the config it displays (`dashboard/snapshot.go`). With the change in point 1 the in-memory expiry runs from the timer under `m.mu` alone, so the gap between an override's deadline and its removal from routing is timer jitter, not a write timeout. `State()` still only filters expired entries from its view.
 
 **4. Smaller points.**
 - **Response-state back-fill.** `rememberResponsesState` back-fills the *previous* response's target with zero tokens (`proxy/responses_state.go:183-190`). If a backend read timed out or memory lacked the entry, that write could overwrite a correct durable row with a wrong one for 30 days. The back-fill uses `SetIfAbsent` (insert, do not overwrite); the primary write for the response just served stays an upsert.

@@ -33,6 +33,9 @@ func TestConformance(t *testing.T) {
 		})
 	})
 
+	t.Run("reference control backend", func(t *testing.T) {
+		storetest.ControlBackend(t, func(*testing.T) store.ControlBackend { return storetest.NewControlBackend() })
+	})
 	t.Run("reference session backend", func(t *testing.T) {
 		storetest.SessionBackend(t, func(_ *testing.T, ttl time.Duration) store.SessionBackend { return storetest.NewSessionBackend(ttl) })
 	})

@@ -64,7 +64,7 @@ func (m *Manager) ProbeCapabilities(ctx context.Context, model string, timeout t
 	}
 	// Audited before it runs: it spends tokens whether or not it finishes.
 	m.mu.Lock()
-	m.appendAuditLocked(actor, claimedActor, "probe_capabilities", model, false)
+	m.noteLocked(actor, claimedActor, "probe_capabilities", model, false)
 	m.mu.Unlock()
 
 	r := p.Probe(ctx, targets[0])
