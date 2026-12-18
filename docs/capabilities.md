@@ -145,7 +145,7 @@ Because unknown means "fail open", gaps cost you pruning accuracy, not correctne
 `marv probe` fills the manual-config-only gaps by asking the servers. It loads the config, runs one discovery sweep, then sends a few small real requests to each model, straight to its server on the provider's primary wire — OpenAI chat completions, or the Anthropic Messages API for a provider whose primary dialect is Anthropic (no routing) — and prints what each check saw, the changes it would make with what each newly prunes, and a `providers:` fragment to paste into the config.
 
 ```bash
-marv probe -config marv.yaml                         # every model on a llamacpp or vllm provider
+marv probe -config marv.yaml                         # every model on a llama.cpp or vllm provider
 marv probe -config marv.yaml 'vllm[yoshi]/qwen3.8-27b'   # named models, on any provider whose primary dialect is openai or anthropic
 marv probe -config marv.yaml -json                   # the full reports
 kubectl -n marv exec deploy/marv -- marv probe -config /etc/marv/marv.yaml   # in the pod, with its keys

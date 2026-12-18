@@ -60,13 +60,15 @@ func TestTypeSafeDialectCannotBeCombined(t *testing.T) {
 func TestProviderEngineValidation(t *testing.T) {
 	// Supported engines (including whitespace/case normalisation) and omitted engine.
 	for rawEngine, want := range map[string]string{
-		"":           "",
-		"llamacpp":   EngineLlamaCpp,
-		"vllm":       EngineVLLM,
-		" LlamaCpp ": EngineLlamaCpp,
-		"VLLM":       EngineVLLM,
-		"ollaya":     EngineOllaya,
-		" Ollaya ":   EngineOllaya,
+		"":            "",
+		"llamacpp":    EngineLlamaCpp, // legacy spelling normalizes to canonical
+		"llama.cpp":   EngineLlamaCpp,
+		"vllm":        EngineVLLM,
+		" LlamaCpp ":  EngineLlamaCpp,
+		" llama.cpp ": EngineLlamaCpp,
+		"VLLM":        EngineVLLM,
+		"ollaya":      EngineOllaya,
+		" Ollaya ":    EngineOllaya,
 	} {
 
 		line := ""

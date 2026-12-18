@@ -524,3 +524,28 @@ func TestYAMLRoundTrips(t *testing.T) {
 		t.Errorf("missing provenance comment:\n%s", buf.String())
 	}
 }
+
+// DefaultTarget must be true for both the canonical "llama.cpp" engine string
+// and the legacy "llamacpp" spelling, after a full config.Load.
+func TestDefaultTargetEngineSpellings(t *testing.T) {
+	for _, engine := range []string{"llama.cpp", "llamacpp", "LLAMA.CPP", " llamacpp "} {
+		raw := "version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  llamacpp[box]:\n    local: true\n    endpoint:\n      engine: " + engine + "\n      base_url: http://127.0.0.1:8080\n"
+		cfg, err := config.Load([]byte(raw), config.LoadOptions{})
+		if err != nil {
+			t.Fatalf("engine %q: load: %v", engine, err)
+		}
+		p := cfg.Providers["llamacpp[box]"]
+		if !DefaultTarget(p) {
+			t.Errorf("engine %q: DefaultTarget = false, want true", engine)
+		}
+	}
+	// A generic server without an engine is not a default target.
+	raw := "version: 2\nserver:\n  allow_anonymous: true\nproviders:\n  generic:\n    local: true\n    endpoint:\n      base_url: http://127.0.0.1:8080\n"
+	cfg, err := config.Load([]byte(raw), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if DefaultTarget(cfg.Providers["generic"]) {
+		t.Error("generic provider without engine: DefaultTarget = true, want false")
+	}
+}

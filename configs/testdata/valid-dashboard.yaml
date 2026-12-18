@@ -49,7 +49,7 @@ providers:
 
   "llamacpp[yoshi]":
     endpoint:
-      engine: llamacpp
+      engine: llama.cpp
       dialects: [openai]
       base_url: http://yoshi.lab.home.arpa:8095
     local: true

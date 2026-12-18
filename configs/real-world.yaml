@@ -74,7 +74,7 @@ providers:
     local: true
     discover: true
     endpoint:
-      engine: llamacpp
+      engine: llama.cpp
       # Strata (a llama.cpp fork) serves POST /v1/messages on the same host:port as its OpenAI API (0.2.x docs).
       dialects: [openai, anthropic]
       base_url: "http://yoshi.lab.home.arpa:8095"
@@ -128,7 +128,7 @@ providers:
     local: true
     discover: true
     endpoint:
-      engine: llamacpp
+      engine: llama.cpp
       # llama-server serves POST /v1/messages natively (builds from January 2026 onwards).
       dialects: [openai, anthropic]
       base_url: "http://iapetus.lab.home.arpa:8095"
@@ -187,7 +187,7 @@ providers:
     local: true
     discover: true
     endpoint:
-      engine: llamacpp
+      engine: llama.cpp
       dialects: [openai, anthropic]
       base_url: "http://iapetus.lab.home.arpa:11439"
     keys:

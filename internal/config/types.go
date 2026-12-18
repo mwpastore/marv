@@ -210,7 +210,7 @@ func EffectiveQueueDepth(def CircuitBreakerPolicy, pool *CircuitBreakerPolicy) (
 }
 
 type ProviderEndpoint struct {
-	// Engine optionally identifies the inference server engine ("llamacpp" | "vllm" |
+	// Engine optionally identifies the inference server engine ("llama.cpp" (legacy "llamacpp") | "vllm" |
 	// "ollaya" | "gemini") so marv can run its engine-specific zero-cost metadata and
 	// capacity probes (llama.cpp /props & /slots; vLLM and Ollaya Prometheus /metrics queue
 	// depth), whether the provider is local or non-local. Omit for other hosted APIs or
@@ -816,8 +816,13 @@ const DialectTypeSafe = "typesafe"
 
 // Supported inference server engines for engine-specific metadata/capacity probes.
 const (
-	EngineLlamaCpp = "llamacpp"
-	EngineVLLM     = "vllm"
+	// EngineLlamaCpp is the canonical engine string for llama.cpp. The legacy
+	// spelling "llamacpp" is still accepted: load normalizes it to this value.
+	EngineLlamaCpp = "llama.cpp"
+	// EngineLlamaCppLegacy is the pre-canonical engine spelling, accepted for
+	// backwards compatibility and normalized to EngineLlamaCpp at load.
+	EngineLlamaCppLegacy = "llamacpp"
+	EngineVLLM           = "vllm"
 	// EngineOllaya is Ollaya, a self-hosted server for decision models that speaks the
 	// TypeSafe wire (/v1/systemone, /v1/models) and reports queue depth on /metrics.
 	EngineOllaya = "ollaya"

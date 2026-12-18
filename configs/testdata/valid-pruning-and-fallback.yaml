@@ -9,7 +9,7 @@ version: 2
 providers:
   local:
     endpoint:
-      engine: llamacpp
+      engine: llama.cpp
       dialects: [openai, anthropic]
       base_url: http://local.lan:8095
     local: true

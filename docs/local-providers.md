@@ -15,7 +15,7 @@ providers:
     discover_interval: 30s         # default 30s: period of model-list, health and engine probes
     gpu_pool: <name>               # default none; providers sharing a GPU share breaker state
     endpoint:
-      engine: llamacpp | vllm | ollaya     # default none (generic server, no engine probes)
+      engine: llama.cpp | vllm | ollaya     # default none (generic server, no engine probes)
       base_url: <url>                      # required
       dialects: [openai, anthropic]        # what the server speaks natively, primary first
                                            # default [openai]; engine ollaya -> [typesafe]
@@ -44,7 +44,7 @@ providers:
     local: true
     discover: true
     endpoint:
-      engine: llamacpp
+      engine: llama.cpp
       base_url: http://box.lan:8095
       dialects: [openai, anthropic]
 ```
@@ -57,7 +57,7 @@ Provider IDs may carry a bracketed instance name (`llamacpp[box]`, `vllm[yoshi]`
 |---|---|
 | `local` | `true` only when data never leaves your network. Defaults to `false`. |
 | `discover` | Expose every model the server lists to clients, without a `passthrough` list. Only takes effect on a `local: true` provider. marv polls every provider's model list regardless (`discover_interval` sets the period, default `30s`). |
-| `endpoint.engine` | `llamacpp`, `vllm` or `ollaya`. Turns on engine-specific metadata and capacity probes. Omit it for generic servers. (`gemini` is the hosted Gemini API: [cloud-providers.md](cloud-providers.md#google-gemini).) |
+| `endpoint.engine` | `llama.cpp`, `vllm` or `ollaya`. Turns on engine-specific metadata and capacity probes. Omit it for generic servers. (`llamacpp` is accepted as the legacy spelling of `llama.cpp`.) (`gemini` is the hosted Gemini API: [cloud-providers.md](cloud-providers.md#google-gemini).) |
 | `endpoint.base_url` | Required for any provider that is not a well-known hosted name. |
 | `endpoint.dialects` | What the server speaks natively, primary first. See [dialects.md](dialects.md). |
 | `keys` | Optional; omit for an unauthenticated server. |
@@ -70,7 +70,7 @@ Provider IDs may carry a bracketed instance name (`llamacpp[box]`, `vllm[yoshi]`
 
 | Engine | What marv polls (all free of tokens) | Used for |
 |---|---|---|
-| `llamacpp` | `/v1/models`, `/props` (`n_ctx`, vision modalities, `total_slots`), `/slots` (live occupancy), `/health` | Context window and vision discovery, slot-utilization circuit breaking |
+| `llama.cpp` | `/v1/models`, `/props` (`n_ctx`, vision modalities, `total_slots`), `/slots` (live occupancy), `/health` | Context window and vision discovery, slot-utilization circuit breaking |
 | `vllm` | `/v1/models` (`max_model_len`), `/metrics` (`vllm:num_requests_waiting`), `/health` | Context window discovery, queue-depth spillover |
 | `ollaya` | `/v1/models` (TypeSafe shape), `/metrics` (`ollaya_requests_queued`, `ollaya_requests_in_flight`) | Self-hosted TypeSafe-wire models, queue-depth spillover. See [typesafe.md](typesafe.md) |
 

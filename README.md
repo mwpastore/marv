@@ -96,7 +96,7 @@ providers:
     local: true
     discover: true
     endpoint:
-      engine: llamacpp
+      engine: llama.cpp
       base_url: http://box.lan:8095
       dialects: [openai, anthropic]   # llama-server speaks both; no translation needed
   anthropic:
@@ -138,7 +138,7 @@ providers:
     local: true
     discover: true
     endpoint:
-      engine: llamacpp
+      engine: llama.cpp
       base_url: http://box.lan:8095
   anthropic:
     keys: ["${env.ANTHROPIC_API_KEY}"]

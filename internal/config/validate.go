@@ -102,7 +102,7 @@ func Validate(cfg *Config) error {
 		}
 		ep := p.Endpoint
 		if ep.Engine != "" && ep.Engine != EngineLlamaCpp && ep.Engine != EngineVLLM && ep.Engine != EngineOllaya && ep.Engine != EngineGemini {
-			errs = append(errs, fmt.Errorf("provider %q: unsupported endpoint.engine %q (expected 'llamacpp', 'vllm', 'ollaya' or 'gemini')", id, ep.Engine))
+			errs = append(errs, fmt.Errorf("provider %q: unsupported endpoint.engine %q (expected 'llama.cpp', 'vllm', 'ollaya' or 'gemini'; 'llamacpp' is accepted as the legacy spelling of 'llama.cpp')", id, ep.Engine))
 		}
 		if ep.Engine == EngineGemini && len(ep.Dialects) > 0 && ep.Dialects[0] != "openai" {
 			// The engine is the OpenAI-compatibility layer: discovery and the

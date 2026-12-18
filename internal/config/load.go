@@ -255,6 +255,11 @@ func applyDefaults(cfg *Config) {
 		// Canonicalise endpoint engine and dialect declarations so later comparisons are exact:
 		// names are trimmed and lower-cased, and per-dialect URLs get the same normalisation as base_url.
 		p.Endpoint.Engine = normalizeDialectName(p.Endpoint.Engine)
+		// Legacy engine spelling: "llamacpp" is accepted for backwards compatibility
+		// but canonicalizes to "llama.cpp" so every later comparison sees one value.
+		if p.Endpoint.Engine == EngineLlamaCppLegacy {
+			p.Endpoint.Engine = EngineLlamaCpp
+		}
 		for i, d := range p.Endpoint.Dialects {
 			p.Endpoint.Dialects[i] = normalizeDialectName(d)
 		}
