@@ -32,8 +32,11 @@ These are estimates for one engineer who knows the codebase, made from reading t
 | WI-11 | Price schema and cost | 3, 5, 10 | S | none |
 | WI-12 | `group` label on keys | 3 | S | none |
 | WI-13 | Budgets and durable ledger | 3 | L | WI-09, WI-10, WI-11 |
+| WI-14 | Carry `context_management` across dialects | 28 | S | none |
+| WI-15 | `context_editing` capability | 28 | S | none |
+| WI-16 | Emulate tool-result clearing | 28 | M | WI-15 |
 
-Totals: 5 S, 6 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b excluded as unscheduled) give roughly **48 to 95 working days** of single-engineer effort, so about 2 to 4 months. Lanes that can run in parallel are listed at the end.
+Totals: 7 S, 7 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b excluded as unscheduled) give roughly **52 to 108 working days** of single-engineer effort, so about 2.5 to 5 months. Lanes that can run in parallel are listed at the end.
 
 ---
 
@@ -302,9 +305,60 @@ Totals: 5 S, 6 M (including WI-08), 3 L (WI-08b, WI-09, WI-13; WI-07 and WI-02b 
 
 ---
 
+## WI-14. Carry `context_management` across dialects (roadmap 28, part 1). Size S
+
+**Scope.** Stop the translated path from silently discarding a provider feature the client asked for: map `context_management` on `openai_to_anthropic.go`, forward `anthropic-beta` there as the same-dialect path already does, and refuse by name. No emulation (WI-16). The capability (WI-15) is not required to land this: until it exists, the translated path carries the strategies it can map regardless of capability (Anthropic upstreams, which is the provider default the capability will later encode), and WI-15 moves that decision onto `context_editing`. Either way an edit that cannot be mapped is refused by name, which is already better than today's silent drop.
+
+**Acceptance criteria**
+- A `/v1/chat/completions` request carrying `context_management` and an Anthropic upstream reaches the upstream with the field intact and the client's `anthropic-beta` value forwarded. Fake-upstream test asserting on the recorded body, as in the design's section 3.
+- The upstream's `applied_edits` report survives response translation. A non-streaming response to a client that asked carries the key in the body; every other case is `X-Marv-Context-Management` plus the decision record (design section 7).
+- `clear_thinking` stays first in `edits` after any rewrite; a test asserts the order survives, since Anthropic requires it when edits are combined.
+- A malformed `edits` entry is refused with a 400 naming the edit and field. Never coerce bad `trigger`/`keep` values to defaults, which is how a router ends up with a trigger that can never fire (LiteLLM's documented behaviour).
+- `compact_20260112` requested against a route that cannot serve it is a named 400, not a silent drop.
+- Any field this path still cannot carry is named in a log line and a decision-record field, matching `OnDroppedParams`.
+- No behaviour change for a request that sends none of these fields, and none for a same-dialect request (the lossless-passthrough invariant still applies there).
+
+---
+
+## WI-15. `context_editing` capability (roadmap 28, part 2). Size S
+
+**Scope.** A new capability naming the strategies an upstream serves natively, so the per-edit rule in the design's section 4.1 has one arbiter and carry and emulation can never both happen.
+
+**Acceptance criteria**
+- `context_editing` is a pointer to a list over `clear_tool_uses`, `clear_thinking`, `compact`, resolving through the existing precedence (embedded table < provider `default_capabilities` < discovery < per-model config) with provenance, like `hosted_tools`.
+- Defaults: all three for the `anthropic` provider, unset elsewhere; a per-model override can state fewer, which is how Anthropic behind a gateway that strips `compact-2026-01-12` or accepts only two edit types is expressed.
+- Fail open (P3) in the sense that matters: an unknown value **never rejects or prunes a route** and never blocks a `catch_all`. Unknown means *no native support is known*, which routes the decision to emulate or refuse — it does not mean *relay the field as sent*, which a translated path cannot do anyway.
+- **Discovery, not probing.** Anthropic's Models API reports `context_management` as a states object keyed by the exact wire strings — `{supported, clear_tool_uses_20250919:{supported}, clear_thinking_20251015:{supported}, compact_20260112:{supported}}` — shape verified against the live endpoint on 2026-12-21, where `claude-opus-4-5-20251101` and `claude-haiku-4-5-20251001` report `compact_20260112: {supported: false}` and everything else is true. Mapping it is the same path as `effort` and `thinking`: a per-strategy `false` resolves to *stated unsupported*, not unknown, and discovery outranks the provider default for Anthropic.
+- Never probed, with the probe column of [capabilities.md](../capabilities.md) carrying the reason: a refusal probe cannot distinguish *accepted* from *ignored* (failing in the direction that wrongly suppresses emulation), a report probe is ambiguous because `applied_edits` is absent both when unsupported and when the trigger never fired, and a compaction probe costs ≥50,000 input tokens. A wrong capability only picks carry, emulate or refuse; it never prunes.
+- Exposed on `/v1/models` under `marv_capabilities` (and in [model-list.md](../model-list.md)), on the dashboard and on the control plane's route inspection; added to the capability enumeration in [spec.md](../spec.md).
+- Declaring it changes nothing about dialect selection (the issue #109 trap), which a test pins.
+
+---
+
+## WI-16. Emulate tool-result clearing (roadmap 28, part 3). Size M
+
+**Scope.** Deterministic clearing of old tool-result content on every route whose capability does not name `clear_tool_uses` — including Anthropic behind a gateway that refuses it, and every local upstream — with cache-aware defaults.
+
+**Acceptance criteria**
+- Opt-in `off | allow | on` per route; the client modifier moves `allow → on` only, never `off → on`. `off` is the default everywhere, including providers with native support.
+- `mode` gates emulation only, never carry; a route resolved to `on` emulates even when the client sent no `context_management` at all, as though a default `clear_tool_uses` ask had been made.
+- Never applies when the resolved `context_editing` names `clear_tool_uses` for that model, and the emulated client's `clear_tool_uses` entry is **stripped from the forwarded body** so the upstream cannot act on it as well. A test asserts one clearing pass per request on both an Anthropic-native route and an Anthropic route declaring no native support.
+- Chat-shaped bodies only: `/v1/chat/completions` and `/v1/messages`. `/v1/responses` is out of scope and a test confirms it is untouched. Anthropic targets are `tool_result` blocks (input side `tool_use.input`); OpenAI targets are `role: "tool"` messages matched by `tool_call_id` (input side `tool_calls[].function.arguments`).
+- Structure-preserving: same message count, role order and ids; only the selected tool-result content changes, to one named marker constant. `tool_use.input` is emptied only when the client asked. Never the newest completed result, a `status: "running"` call, a result whose original content is under ~48 bytes, or a block already carrying the marker.
+- Deterministic and idempotent, **not** monotonic across a conversation: the pass is a pure function of the incoming request plus route config, so a replay (including after a restart) is byte-identical, and a result leaving the sliding keep window is cleared later, which rewrites already-cached history. A test replays a request after restart for byte equality; a second test asserts a block kept on one turn and eligible on the next is cleared rather than left alone, so the claim cannot quietly drift into monotonicity.
+- Sweeps gated on the emulatable mass outside the keep window clearing the route floor (`max(client clear_at_least, route floor)`), which bounds the gain **per sweep** and does **not** pace the percentage gate: a stateless pass over a transcript parked above the gate sweeps every turn until the deferred cleared-id cache (WI-09) lands, so the test asserts the gain bound, not any claim about sweep frequency. Defaults per the design's two-column table, per-route overridable.
+- `mode` gates emulation only, never carry; a route resolved to `on` emulates even when the client sent no `context_management` at all, as though a default `clear_tool_uses` ask had been made.
+- Never fails a request: any error in the pass sends the body unchanged, logs, and records the failure on the decision record.
+- Reporting per the design's section 7, including `cleared_tool_uses`, `cleared_input_tokens` and `context_source` on the decision record, the body key only for a non-streaming response that asked for the feature, and `/v1/messages/count_tokens` counting the post-clearing body.
+- A route with an `openai` upstream, a route with an `anthropic` upstream declaring no native support, and a `local: true` route each get a test. `:local-only` needs no new guard (nothing new leaves the network) and says so in [privacy.md](../privacy.md).
+
+**Needs** WI-15.
+
+---
+
 ## Suggested order and parallel lanes
 
-Four lanes can run in parallel; the order inside a lane matters.
+Five lanes can run in parallel; the order inside a lane matters.
 
 | Lane | Order | Notes |
 |---|---|---|
@@ -312,6 +366,7 @@ Four lanes can run in parallel; the order inside a lane matters.
 | Operations | WI-03 and WI-04 first; WI-02 after WI-08b | WI-03 reloads certificates by file modification time and does not need WI-02. WI-02 needs WI-08b's commit function (decided; see design section 4G). |
 | State | WI-08, then WI-08b, then WI-09, then WI-13 | WI-08 is the gate for everything durable; WI-08b changes how the control plane commits and must land before the Postgres backend is used. |
 | Accounting | WI-11 and WI-12 first (S each), then WI-10, then WI-13 | WI-10 only needs memory, so it can start before WI-09 lands. |
+| Context management | WI-14 and WI-15 in parallel, then WI-16 | WI-14 fixes a measured silent drop on its own and needs neither of the others. |
 
 WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unscheduled until a rule needs it.
 
@@ -324,3 +379,5 @@ WI-06 (GenAI metrics) has no dependency and fits any gap. WI-07 stays unschedule
 - WI-09: migration tool and Postgres driver choice, (`/readyz` during an outage is decided: it stays ready).
 - WI-10 and WI-13: whether a budget breach on a `force_local_only` key should ever be softer than on other keys (suggestion: no, keep budgets uniform).
 - All five design findings from the independent review (R1 to R5) are resolved; see [design/store-interfaces.md](design/store-interfaces.md#11-review-findings). A second review's findings are resolved in design section 4I.
+- WI-16: whether to assume the deferred session-scoped cleared-id cache (design section 6) when tuning the defaults. It is what would let sweeps stay rare *and* byte-stable, and it needs WI-09; the first cut is deliberately stateless.
+- WI-15: *resolved by a live `GET /v1/models` on 2026-12-21* — the member is a per-strategy states object, so discovery distinguishes all three. Remaining question is only whether a gateway that mirrors Anthropic's wire (Bedrock, Vertex, Azure) reports it too, which decides how much the per-model override is used in practice. A second review's findings are resolved in design section 4I.
