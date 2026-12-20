@@ -404,7 +404,7 @@ assert.ok(modelsHTML.includes("from per-model config"), "config value title must
 // capsCompact must render the ordered set (the separator is HTML-escaped).
 assert.ok(modelsHTML.includes("levels low &lt; medium &lt; high"), "capsCompact must render thinking_levels: " + modelsHTML);
 // The same fixture model declares the request forms and Responses API fields.
-for (const want of ["thinking adaptive", "no sampling", "limit max_tokens", "no responses", "no hosted tools"]) {
+for (const want of ["thinking adaptive", "no sampling", "limit max_tokens", "no responses", "no hosted tools", "editing clear_tool_uses, clear_thinking, compact"]) {
   assert.ok(modelsHTML.includes(want), "capsCompact must render " + JSON.stringify(want) + ": " + modelsHTML);
 }
 // Virtual models display inherited capabilities and their source target.

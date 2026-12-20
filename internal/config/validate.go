@@ -474,9 +474,11 @@ func ValidateCapabilityLevels(path string, caps *Capabilities) []error {
 // ValidateCapabilityLevels) plus the request-form and Responses API fields.
 // thinking_form and output_limit_field must name a known form, and every
 // hosted_tools entry must be a tool type ([a-z0-9_]) other than "function" and
-// "custom", which are client-executed and never need declaring. Accepted
-// values are normalized in place (trimmed, lowercased; hosted_tools also
-// deduplicated and sorted); a rejected field is left as written.
+// "custom", which are client-executed and never need declaring, and every
+// context_editing entry must name a strategy in the closed set
+// (ContextEditingStrategies). Accepted values are normalized in place (trimmed,
+// lowercased; hosted_tools also deduplicated and sorted; context_editing
+// deduplicated and ordered canonically); a rejected field is left as written.
 func ValidateCapabilities(path string, caps *Capabilities) []error {
 	if caps == nil {
 		return nil
@@ -517,6 +519,32 @@ func ValidateCapabilities(path string, caps *Capabilities) []error {
 		if ok {
 			slices.Sort(normalized)
 			caps.HostedTools = &normalized
+		}
+	}
+	if caps.ContextEditing != nil {
+		normalized := make([]string, 0, len(*caps.ContextEditing))
+		ok := true
+		for _, raw := range *caps.ContextEditing {
+			s := strings.ToLower(strings.TrimSpace(raw))
+			if !slices.Contains(ContextEditingStrategies, s) {
+				errs = append(errs, fmt.Errorf("%s: context_editing entry %q is not a context-editing strategy (expected %s)", path, raw, strings.Join(ContextEditingStrategies, ", ")))
+				ok = false
+				continue
+			}
+			if !slices.Contains(normalized, s) {
+				normalized = append(normalized, s)
+			}
+		}
+		if ok {
+			// Canonical order, so one spelling of one set exists (the same
+			// guarantee sorting gives hosted_tools).
+			ordered := make([]string, 0, len(normalized))
+			for _, s := range ContextEditingStrategies {
+				if slices.Contains(normalized, s) {
+					ordered = append(ordered, s)
+				}
+			}
+			caps.ContextEditing = &ordered
 		}
 	}
 	return errs

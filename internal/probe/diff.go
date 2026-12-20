@@ -141,6 +141,11 @@ func value(c *config.Capabilities, field string) any {
 			return nil
 		}
 		return slices.Clone(*c.HostedTools)
+	case "context_editing":
+		if c.ContextEditing == nil {
+			return nil
+		}
+		return slices.Clone(*c.ContextEditing)
 	}
 	return nil
 }
@@ -197,6 +202,14 @@ func pick(observed, resolved *config.Capabilities, fields []string) *config.Capa
 					v = []string{}
 				}
 				out.HostedTools = &v
+			}
+		case "context_editing":
+			if c.ContextEditing != nil {
+				v := slices.Clone(*c.ContextEditing)
+				if v == nil {
+					v = []string{}
+				}
+				out.ContextEditing = &v
 			}
 		}
 	}

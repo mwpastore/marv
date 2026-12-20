@@ -242,6 +242,7 @@ function capsCompact(c, src) {
   if (c.chat_completions != null) add("chat_completions", c.chat_completions ? "chat" : "chat via responses");
   if (c.responses_api != null) add("responses_api", c.responses_api ? "responses" : "no responses");
   if (Array.isArray(c.hosted_tools)) add("hosted_tools", c.hosted_tools.length ? "hosted " + c.hosted_tools.join(", ") : "no hosted tools");
+  if (Array.isArray(c.context_editing)) add("context_editing", c.context_editing.length ? "editing " + c.context_editing.join(", ") : "no context editing");
   return items.length ? '<span class="reason">' + items.join(" · ") + "</span>" : '<span class="reason">unknown</span>';
 }
 

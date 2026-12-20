@@ -253,8 +253,9 @@ func TestProbeFindsWhatDiscoveryCannot(t *testing.T) {
 		t.Errorf("responses_api = %v, want false from the 404", s.ResponsesAPI)
 	}
 	// The name rule already sends max_tokens, sampling params were accepted,
-	// and discovery owns the context window.
-	if s.OutputLimitField != "" || s.SamplingParams != nil || s.ContextWindow != nil || s.MaxInputTokens != nil || s.HostedTools != nil {
+	// and discovery owns the context window. context_editing is never probed
+	// (issue #152): no check can set it.
+	if s.OutputLimitField != "" || s.SamplingParams != nil || s.ContextWindow != nil || s.MaxInputTokens != nil || s.HostedTools != nil || s.ContextEditing != nil {
 		t.Errorf("unexpected fields in %+v", s)
 	}
 
@@ -416,6 +417,10 @@ func TestHostedToolsNeverSet(t *testing.T) {
 		}
 		if c := checkOf(r, "hosted_tools"); !c.Unknown || s.HostedTools != nil {
 			t.Errorf("web_search %v: hosted_tools = %v, check %+v; one tool cannot set a closed list", run, s.HostedTools, c)
+		}
+		// context_editing is never probed on either wire (issue #152).
+		if s.ContextEditing != nil {
+			t.Errorf("web_search %v: context_editing = %v; the probe must never set it", run, *s.ContextEditing)
 		}
 	}
 }

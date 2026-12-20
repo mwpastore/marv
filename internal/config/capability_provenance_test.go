@@ -14,7 +14,7 @@ func TestCapabilitiesSetFields(t *testing.T) {
 		Vision: &b, Tools: &b, StructuredOutputs: &b, Reasoning: &b, ThinkingLevels: thinkingLevelsPtr("low"),
 		ContextWindow: &n, MaxInputTokens: &n, MaxOutputTokens: &n,
 		ThinkingForm: ThinkingFormAdaptive, SamplingParams: &b, OutputLimitField: OutputLimitMaxTokens,
-		ChatCompletions: &b, ResponsesAPI: &b, HostedTools: &[]string{},
+		ChatCompletions: &b, ResponsesAPI: &b, HostedTools: &[]string{}, ContextEditing: &[]string{},
 	}
 	if got := all.SetFields(); !reflect.DeepEqual(got, CapabilityFields) {
 		t.Fatalf("all set: want %v, got %v", CapabilityFields, got)

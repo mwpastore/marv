@@ -357,6 +357,14 @@ type Capabilities struct {
 	// and "web_search_2025_08_26". Nil means unknown; an explicit empty list
 	// means none are supported, which is why this is a pointer.
 	HostedTools *[]string `yaml:"hosted_tools,omitempty" json:"hosted_tools,omitempty"`
+	// ContextEditing is the set of context-management strategies the model
+	// serves natively on its provider, over the closed set clear_tool_uses,
+	// clear_thinking and compact (see ContextEditingStrategies). Like
+	// HostedTools one entry says nothing about the others, nil means unknown
+	// and an explicit empty list means the model serves none, which is why
+	// this is a pointer. It is a capability, not a dialect declaration: it
+	// says what a request body may carry, never how traffic is dispatched.
+	ContextEditing *[]string `yaml:"context_editing,omitempty" json:"context_editing,omitempty"`
 }
 
 // Thinking forms (Capabilities.ThinkingForm) and output-limit fields
@@ -369,6 +377,25 @@ const (
 	OutputLimitMaxTokens           = "max_tokens"
 	OutputLimitMaxCompletionTokens = "max_completion_tokens"
 )
+
+// Context-editing strategies (Capabilities.ContextEditing): the closed set of
+// Anthropic context_management edit types under their short capability names.
+// The wire strings are clear_tool_uses_20250919, clear_thinking_20251015 and
+// compact_20260112; discovery maps them onto these names.
+const (
+	ContextEditingClearToolUses = "clear_tool_uses"
+	ContextEditingClearThinking = "clear_thinking"
+	ContextEditingCompact       = "compact"
+)
+
+// ContextEditingStrategies lists the closed set in canonical order; config
+// validation and discovery both normalise onto it so one spelling of one set
+// exists.
+var ContextEditingStrategies = []string{
+	ContextEditingClearToolUses,
+	ContextEditingClearThinking,
+	ContextEditingCompact,
+}
 
 // SupportsHostedTool reports whether tools, a declared hosted_tools set,
 // covers the requested Responses API tool type: an entry matches the type
@@ -398,9 +425,10 @@ func cloneStringsPtr(p *[]string) *[]string {
 
 // Merge returns a new Capabilities where non-nil fields in override take precedence over base.
 // Pointer-to-slice fields are always deep-copied so callers cannot alias the
-// base's backing array. ThinkingLevels and HostedTools are pointers: a non-nil
-// pointer to an empty list is a set value ("no levels accepted" / "no tools
-// supported") that overrides like any other, and nil stays unknown.
+// base's backing array. ThinkingLevels, HostedTools and ContextEditing are
+// pointers: a non-nil pointer to an empty list is a set value ("no levels
+// accepted" / "no tools supported" / "no strategies served") that overrides
+// like any other, and nil stays unknown.
 func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	out := &Capabilities{}
 	if c != nil {
@@ -410,6 +438,7 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 		out.ChatCompletions = cloneBoolPtr(c.ChatCompletions)
 		out.ResponsesAPI = cloneBoolPtr(c.ResponsesAPI)
 		out.HostedTools = cloneStringsPtr(c.HostedTools)
+		out.ContextEditing = cloneStringsPtr(c.ContextEditing)
 	}
 	if override == nil {
 		return out
@@ -462,6 +491,9 @@ func (c *Capabilities) Merge(override *Capabilities) *Capabilities {
 	}
 	if override.HostedTools != nil {
 		out.HostedTools = cloneStringsPtr(override.HostedTools)
+	}
+	if override.ContextEditing != nil {
+		out.ContextEditing = cloneStringsPtr(override.ContextEditing)
 	}
 	return out
 }
@@ -862,10 +894,22 @@ type providerDefault struct {
 	// Compared against NormalizeBaseURL(baseURL), so table entries may be
 	// written non-canonically without silently disabling the injection.
 	dialectBaseURLs map[string]string
+	// defaultContextEditing is the context_editing strategy set the provider
+	// serves natively (issue #152). applyDefaults injects it into
+	// default_capabilities only while the operator left context_editing
+	// unstated (a stated value, including a stated-empty list, wins), and
+	// runtime discovery and per-model config still outrank it. Only the
+	// provider named anthropic has it today; every other provider stays
+	// unset (unknown).
+	defaultContextEditing []string
 }
 
 var providerDefaults = map[string]providerDefault{
-	"anthropic":  {baseURL: "https://api.anthropic.com", dialects: []string{"anthropic"}},
+	"anthropic": {
+		baseURL:               "https://api.anthropic.com",
+		dialects:              []string{"anthropic"},
+		defaultContextEditing: []string{ContextEditingClearToolUses, ContextEditingClearThinking, ContextEditingCompact},
+	},
 	"openai":     {baseURL: "https://api.openai.com"},
 	"openrouter": {baseURL: "https://openrouter.ai/api"},
 	"google":     {baseURL: GeminiDefaultBaseURL},

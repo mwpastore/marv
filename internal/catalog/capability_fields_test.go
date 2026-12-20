@@ -76,7 +76,8 @@ func TestDiscoverableCapFieldsVendorShapes(t *testing.T) {
 		{
 			// Anthropic Models API: window pair from max_input_tokens, output
 			// cap from max_tokens, capabilities object (image_input,
-			// structured_outputs, effort, thinking incl. adaptive form).
+			// structured_outputs, effort, thinking incl. adaptive form, and
+			// context_management incl. a stated per-strategy false).
 			name: "anthropic",
 			caps: func(t *testing.T) *config.Capabilities {
 				return parseListCaps(t, `{"data":[{"id":"m","max_input_tokens":200000,"max_tokens":32000,
@@ -84,9 +85,10 @@ func TestDiscoverableCapFieldsVendorShapes(t *testing.T) {
 						"image_input":{"supported":true},
 						"structured_outputs":{"supported":true},
 						"effort":{"supported":true,"low":{"supported":true},"high":{"supported":true}},
-						"thinking":{"supported":true,"types":{"adaptive":{"supported":true}}}}}]}`)
+						"thinking":{"supported":true,"types":{"adaptive":{"supported":true}}},
+						"context_management":{"supported":true,"clear_tool_uses_20250919":{"supported":true},"compact_20260112":{"supported":false}}}}]}`)
 			},
-			want: []string{"context_window", "max_input_tokens", "max_output_tokens", "reasoning", "structured_outputs", "thinking_form", "thinking_levels", "vision"},
+			want: []string{"context_editing", "context_window", "max_input_tokens", "max_output_tokens", "reasoning", "structured_outputs", "thinking_form", "thinking_levels", "vision"},
 		},
 		{
 			// OpenRouter: context_length window, architecture modalities
