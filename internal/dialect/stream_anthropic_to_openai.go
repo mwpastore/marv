@@ -29,6 +29,11 @@ type anthropicToOpenAIStream struct {
 	cachedTokens int
 	outputTokens int
 	hasUsage     bool
+
+	// appliedEdits is the context_management.applied_edits report the upstream's final
+	// message_delta carried. The OpenAI stream protocol has no slot for it, so callers
+	// surface it out-of-band (log + decision record) via ContextReport.
+	appliedEdits json.RawMessage
 }
 
 func newAnthropicToOpenAIStream(responseModel string, includeUsage bool) *anthropicToOpenAIStream {
@@ -68,7 +73,10 @@ func (s *anthropicToOpenAIStream) Feed(eventName string, data []byte) ([][]byte,
 			PartialJSON string `json:"partial_json"`
 			StopReason  string `json:"stop_reason"`
 		} `json:"delta"`
-		Usage *anthropicUsage `json:"usage"`
+		Usage             *anthropicUsage `json:"usage"`
+		ContextManagement *struct {
+			AppliedEdits json.RawMessage `json:"applied_edits"`
+		} `json:"context_management"`
 		Error *struct {
 			Type    string `json:"type"`
 			Message string `json:"message"`
@@ -215,6 +223,9 @@ func (s *anthropicToOpenAIStream) Feed(eventName string, data []byte) ([][]byte,
 		return frames, false, nil
 
 	case "message_delta":
+		if ev.ContextManagement != nil && len(bytes.TrimSpace(ev.ContextManagement.AppliedEdits)) > 0 {
+			s.appliedEdits = bytes.TrimSpace(ev.ContextManagement.AppliedEdits)
+		}
 		if ev.Usage != nil {
 			s.outputTokens = ev.Usage.OutputTokens
 			if ev.Usage.InputTokens > 0 {
@@ -270,6 +281,16 @@ func (s *anthropicToOpenAIStream) Feed(eventName string, data []byte) ([][]byte,
 // its cache creation and cache read counts.
 func (s *anthropicToOpenAIStream) Usage() (int, int, bool) {
 	return s.inputTokens, s.outputTokens, s.hasUsage
+}
+
+// ContextReport returns the applied_edits report the upstream stream carried, if any.
+// The OpenAI stream protocol has no slot for it, so callers surface it via log and
+// decision record instead of the stream.
+func (s *anthropicToOpenAIStream) ContextReport() (json.RawMessage, bool) {
+	if len(s.appliedEdits) == 0 {
+		return nil, false
+	}
+	return s.appliedEdits, true
 }
 
 func (s *anthropicToOpenAIStream) Finish() ([][]byte, error) {

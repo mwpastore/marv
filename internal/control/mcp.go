@@ -54,6 +54,7 @@ type DecisionSummary struct {
 	DurationMs       int64                   `json:"duration_ms"`
 	Error            string                  `json:"error,omitempty"`
 
+	ContextManagement    string                          `json:"context_management,omitempty"`
 	CapabilityRejections []telemetry.CapabilityRejection `json:"capability_rejections,omitempty"`
 }
 
@@ -84,6 +85,7 @@ func sanitizeDecisions(records []telemetry.DecisionRecord) []DecisionSummary {
 			DurationMs:       r.DurationMs,
 			Error:            r.Error,
 
+			ContextManagement:    r.ContextManagement,
 			CapabilityRejections: r.CapabilityRejections,
 		}
 	}

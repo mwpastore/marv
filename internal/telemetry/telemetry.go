@@ -41,10 +41,19 @@ type DecisionRecord struct {
 	UpstreamDialect  string    `json:"upstream_dialect,omitempty"` // wire dialect spoken to the upstream
 	Translated       bool      `json:"translated,omitempty"`       // true when cross-dialect translation ran
 	ThinkingMapping  string    `json:"thinking_mapping,omitempty"` // translation mapped a thinking level, e.g. "xhigh->high" (last translated attempt)
-	UpstreamHost     string    `json:"upstream_host,omitempty"`    // host:port the last attempt was sent to
-	LocalOnly        bool      `json:"local_only"`
-	MatchedRule      string    `json:"matched_rule,omitempty"`
-	UsedTopCatchAll  bool      `json:"used_top_catch_all,omitempty"`
+	// ContextManagement reports what happened with Anthropic context editing on this
+	// request: one of the ContextManagement* values ("carried" when a translated
+	// request forwarded the client's edits, "refused" when the ask was rejected with
+	// a named 400 — either malformed edits or a wire that cannot carry them), and/or
+	// an "applied=<n>" note when the upstream's applied_edits report was seen and
+	// could not go in a streaming or non-asked body. The bare "applied" note appears
+	// when the report is not a JSON array, so no count can be rendered. Empty when
+	// the feature was not involved.
+	ContextManagement string `json:"context_management,omitempty"`
+	UpstreamHost      string `json:"upstream_host,omitempty"` // host:port the last attempt was sent to
+	LocalOnly         bool   `json:"local_only"`
+	MatchedRule       string `json:"matched_rule,omitempty"`
+	UsedTopCatchAll   bool   `json:"used_top_catch_all,omitempty"`
 	// StatePin says how upstream-held Responses API state steered the request: one of
 	// the StatePin* values, or "" when it did not. It is set as soon as the state decides
 	// something, so it is present on a request that was then refused or never reached an
@@ -178,6 +187,7 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 		len(r.ClientDialect) +
 		len(r.UpstreamDialect) +
 		len(r.ThinkingMapping) +
+		len(r.ContextManagement) +
 		len(r.UpstreamHost) +
 		len(r.MatchedRule) +
 		len(r.ClassifierModel) +
@@ -204,6 +214,13 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 	n += capabilityRejectionsBytes(r.CapabilityRejections)
 	return int64(n)
 }
+
+// The values of DecisionRecord.ContextManagement.
+const (
+	ContextManagementCarried = "carried" // a translated request forwarded the client's context_management edits
+	ContextManagementRefused = "refused" // the ask was rejected with a named 400: malformed edits, or a wire that cannot carry them
+	ContextManagementApplied = "applied" // bare note for an applied_edits report that is not a JSON array, so no count can be rendered
+)
 
 // Collector aggregates slog structured logs, the byte-capped ring buffer, and Prometheus metrics.
 // The values of DecisionRecord.StatePin, which are also the `state_pin` label values of
@@ -495,6 +512,7 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"upstream_dialect", rec.UpstreamDialect,
 		"translated", rec.Translated,
 		"thinking_mapping", rec.ThinkingMapping,
+		"context_management", rec.ContextManagement,
 		"upstream_host", rec.UpstreamHost,
 		"local_only", rec.LocalOnly,
 		"matched_rule", rec.MatchedRule,
