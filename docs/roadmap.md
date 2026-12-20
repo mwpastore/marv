@@ -38,6 +38,7 @@ One row per item. Item numbers are stable IDs. "Work items" refers to [work-item
 | 5 | Attempt headers, GenAI-convention metrics | Now | WI-05a (S), WI-05 (S), WI-06 (M) | Scoped |
 | 6 | Request-body fields in CEL rules | Now (trigger-based) | WI-07 (S) | Unscheduled |
 | 15 | State backends: store interfaces, Postgres, then Valkey | Now (a, b), Next (c) | WI-08 (M), WI-08b (L), WI-09 (L); design done | Scoped, designed |
+| 28 | Provider-side context management (carry, capability, emulate) | Now | WI-14 (S), WI-15 (S), WI-16 (M) | Scoped, designed |
 | 7 | `/v1/embeddings` and `/v1/rerank` | Next | none yet | Implemented — PR #100 (unmerged) |
 | 8 | Opt-in exact-match response cache | Next | none yet | Verified, not scoped |
 | 9 | Sensitivity-based routing (local detectors) | Next | none yet | Verified, not scoped |
@@ -97,6 +98,8 @@ Two gaps are *already* marv's strengths and worth defending rather than closing:
     - **Sessions (decided):** not persisted by default (a pin lives 45 minutes and persisting costs a write per turn); opt-in with `state.stores.sessions: postgres`. Response states are persisted, read through on a memory miss, and pruned by TTL and a row cap. See [design/store-interfaces.md](design/store-interfaces.md).
     - **Store locality (P1).** Each store declares `local: true|false`, like a provider. Request or response *content* (cache bodies, payload logs) is written only to a store declared local; metadata (counts, IDs, timings) may go to any store. For a `:local-only` or `force_local_only` request, a non-local store never receives content, and an unreachable store never causes the request to be routed or served by a non-local path.
     - The snapshot-file idea is dropped: it would be a third persistence path to maintain on the way to a real database.
+
+28. **Provider-side context management: carry it, declare it, or do it here.** Anthropic's server-side context management (`clear_tool_uses_20250919`, `clear_thinking_20251015`, `compact_20260112`) is requested by a top-level `context_management: {edits: [...]}` plus an `anthropic-beta` header and answered by an `applied_edits` report. *Verified in code and measured (2026-12-21):* the native `/v1/messages` path relays the request field and the report byte-intact and forwards the beta header, but OpenAI→Anthropic translation drops **both** with no log entry at all, and translated usage loses the split between input, cache-write and cache-read counts (the total survives, and cache reads resurface as `cached_tokens` when non-zero). Three jobs follow, one per rule: **carry** the strategies across dialects instead of dropping them; a **`context_editing` capability** saying which upstreams serve them natively, so carry and emulation can never both happen; and **emulate tool-result clearing** on routes the capability does not name as native, when the route's mode permits — which is the only such lever that exists for a local upstream, where nothing runs server side. Per-edit rule: carry if the capability names it, else emulate `clear_tool_uses` (stripping the entry so the upstream cannot act twice), else a named 400; nothing is ever dropped quietly. The evidence favours the deterministic form: Anthropic reports +29% from context editing alone (their metric, undefined on the page) and arXiv 2508.21433 found observation masking halves cost while matching LLM summarization's solve rate. Deliberately excludes any model call in the emulated path, and the capability is never probed: the negative would be ambiguous (a report is absent both when unsupported and when the trigger never fired), and a wrong capability only picks carry, emulate or refuse — it never prunes. Design: [design/context-management.md](design/context-management.md).
 
 ## Next (medium, mostly self-contained)
 
@@ -158,6 +161,7 @@ Item numbers are IDs, not an order. This is the order they have to land in. The 
 | 18 read/write dashboard | 2, 12 | Database-owned data only; also needs reload, as its own entry says. |
 | 26 audio endpoints | 7 | Reuses the generic handler built for embeddings and rerank. |
 | 27 live provider reconciliation | 2, WI-04 | Phase 2 of reload; rebuilds transports. |
+| 28 context management | nothing | WI-14 and WI-15 are independent; WI-16 needs WI-15. No dependency on the state items: emulation is a pure function of the request. |
 
 ## Reopened items: where they landed
 
