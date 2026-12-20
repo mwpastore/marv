@@ -511,6 +511,15 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		// earlier, failed candidate must not leak onto this one (which may pass through
 		// natively, or translate without any level adjustment).
 		rec.ThinkingMapping = ""
+		rec.ContextManagement = ""
+		// Whether the client's request asked for context management decides where an
+		// upstream applied_edits report may go: the response body when asked, the
+		// X-Marv-Context-Management header and the decision record otherwise.
+		clientAskedContext := dialect.RequestAsksContextManagement(body)
+		// pendingContextHeader carries the X-Marv-Context-Management value for an
+		// applied_edits report that could not go in the response body, set on the
+		// translated non-streaming success path and written just before the headers.
+		var pendingContextHeader string
 
 		var rewritten []byte
 		var rewriteErr error
@@ -535,6 +544,23 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					"request_id", reqID, "model", cand.CanonicalID, "fields", strings.Join(names, ","))
 			}
 			rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamWire, body, cand.UpstreamModel, rOpts)
+			if rewriteErr == nil {
+				switch {
+				case upstreamWire == dialect.Anthropic:
+					if clientAskedContext {
+						rec.ContextManagement = "carried"
+					}
+				case clientAskedContext:
+					// Anthropic's context edits have no equivalent on this wire. Refuse by
+					// name (WI-14's rule: nothing is ever dropped quietly) rather than
+					// forwarding a body the upstream would silently ignore; a later
+					// candidate that speaks Anthropic may still carry it.
+					rewriteErr = fmt.Errorf("context_management cannot be carried to a %s upstream", upstreamWire)
+					rec.ContextManagement = "refused"
+					s.logger.Debug("refused context_management the target wire does not take",
+						"request_id", reqID, "model", cand.CanonicalID, "upstream_dialect", string(upstreamWire))
+				}
+			}
 			if rewriteErr != nil {
 				// Specific to this candidate's dialect: a later candidate (possibly one that
 				// speaks the client's dialect natively) may still take the request unchanged.
@@ -680,6 +706,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			if upstreamDialect == dialect.Anthropic {
 				if translated {
 					upReq.Header.Set("anthropic-version", "2023-06-01")
+					// The translated path forwards the client's beta header too: context
+					// management edits are gated by it upstream (WI-14, issue #151).
+					if beta := r.Header.Get("anthropic-beta"); beta != "" {
+						upReq.Header.Set("anthropic-beta", beta)
+					}
 				} else {
 					copyAnthropicHeaders(upReq.Header, r.Header)
 				}
@@ -889,6 +920,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					upResp.Body.Close()
 					attemptCancel()
 					rec.Usage = translatorTokenUsage(tr)
+					// The OpenAI stream protocol has no slot for an applied_edits report and
+					// the response headers are already committed, so name the drop in the log
+					// and the decision record rather than losing it silently.
+					if rep, ok := tr.(interface {
+						ContextReport() (json.RawMessage, bool)
+					}); ok {
+						if applied, has := rep.ContextReport(); has {
+							s.logger.Debug("context_management applied_edits not carried in the OpenAI stream",
+								"request_id", reqID, "model", cand.CanonicalID)
+							rec.ContextManagement = noteContextEdit(rec.ContextManagement, contextEditsSummary(applied)+";stream=no-body-slot")
+						}
+					}
 
 					if finalTTFT > 0 {
 						rec.TTFTMs = finalTTFT.Milliseconds()
@@ -1138,7 +1181,15 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					} else if upstreamWire == dialect.Responses {
 						translatedBody, tErr = dialect.TranslateResponsesAnswer(clientDialect, respBody, responseModel, carrier)
 					} else {
-						translatedBody, tErr = dialect.TranslateResponse(upstreamWire, clientDialect, respBody, responseModel)
+						translatedBody, tErr = dialect.TranslateResponseWithAsk(upstreamWire, clientDialect, respBody, responseModel, clientAskedContext)
+					}
+					// The applied_edits report that did not go in the body (the client did
+					// not ask, so strict validators must not see an unknown top-level key)
+					// travels on the X-Marv-Context-Management header and the decision record.
+					if tErr == nil && upstreamWire == dialect.Anthropic && clientDialect == dialect.OpenAI && !clientAskedContext {
+						if applied, ok := dialect.AppliedContextEdits(upstreamBody); ok {
+							pendingContextHeader = contextEditsSummary(applied)
+						}
 					}
 					if tErr != nil {
 						// Nothing has been written downstream: treat a malformed or
@@ -1185,6 +1236,10 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			copySafeResponseHeaders(w.Header(), upResp.Header)
 			if translated {
 				w.Header().Set("Content-Type", "application/json")
+			}
+			if pendingContextHeader != "" {
+				w.Header().Set("X-Marv-Context-Management", pendingContextHeader)
+				rec.ContextManagement = noteContextEdit(rec.ContextManagement, pendingContextHeader)
 			}
 			setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
 			w.WriteHeader(upResp.StatusCode)
@@ -2366,6 +2421,26 @@ func copyAnthropicHeaders(dst, src http.Header) {
 	if beta := src.Get("anthropic-beta"); beta != "" {
 		dst.Set("anthropic-beta", beta)
 	}
+}
+
+// contextEditsSummary renders an upstream applied_edits report for the
+// X-Marv-Context-Management header and the decision record: the number of edits
+// the upstream applied.
+func contextEditsSummary(applied json.RawMessage) string {
+	var edits []json.RawMessage
+	if json.Unmarshal(applied, &edits) == nil {
+		return fmt.Sprintf("applied=%d", len(edits))
+	}
+	return "applied"
+}
+
+// noteContextEdit appends a context-management note to the decision-record field,
+// keeping "carried" and the report summary side by side.
+func noteContextEdit(current, note string) string {
+	if current == "" {
+		return note
+	}
+	return current + ";" + note
 }
 
 // setUpstreamKey sets the upstream key in the header style the provider expects for the

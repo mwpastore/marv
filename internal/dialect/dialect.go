@@ -238,11 +238,18 @@ func TranslateRequest(fromDialect, toDialect string, body []byte, upstreamModel 
 // from upstreamDialect into clientDialect. If responseModel is non-empty, it overrides
 // the response's `model` field (e.g. for response_model_mode: requested).
 func TranslateResponse(upstreamDialect, clientDialect string, body []byte, responseModel string) ([]byte, error) {
+	return TranslateResponseWithAsk(upstreamDialect, clientDialect, body, responseModel, false)
+}
+
+// TranslateResponseWithAsk is TranslateResponse plus whether the client's request
+// asked for context management: an Anthropic upstream's applied_edits report is
+// relayed in a non-streaming OpenAI body only when asked.
+func TranslateResponseWithAsk(upstreamDialect, clientDialect string, body []byte, responseModel string, clientAskedContext bool) ([]byte, error) {
 	switch {
 	case upstreamDialect == Responses:
 		return TranslateResponsesAnswer(clientDialect, body, responseModel, nil)
 	case upstreamDialect == Anthropic && clientDialect == OpenAI:
-		return anthropicToOpenAIResponse(body, responseModel)
+		return anthropicToOpenAIResponse(body, responseModel, clientAskedContext)
 	case upstreamDialect == OpenAI && clientDialect == Anthropic:
 		return openAIToAnthropicResponse(body, responseModel)
 	default:

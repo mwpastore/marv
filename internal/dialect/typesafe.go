@@ -303,7 +303,8 @@ func TranslateTypeSafeResponse(upstreamDialect string, requestBody, body []byte,
 		}
 		body = chat
 	case Anthropic:
-		chat, err := anthropicToOpenAIResponse(body, "")
+		// A TypeSafe answer is never requested with context management, so no ask gate.
+		chat, err := anthropicToOpenAIResponse(body, "", false)
 		if err != nil {
 			return nil, err
 		}

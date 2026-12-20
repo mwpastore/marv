@@ -36,6 +36,9 @@ type openAIRequest struct {
 	ReasoningEffort     string            `json:"reasoning_effort,omitempty"`
 	Reasoning           *openAIReasoning  `json:"reasoning,omitempty"`
 	User                string            `json:"user,omitempty"`
+	// ContextManagement is Anthropic's top-level context-editing request, which an
+	// OpenAI-dialect client can smuggle into a chat/completions body as an extra param.
+	ContextManagement json.RawMessage `json:"context_management,omitempty"`
 	// Legacy (pre-tools) function calling.
 	Functions    []openAIFunction `json:"functions,omitempty"`
 	FunctionCall json.RawMessage  `json:"function_call,omitempty"`
@@ -110,6 +113,10 @@ type openAIResponse struct {
 	Model   string         `json:"model"`
 	Choices []openAIChoice `json:"choices"`
 	Usage   *openAIUsage   `json:"usage,omitempty"`
+	// ContextManagement relays the upstream's applied_edits report under the same
+	// Anthropic key, and only when the client's request asked for the feature (see
+	// ResponseOptions.ClientAskedContextManagement).
+	ContextManagement *anthropicContextReport `json:"context_management,omitempty"`
 }
 
 type openAIChoice struct {
@@ -228,15 +235,29 @@ type anthropicMetadata struct {
 	UserID string `json:"user_id,omitempty"`
 }
 
+// anthropicContextManagement is Anthropic's context_management request object:
+// {"edits": [...]}. The edits are validated (validateContextManagementEdits) and
+// forwarded as-is; no field inside an edit is coerced.
+type anthropicContextManagement struct {
+	Edits []json.RawMessage `json:"edits"`
+}
+
+// anthropicContextReport is the upstream's answer: the top-level
+// context_management: {"applied_edits": [...]} of a /v1/messages response.
+type anthropicContextReport struct {
+	AppliedEdits json.RawMessage `json:"applied_edits"`
+}
+
 type anthropicResponse struct {
-	ID           string                  `json:"id"`
-	Type         string                  `json:"type"`
-	Role         string                  `json:"role"`
-	Model        string                  `json:"model"`
-	Content      []anthropicContentBlock `json:"content"`
-	StopReason   string                  `json:"stop_reason"`
-	StopSequence *string                 `json:"stop_sequence"`
-	Usage        anthropicUsage          `json:"usage"`
+	ID                string                  `json:"id"`
+	Type              string                  `json:"type"`
+	Role              string                  `json:"role"`
+	Model             string                  `json:"model"`
+	Content           []anthropicContentBlock `json:"content"`
+	StopReason        string                  `json:"stop_reason"`
+	StopSequence      *string                 `json:"stop_sequence"`
+	Usage             anthropicUsage          `json:"usage"`
+	ContextManagement *anthropicContextReport `json:"context_management,omitempty"`
 }
 
 type anthropicUsage struct {
@@ -391,6 +412,9 @@ func openAIToAnthropicRequest(body []byte, upstreamModel string, opts *RequestOp
 		Thinking      *anthropicThinking     `json:"thinking,omitempty"`
 		OutputConfig  *anthropicOutputConfig `json:"output_config,omitempty"`
 		Metadata      *anthropicMetadata     `json:"metadata,omitempty"`
+		// ContextManagement carries the client's Anthropic context-editing ask across;
+		// it is validated and reordered (clear_thinking first) before it gets here.
+		ContextManagement json.RawMessage `json:"context_management,omitempty"`
 	}{
 		Model:       upstreamModel,
 		MaxTokens:   maxTokens,
@@ -531,6 +555,16 @@ func openAIToAnthropicRequest(body []byte, upstreamModel string, opts *RequestOp
 	}
 
 	// Structured outputs: response_format.type == "json_schema" -> output_config.format
+	// Anthropic context editing: carried across verbatim once validated. A request that
+	// sends no context_management is untouched here (the field stays absent).
+	if len(bytes.TrimSpace(in.ContextManagement)) > 0 {
+		cm, err := translateContextManagementEdits(in.ContextManagement)
+		if err != nil {
+			return nil, err
+		}
+		out.ContextManagement = cm
+	}
+
 	if len(in.ResponseFormat) > 0 && string(bytes.TrimSpace(in.ResponseFormat)) != "null" {
 		var rf struct {
 			Type       string `json:"type"`
@@ -552,9 +586,127 @@ func openAIToAnthropicRequest(body []byte, upstreamModel string, opts *RequestOp
 	return marshalNoEscapeHTML(out)
 }
 
+// RequestAsksContextManagement reports whether a client request body carries a
+// non-null top-level context_management field: the client asked for context editing,
+// so a translated answer's applied_edits report may go in the response body.
+func RequestAsksContextManagement(body []byte) bool {
+	var req struct {
+		ContextManagement json.RawMessage `json:"context_management"`
+	}
+	if json.Unmarshal(body, &req) != nil {
+		return false
+	}
+	trimmed := bytes.TrimSpace(req.ContextManagement)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+// contextManagementEditTypes names the strategy types Anthropic accepts in
+// context_management.edits. WI-14 carries all three to an Anthropic upstream;
+// WI-15 moves "which upstream serves which" onto the context_editing capability.
+var contextManagementEditTypes = map[string]bool{
+	"clear_tool_uses_20250919": true,
+	"clear_thinking_20251015":  true,
+	"compact_20260112":         true,
+}
+
+const clearThinkingEditType = "clear_thinking_20251015"
+
+// translateContextManagementEdits validates a client's context_management ask and
+// returns it ready to forward: an object with an edits array, known strategy types,
+// and well-shaped trigger/keep/clear_at_least values that are never coerced. The
+// clear_thinking edit is moved first (stable), because Anthropic requires it to lead
+// when edits are combined. Bad values are refused, not defaulted: a coerced trigger
+// can never fire. The error text reaches the client as a 400, so it names the edit
+// type (bounded) and the offending field, never request content.
+func translateContextManagementEdits(raw json.RawMessage) (json.RawMessage, error) {
+	var cm struct {
+		Edits []json.RawMessage `json:"edits"`
+	}
+	if err := json.Unmarshal(raw, &cm); err != nil || cm.Edits == nil {
+		return nil, fmt.Errorf("context_management must be an object with an \"edits\" array")
+	}
+	others := make([]json.RawMessage, 0, len(cm.Edits))
+	var thinking []json.RawMessage
+	for i, e := range cm.Edits {
+		var obj struct {
+			Type         string          `json:"type"`
+			Trigger      json.RawMessage `json:"trigger"`
+			Keep         json.RawMessage `json:"keep"`
+			ClearAtLeast json.RawMessage `json:"clear_at_least"`
+		}
+		if err := json.Unmarshal(e, &obj); err != nil {
+			return nil, fmt.Errorf("context_management edits[%d]: must be an object", i)
+		}
+		if !contextManagementEditTypes[obj.Type] {
+			return nil, fmt.Errorf("context_management edits[%d]: unknown edit type %s (supported: clear_tool_uses_20250919, clear_thinking_20251015, compact_20260112)", i, featureName(obj.Type))
+		}
+		for _, f := range []struct {
+			name string
+			raw  json.RawMessage
+		}{{"trigger", obj.Trigger}, {"keep", obj.Keep}, {"clear_at_least", obj.ClearAtLeast}} {
+			if len(bytes.TrimSpace(f.raw)) == 0 {
+				continue
+			}
+			if err := validateContextEditValue(obj.Type, f.name, f.raw); err != nil {
+				return nil, err
+			}
+		}
+		if obj.Type == clearThinkingEditType {
+			thinking = append(thinking, e)
+			continue
+		}
+		others = append(others, e)
+	}
+	return marshalNoEscapeHTML(anthropicContextManagement{Edits: append(thinking, others...)})
+}
+
+// validateContextEditValue checks one trigger/keep/clear_at_least object of an edit:
+// a non-empty string type and a numeric value. Anything else is refused by name.
+func validateContextEditValue(editType, field string, raw json.RawMessage) error {
+	var v struct {
+		Type  string          `json:"type"`
+		Value json.RawMessage `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return fmt.Errorf("context_management edit %s: field %s must be an object", featureName(editType), field)
+	}
+	if v.Type == "" {
+		return fmt.Errorf("context_management edit %s: field %s.type must be a non-empty string", featureName(editType), field)
+	}
+	if len(bytes.TrimSpace(v.Value)) == 0 {
+		return fmt.Errorf("context_management edit %s: field %s.value is required", featureName(editType), field)
+	}
+	var num float64
+	if err := json.Unmarshal(v.Value, &num); err != nil {
+		return fmt.Errorf("context_management edit %s: field %s.value must be a number", featureName(editType), field)
+	}
+	return nil
+}
+
+// AppliedContextEdits returns the applied_edits report of a non-streaming Anthropic
+// /v1/messages response body, and whether one is present. The key is absent by
+// design when the trigger did not fire, so absence is not an error.
+func AppliedContextEdits(body []byte) (json.RawMessage, bool) {
+	var resp struct {
+		ContextManagement *struct {
+			AppliedEdits json.RawMessage `json:"applied_edits"`
+		} `json:"context_management"`
+	}
+	if json.Unmarshal(body, &resp) != nil || resp.ContextManagement == nil {
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(resp.ContextManagement.AppliedEdits)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false
+	}
+	return resp.ContextManagement.AppliedEdits, true
+}
+
 // anthropicToOpenAIResponse translates a non-streaming Anthropic /v1/messages response
-// into an OpenAI /v1/chat/completions response.
-func anthropicToOpenAIResponse(body []byte, responseModel string) ([]byte, error) {
+// into an OpenAI /v1/chat/completions response. clientAskedContext gates the
+// applied_edits relay: the key goes in the body only when the client's request asked
+// for context management (strict SDK validators reject unknown top-level fields).
+func anthropicToOpenAIResponse(body []byte, responseModel string, clientAskedContext bool) ([]byte, error) {
 	var in anthropicResponse
 	if err := json.Unmarshal(body, &in); err != nil {
 		return nil, fmt.Errorf("decode anthropic response: %w", err)
@@ -641,6 +793,9 @@ func anthropicToOpenAIResponse(body []byte, responseModel string) ([]byte, error
 			FinishReason: mapAnthropicStopReasonToOpenAI(in.StopReason, len(toolCalls) > 0),
 		}},
 		Usage: usage,
+	}
+	if clientAskedContext && in.ContextManagement != nil && len(bytes.TrimSpace(in.ContextManagement.AppliedEdits)) > 0 {
+		out.ContextManagement = in.ContextManagement
 	}
 
 	return marshalNoEscapeHTML(out)

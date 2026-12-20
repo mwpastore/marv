@@ -40,6 +40,9 @@ var errorTextPins = map[string]errorTextPin{
 	// proxy.go: the dispatch loop
 	"cross-dialect translation (%s -> %s) unsupported for %s":  {"proxy", "dialect_mismatch"},
 	"failed to translate %s request to %s for %s: %w":          {"proxy", "translation_error"},
+	// Wrapped by the translation-error message above before it is recorded, so it
+	// never decides an error.type on its own; pinned as "other" like the 400 rewrites.
+	"context_management cannot be carried to a %s upstream": {"proxy", "other"},
 	"failed to translate %s response to %s: %w":                {"proxy", "translation_error"},
 	"circuit breaker blocked %s: %s":                           {"proxy", "circuit_breaker_open"},
 	"upstream HTTP %d: %s not served":                          {"proxy", "upstream_http_404"},
