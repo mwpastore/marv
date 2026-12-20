@@ -90,12 +90,14 @@ func Validate(cfg *Config) error {
 			continue
 		}
 		errs = append(errs, ValidateCapabilities(fmt.Sprintf("provider %q: default_capabilities", id), p.DefaultCapabilities)...)
+		errs = append(errs, ValidateContextManagement(fmt.Sprintf("provider %q", id), p.ContextManagement)...)
 		errs = append(errs, validateChatCompletions(id, p)...)
 		for m, mv := range p.Models {
 			if mv == nil {
 				continue
 			}
 			errs = append(errs, ValidateCapabilities(fmt.Sprintf("provider %q: models.%s.capabilities", id, m), mv.Capabilities)...)
+			errs = append(errs, ValidateContextManagement(fmt.Sprintf("provider %q: models.%s", id, m), mv.ContextManagement)...)
 			if knownAsHasGlobChars(mv.KnownAs) {
 				errs = append(errs, fmt.Errorf("provider %q: models.%s: known_as %q must be a literal model id, not a glob (no * ? [ ] { } characters)", id, m, mv.KnownAs))
 			}
@@ -345,6 +347,10 @@ func Validate(cfg *Config) error {
 			errs = append(errs, fmt.Errorf("virtual model %q: response_model_mode must be 'requested' or 'upstream'", fullID))
 		}
 		errs = append(errs, ValidateCapabilities(fmt.Sprintf("virtual model %q: capabilities", fullID), vm.Capabilities)...)
+		errs = append(errs, ValidateContextManagement(fmt.Sprintf("virtual model %q", fullID), vm.ContextManagement)...)
+		for _, cls := range vm.Classes {
+			errs = append(errs, ValidateContextManagement(fmt.Sprintf("virtual model %q: class %q", fullID, cls.Name), cls.ContextManagement)...)
+		}
 		if vm.Capabilities != nil && vm.Capabilities.ChatCompletions != nil {
 			errs = append(errs, fmt.Errorf("virtual model %q: capabilities: chat_completions says how a provider serves a model; declare it on the target", fullID))
 		}
