@@ -145,7 +145,14 @@ func value(c *config.Capabilities, field string) any {
 		if c.ContextEditing == nil {
 			return nil
 		}
-		return slices.Clone(*c.ContextEditing)
+		v := slices.Clone(*c.ContextEditing)
+		if v == nil {
+			// A pointer to a nil slice is still a stated set value (the
+			// typed-nil spelling of stated-empty): normalize to [] so the
+			// diff treats it like SetFields/pick do, never as an unset field.
+			v = []string{}
+		}
+		return v
 	}
 	return nil
 }

@@ -59,7 +59,7 @@ func TestContextEditingDoesNotAffectDialectSelection(t *testing.T) {
 	type dispatch struct {
 		upstream string
 		primary  string
-		speaks  []string
+		speaks   []string
 		dialects []string
 	}
 	routed := func(model, dialect string, caps catalog.RequestCapabilities) dispatch {
