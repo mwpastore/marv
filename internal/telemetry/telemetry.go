@@ -50,10 +50,27 @@ type DecisionRecord struct {
 	// when the report is not a JSON array, so no count can be rendered. Empty when
 	// the feature was not involved.
 	ContextManagement string `json:"context_management,omitempty"`
-	UpstreamHost      string `json:"upstream_host,omitempty"` // host:port the last attempt was sent to
-	LocalOnly         bool   `json:"local_only"`
-	MatchedRule       string `json:"matched_rule,omitempty"`
-	UsedTopCatchAll   bool   `json:"used_top_catch_all,omitempty"`
+	// ContextSource says who performed the context editing on the request that
+	// survived: "native" when the upstream's own context_editing capability
+	// named the strategy and carried it, "emulated" when marv cleared the tool
+	// results itself on a route without native support (WI-16). Empty when the
+	// feature was not involved.
+	ContextSource string `json:"context_source,omitempty"`
+	// ClearedToolUses is the number of tool results marv's emulation pass
+	// replaced with the cleared marker, and ClearedInputTokens the estimated
+	// tokens that content carried. CacheReadTokens records what the upstream
+	// read from its own prompt cache when the response body carries one of the
+	// engine counters (llama.cpp timings.cache_n, Ollama
+	// prompt_eval_cached_count, vLLM usage.prompt_tokens_details.cached_tokens),
+	// beside cleared_input_tokens so the sweep economics get retuned from
+	// evidence rather than assumed.
+	ClearedToolUses    int    `json:"cleared_tool_uses,omitempty"`
+	ClearedInputTokens int    `json:"cleared_input_tokens,omitempty"`
+	CacheReadTokens    int    `json:"cache_read_tokens,omitempty"`
+	UpstreamHost       string `json:"upstream_host,omitempty"` // host:port the last attempt was sent to
+	LocalOnly          bool   `json:"local_only"`
+	MatchedRule        string `json:"matched_rule,omitempty"`
+	UsedTopCatchAll    bool   `json:"used_top_catch_all,omitempty"`
 	// StatePin says how upstream-held Responses API state steered the request: one of
 	// the StatePin* values, or "" when it did not. It is set as soon as the state decides
 	// something, so it is present on a request that was then refused or never reached an
@@ -217,9 +234,16 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 
 // The values of DecisionRecord.ContextManagement.
 const (
-	ContextManagementCarried = "carried" // a translated request forwarded the client's context_management edits
-	ContextManagementRefused = "refused" // the ask was rejected with a named 400: malformed edits, or a wire that cannot carry them
-	ContextManagementApplied = "applied" // bare note for an applied_edits report that is not a JSON array, so no count can be rendered
+	ContextManagementCarried  = "carried"  // a translated request forwarded the client's context_management edits
+	ContextManagementRefused  = "refused"  // the ask was rejected with a named 400: malformed edits, or a wire that cannot carry them
+	ContextManagementApplied  = "applied"  // bare note for an applied_edits report that is not a JSON array, so no count can be rendered
+	ContextManagementEmulated = "emulated" // marv's own pass cleared the tool results (route without native support)
+)
+
+// The values of DecisionRecord.ContextSource.
+const (
+	ContextSourceNative   = "native"   // the upstream's capability named the strategy and it was carried
+	ContextSourceEmulated = "emulated" // marv cleared the tool results itself before dispatch
 )
 
 // Collector aggregates slog structured logs, the byte-capped ring buffer, and Prometheus metrics.
@@ -513,6 +537,10 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"translated", rec.Translated,
 		"thinking_mapping", rec.ThinkingMapping,
 		"context_management", rec.ContextManagement,
+		"context_source", rec.ContextSource,
+		"cleared_tool_uses", rec.ClearedToolUses,
+		"cleared_input_tokens", rec.ClearedInputTokens,
+		"cache_read_tokens", rec.CacheReadTokens,
 		"upstream_host", rec.UpstreamHost,
 		"local_only", rec.LocalOnly,
 		"matched_rule", rec.MatchedRule,
