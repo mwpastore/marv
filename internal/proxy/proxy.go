@@ -430,6 +430,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 	var overflowBody []byte
 	var overflowHeaders http.Header
 	var overflowDialect string // dialect of the upstream that produced overflowBody
+	// Whether the client's request asked for context management (depends only on the
+	// client body, so it is computed once, outside the candidate loop). It decides
+	// where an upstream applied_edits report may go: the response body when asked,
+	// the X-Marv-Context-Management header and the decision record otherwise.
+	clientAskedContext := dialect.RequestAsksContextManagement(body)
 	var retryErr error
 	prevCandidateID := ""
 	attempts := 0
@@ -512,10 +517,6 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		// natively, or translate without any level adjustment).
 		rec.ThinkingMapping = ""
 		rec.ContextManagement = ""
-		// Whether the client's request asked for context management decides where an
-		// upstream applied_edits report may go: the response body when asked, the
-		// X-Marv-Context-Management header and the decision record otherwise.
-		clientAskedContext := dialect.RequestAsksContextManagement(body)
 		// pendingContextHeader carries the X-Marv-Context-Management value for an
 		// applied_edits report that could not go in the response body, set on the
 		// translated non-streaming success path and written just before the headers.
@@ -548,15 +549,18 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				switch {
 				case upstreamWire == dialect.Anthropic:
 					if clientAskedContext {
-						rec.ContextManagement = "carried"
+						rec.ContextManagement = telemetry.ContextManagementCarried
 					}
 				case clientAskedContext:
 					// Anthropic's context edits have no equivalent on this wire. Refuse by
 					// name (WI-14's rule: nothing is ever dropped quietly) rather than
 					// forwarding a body the upstream would silently ignore; a later
 					// candidate that speaks Anthropic may still carry it.
-					rewriteErr = fmt.Errorf("context_management cannot be carried to a %s upstream", upstreamWire)
-					rec.ContextManagement = "refused"
+					rewriteErr = fmt.Errorf("context_management edits (%s) cannot be carried to a %s upstream", strings.Join(contextEditTypeNames(body), ", "), upstreamWire)
+					// Named on the record so consumers can count refusals uniformly;
+					// it is cleared per candidate, so a later one that carries the ask
+					// overwrites it.
+					rec.ContextManagement = telemetry.ContextManagementRefused
 					s.logger.Debug("refused context_management the target wire does not take",
 						"request_id", reqID, "model", cand.CanonicalID, "upstream_dialect", string(upstreamWire))
 				}
@@ -568,6 +572,12 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					lastErr = fmt.Errorf("failed to translate %s request to %s for %s: %w", clientDialect, upstreamWire, cand.CanonicalID, rewriteErr)
 					lastTranslateErr = lastErr
 					translateClientMsg = fmt.Sprintf("failed to translate %s request to %s: %v", clientDialect, upstreamWire, rewriteErr)
+				}
+				// A refusal the translator named (malformed edits) is recorded as a
+				// refusal here: this candidate `continue`s, and a malformed edit fails
+				// for every candidate alike, so the record ends as a refusal.
+				if rec.ContextManagement == "" && clientAskedContext && errors.Is(rewriteErr, dialect.ErrUntranslatable) {
+					rec.ContextManagement = telemetry.ContextManagementRefused
 				}
 				continue
 			}
@@ -2423,6 +2433,29 @@ func copyAnthropicHeaders(dst, src http.Header) {
 	}
 }
 
+// contextEditTypeNames lists the type of each entry in the request body's
+// context_management.edits, for naming the ask in a refusal. Unparseable or
+// non-object entries yield nothing (the field itself is still named).
+func contextEditTypeNames(body []byte) []string {
+	var req struct {
+		ContextManagement struct {
+			Edits []struct {
+				Type string `json:"type"`
+			} `json:"edits"`
+		} `json:"context_management"`
+	}
+	if json.Unmarshal(body, &req) != nil {
+		return nil
+	}
+	names := make([]string, 0, len(req.ContextManagement.Edits))
+	for _, e := range req.ContextManagement.Edits {
+		if e.Type != "" {
+			names = append(names, e.Type)
+		}
+	}
+	return names
+}
+
 // contextEditsSummary renders an upstream applied_edits report for the
 // X-Marv-Context-Management header and the decision record: the number of edits
 // the upstream applied.
@@ -2431,11 +2464,11 @@ func contextEditsSummary(applied json.RawMessage) string {
 	if json.Unmarshal(applied, &edits) == nil {
 		return fmt.Sprintf("applied=%d", len(edits))
 	}
-	return "applied"
+	return telemetry.ContextManagementApplied
 }
 
 // noteContextEdit appends a context-management note to the decision-record field,
-// keeping "carried" and the report summary side by side.
+// keeping the carried/refused value and the report summary side by side.
 func noteContextEdit(current, note string) string {
 	if current == "" {
 		return note

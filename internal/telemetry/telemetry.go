@@ -42,9 +42,13 @@ type DecisionRecord struct {
 	Translated       bool      `json:"translated,omitempty"`       // true when cross-dialect translation ran
 	ThinkingMapping  string    `json:"thinking_mapping,omitempty"` // translation mapped a thinking level, e.g. "xhigh->high" (last translated attempt)
 	// ContextManagement reports what happened with Anthropic context editing on this
-	// request: "carried" when a translated request forwarded the client's edits, and/or
-	// "applied=<n>" when the upstream's applied_edits report was seen (and could not go
-	// in a streaming body). Empty when the feature was not involved.
+	// request: one of the ContextManagement* values ("carried" when a translated
+	// request forwarded the client's edits, "refused" when the ask was rejected with
+	// a named 400 — either malformed edits or a wire that cannot carry them), and/or
+	// an "applied=<n>" note when the upstream's applied_edits report was seen and
+	// could not go in a streaming or non-asked body. The bare "applied" note appears
+	// when the report is not a JSON array, so no count can be rendered. Empty when
+	// the feature was not involved.
 	ContextManagement string `json:"context_management,omitempty"`
 	UpstreamHost      string `json:"upstream_host,omitempty"` // host:port the last attempt was sent to
 	LocalOnly         bool   `json:"local_only"`
@@ -210,6 +214,13 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 	n += capabilityRejectionsBytes(r.CapabilityRejections)
 	return int64(n)
 }
+
+// The values of DecisionRecord.ContextManagement.
+const (
+	ContextManagementCarried = "carried" // a translated request forwarded the client's context_management edits
+	ContextManagementRefused = "refused" // the ask was rejected with a named 400: malformed edits, or a wire that cannot carry them
+	ContextManagementApplied = "applied" // bare note for an applied_edits report that is not a JSON array, so no count can be rendered
+)
 
 // Collector aggregates slog structured logs, the byte-capped ring buffer, and Prometheus metrics.
 // The values of DecisionRecord.StatePin, which are also the `state_pin` label values of

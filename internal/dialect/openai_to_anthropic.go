@@ -242,6 +242,10 @@ type anthropicContextManagement struct {
 	Edits []json.RawMessage `json:"edits"`
 }
 
+// contextManagementKey is the JSON key of the validated edits inside a
+// context_management object; the rest of the object is passed through untouched.
+const contextManagementKey = "edits"
+
 // anthropicContextReport is the upstream's answer: the top-level
 // context_management: {"applied_edits": [...]} of a /v1/messages response.
 type anthropicContextReport struct {
@@ -623,10 +627,17 @@ func translateContextManagementEdits(raw json.RawMessage) (json.RawMessage, erro
 		Edits []json.RawMessage `json:"edits"`
 	}
 	if err := json.Unmarshal(raw, &cm); err != nil || cm.Edits == nil {
-		return nil, fmt.Errorf("context_management must be an object with an \"edits\" array")
+		return nil, untranslatable("context_management must be an object with an \"edits\" array")
+	}
+	// Unknown top-level keys of the context_management object are carried through
+	// untouched; only "edits" is validated and reordered.
+	var passthrough map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &passthrough); err != nil {
+		return nil, untranslatable("context_management must be a JSON object")
 	}
 	others := make([]json.RawMessage, 0, len(cm.Edits))
-	var thinking []json.RawMessage
+	// Preallocated so "edits": [] marshals as [], never null.
+	thinking := make([]json.RawMessage, 0, len(cm.Edits))
 	for i, e := range cm.Edits {
 		var obj struct {
 			Type         string          `json:"type"`
@@ -635,10 +646,10 @@ func translateContextManagementEdits(raw json.RawMessage) (json.RawMessage, erro
 			ClearAtLeast json.RawMessage `json:"clear_at_least"`
 		}
 		if err := json.Unmarshal(e, &obj); err != nil {
-			return nil, fmt.Errorf("context_management edits[%d]: must be an object", i)
+			return nil, untranslatable("context_management edits[%d]: must be an object", i)
 		}
 		if !contextManagementEditTypes[obj.Type] {
-			return nil, fmt.Errorf("context_management edits[%d]: unknown edit type %s (supported: clear_tool_uses_20250919, clear_thinking_20251015, compact_20260112)", i, featureName(obj.Type))
+			return nil, untranslatable("context_management edits[%d]: unknown edit type %s (supported: clear_tool_uses_20250919, clear_thinking_20251015, compact_20260112)", i, featureName(obj.Type))
 		}
 		for _, f := range []struct {
 			name string
@@ -657,28 +668,49 @@ func translateContextManagementEdits(raw json.RawMessage) (json.RawMessage, erro
 		}
 		others = append(others, e)
 	}
-	return marshalNoEscapeHTML(anthropicContextManagement{Edits: append(thinking, others...)})
+	if passthrough == nil {
+		passthrough = map[string]json.RawMessage{}
+	}
+	editsRaw, err := marshalNoEscapeHTML(append(thinking, others...))
+	if err != nil {
+		return nil, untranslatable("re-encode context_management edits: %v", err)
+	}
+	passthrough[contextManagementKey] = editsRaw
+	return marshalNoEscapeHTML(passthrough)
 }
 
 // validateContextEditValue checks one trigger/keep/clear_at_least object of an edit:
 // a non-empty string type and a numeric value. Anything else is refused by name.
 func validateContextEditValue(editType, field string, raw json.RawMessage) error {
+	// Documented alternative shape: the bare string "all", documented for keep only
+	// (clear_thinking_20251015 takes keep: "all" to keep all thinking blocks). Only
+	// this string on this field; {"type": "all"} is not documented and stays refused,
+	// and trigger/clear_at_least stay object-only.
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		if s == "all" && field == "keep" {
+			return nil
+		}
+		return untranslatable("context_management edit %s: field %s must be an object (or the string \"all\" for keep)", featureName(editType), field)
+	}
 	var v struct {
 		Type  string          `json:"type"`
 		Value json.RawMessage `json:"value"`
 	}
 	if err := json.Unmarshal(raw, &v); err != nil {
-		return fmt.Errorf("context_management edit %s: field %s must be an object", featureName(editType), field)
+		return untranslatable("context_management edit %s: field %s must be an object", featureName(editType), field)
 	}
 	if v.Type == "" {
-		return fmt.Errorf("context_management edit %s: field %s.type must be a non-empty string", featureName(editType), field)
+		return untranslatable("context_management edit %s: field %s.type must be a non-empty string", featureName(editType), field)
 	}
 	if len(bytes.TrimSpace(v.Value)) == 0 {
-		return fmt.Errorf("context_management edit %s: field %s.value is required", featureName(editType), field)
+		return untranslatable("context_management edit %s: field %s.value is required", featureName(editType), field)
 	}
-	var num float64
-	if err := json.Unmarshal(v.Value, &num); err != nil {
-		return fmt.Errorf("context_management edit %s: field %s.value must be a number", featureName(editType), field)
+	// *float64, not float64: unmarshalling JSON null into a float64 succeeds, so a
+	// bare nil check is what rejects "value": null.
+	var num *float64
+	if err := json.Unmarshal(v.Value, &num); err != nil || num == nil {
+		return untranslatable("context_management edit %s: field %s.value must be a number", featureName(editType), field)
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package dialect
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -49,6 +50,61 @@ func TestTranslateRequestCarriesContextManagement(t *testing.T) {
 	}
 }
 
+func TestTranslateRequestCarriesKeepAllString(t *testing.T) {
+	// Documented alternative shape: clear_thinking_20251015 takes keep: "all"
+	// (keep all thinking blocks). It must reach the upstream intact, not be
+	// refused as a non-object keep.
+	body := []byte(`{
+		"model": "virtual/coder",
+		"messages": [{"role": "user", "content": "Hi"}],
+		"context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+	}`)
+	out, err := TranslateRequest(OpenAI, Anthropic, body, "claude-opus-5-5", nil)
+	if err != nil {
+		t.Fatalf("TranslateRequest: %v", err)
+	}
+	if !strings.Contains(string(out), `"keep":"all"`) {
+		t.Fatalf(`keep: "all" not carried intact: %s`, out)
+	}
+}
+
+func TestTranslateRequestEmptyEditsMarshalAsArray(t *testing.T) {
+	// An empty edits list must forward as [], never as null: a nil slice would
+	// marshal to "edits": null and Anthropic rejects it.
+	body := []byte(`{
+		"model": "virtual/coder",
+		"messages": [{"role": "user", "content": "Hi"}],
+		"context_management": {"edits": []}
+	}`)
+	out, err := TranslateRequest(OpenAI, Anthropic, body, "claude-opus-5-5", nil)
+	if err != nil {
+		t.Fatalf("TranslateRequest: %v", err)
+	}
+	if !strings.Contains(string(out), `"edits":[]`) {
+		t.Fatalf(`empty edits must marshal as [], got: %s`, out)
+	}
+	if strings.Contains(string(out), `"edits":null`) {
+		t.Fatalf(`empty edits marshalled as null: %s`, out)
+	}
+}
+
+func TestTranslateRequestCarriesUnknownContextManagementKeys(t *testing.T) {
+	// Unknown top-level keys of the context_management object pass through to the
+	// forwarded body untouched; only "edits" is validated and reordered.
+	body := []byte(`{
+		"model": "virtual/coder",
+		"messages": [{"role": "user", "content": "Hi"}],
+		"context_management": {"edits": [{"type": "compact_20260112"}], "future_scope": "session"}
+	}`)
+	out, err := TranslateRequest(OpenAI, Anthropic, body, "claude-opus-5-5", nil)
+	if err != nil {
+		t.Fatalf("TranslateRequest: %v", err)
+	}
+	if !strings.Contains(string(out), `"future_scope":"session"`) {
+		t.Fatalf("unknown context_management key not carried through: %s", out)
+	}
+}
+
 func TestTranslateRequestCarriesCompactEdit(t *testing.T) {
 	// Until the WI-15 context_editing capability exists, all three strategies are
 	// mappable for an Anthropic upstream, including compact_20260112.
@@ -92,6 +148,20 @@ func TestTranslateRequestRefusesMalformedContextManagement(t *testing.T) {
 			cm:         `{"edits": {"type": "compact_20260112"}}`,
 			wantSubstr: []string{"edits"},
 		},
+		{
+			// {"type": "all"} is NOT a documented keep shape; only the bare string
+			// "all" is accepted. Objects still require a numeric value.
+			name:       "keep object type all without numeric value",
+			cm:         `{"edits": [{"type": "clear_thinking_20251015", "keep": {"type": "all"}}]}`,
+			wantSubstr: []string{"clear_thinking_20251015", "keep.value"},
+		},
+		{
+			// json.Unmarshal("null", &float64) succeeds, so the numeric check must
+			// go through *float64 to reject an explicit null value.
+			name:       "trigger value null",
+			cm:         `{"edits": [{"type": "clear_tool_uses_20250919", "trigger": {"type": "input_tokens", "value": null}}]}`,
+			wantSubstr: []string{"clear_tool_uses_20250919", "trigger.value"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,6 +169,9 @@ func TestTranslateRequestRefusesMalformedContextManagement(t *testing.T) {
 			_, err := TranslateRequest(OpenAI, Anthropic, body, "claude-opus-5-5", nil)
 			if err == nil {
 				t.Fatalf("expected a named refusal, got nil error")
+			}
+			if !errors.Is(err, ErrUntranslatable) {
+				t.Fatalf("malformed-edit refusal must be ErrUntranslatable, got %T: %v", err, err)
 			}
 			for _, sub := range tc.wantSubstr {
 				if !strings.Contains(err.Error(), sub) {

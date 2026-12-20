@@ -20,11 +20,11 @@ import (
 // applied_edits report, and refuses by name what it cannot carry.
 
 type cmUpstream struct {
-	mu     sync.Mutex
-	body   string
-	beta   string
+	mu      sync.Mutex
+	body    string
+	beta    string
 	version string
-	answer string // response body for /v1/messages
+	answer  string // response body for /v1/messages
 }
 
 func (u *cmUpstream) handler(t *testing.T) http.HandlerFunc {
@@ -155,7 +155,7 @@ func TestContextManagementCarriedOnTranslatedPath(t *testing.T) {
 		t.Errorf("applied_edits not relayed in body: %s", respBody)
 	}
 	recs := tel.RingBuffer().Recent(1)
-	if len(recs) != 1 || recs[0].ContextManagement != "carried" {
+	if len(recs) != 1 || recs[0].ContextManagement != telemetry.ContextManagementCarried {
 		t.Errorf("decision record: want carried, got %+v", recs)
 	}
 }
@@ -188,10 +188,11 @@ func TestContextManagementReportHeaderWhenClientDidNotAsk(t *testing.T) {
 }
 
 // A malformed edits entry is refused with a 400 naming the edit and field; the
-// upstream is never asked, and nothing is coerced to a default.
+// upstream is never asked, and nothing is coerced to a default. The decision
+// record marks the refusal so consumers can count refusals uniformly.
 func TestContextManagementMalformedIsNamed400(t *testing.T) {
 	up := &cmUpstream{}
-	srv, _ := newCMProxy(t, up)
+	srv, tel := newCMProxy(t, up)
 	body := `{"model":"virtual/to_anth","messages":[{"role":"user","content":"Hi"}],"context_management":{"edits":[{"type":"clear_tool_uses_20250919","trigger":{"type":"input_tokens","value":"many"}}]}}`
 	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
 	if err != nil {
@@ -210,6 +211,10 @@ func TestContextManagementMalformedIsNamed400(t *testing.T) {
 	up.mu.Unlock()
 	if asked != "" {
 		t.Errorf("upstream was asked despite the malformed edit: %s", asked)
+	}
+	recs := tel.RingBuffer().Recent(1)
+	if len(recs) != 1 || recs[0].ContextManagement != telemetry.ContextManagementRefused {
+		t.Errorf("decision record: want refused, got %+v", recs)
 	}
 }
 
@@ -281,13 +286,16 @@ virtual_providers:
 	if !strings.Contains(string(respBody), "context_management") {
 		t.Errorf("400 does not name context_management: %s", respBody)
 	}
+	if !strings.Contains(string(respBody), "compact_20260112") {
+		t.Errorf("400 does not name the requested edit type: %s", respBody)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if asked {
 		t.Error("unmappable ask reached the upstream instead of a named refusal")
 	}
 	recs := tel.RingBuffer().Recent(1)
-	if len(recs) != 1 || recs[0].ContextManagement != "refused" {
+	if len(recs) != 1 || recs[0].ContextManagement != telemetry.ContextManagementRefused {
 		t.Errorf("decision record: want refused, got %+v", recs)
 	}
 }
