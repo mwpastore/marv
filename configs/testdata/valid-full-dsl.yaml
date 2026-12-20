@@ -93,6 +93,7 @@ providers:
           chat_completions: true
           responses_api: false
           hosted_tools: []
+          context_editing: [clear_tool_uses, clear_thinking, compact]
 
   openai:
     endpoint:

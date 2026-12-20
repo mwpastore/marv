@@ -47,7 +47,7 @@
 #
 # The request-form and Responses API fields (`thinking_form`,
 # `sampling_params`, `output_limit_field`, `chat_completions`,
-# `responses_api`, `hosted_tools`)
+# `responses_api`, `hosted_tools`, `context_editing`)
 # are deliberately not carried as table values (issue #83 gap 3, declined
 # 2026-12-14): the name rules in internal/dialect stay the documented last
 # resort for the request forms — they apply only when the field is unset at

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -311,6 +312,20 @@ func applyDefaults(cfg *Config) {
 		}
 		if p.DiscoverInterval.Duration == 0 {
 			p.DiscoverInterval.Duration = 30 * time.Second
+		}
+		// Name-defaulted context_editing (issue #152): the provider named
+		// anthropic serves all three strategies natively. Injected only while
+		// the operator left context_editing unstated — a stated value, including
+		// a stated-empty list (a gateway that strips compact, say), wins — and
+		// runtime discovery and per-model config still outrank it. The clone
+		// keeps the injected slice from aliasing the shared providerDefaults
+		// table.
+		if def.defaultContextEditing != nil && (p.DefaultCapabilities == nil || p.DefaultCapabilities.ContextEditing == nil) {
+			if p.DefaultCapabilities == nil {
+				p.DefaultCapabilities = &Capabilities{}
+			}
+			v := slices.Clone(def.defaultContextEditing)
+			p.DefaultCapabilities.ContextEditing = &v
 		}
 	}
 

@@ -199,6 +199,11 @@ func TestAnthropicProviderProbedOnAnthropicWire(t *testing.T) {
 	if c := checkOf(r, "hosted_tools"); c.Field != "" {
 		t.Errorf("hosted_tools check = %+v; the Anthropic wire must not probe it", c)
 	}
+	// context_editing is never probed either (issue #152): discovery reads it
+	// from the Models API, and no probe check can set it.
+	if c := checkOf(r, "context_editing"); c.Field != "" {
+		t.Errorf("context_editing check = %+v; the Anthropic wire must not probe it", c)
+	}
 }
 
 // The rule right: claude-opus-4-5 takes manual thinking and sampling params,

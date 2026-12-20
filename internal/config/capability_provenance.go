@@ -62,6 +62,7 @@ var CapabilityFields = []string{
 	"chat_completions",
 	"responses_api",
 	"hosted_tools",
+	"context_editing",
 }
 
 // SetFields returns the names of the fields c sets (non-nil), in
@@ -85,6 +86,7 @@ func (c *Capabilities) SetFields() []string {
 		c.ChatCompletions != nil,
 		c.ResponsesAPI != nil,
 		c.HostedTools != nil,
+		c.ContextEditing != nil,
 	}
 	var out []string
 	for i, ok := range set {

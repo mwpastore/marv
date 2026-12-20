@@ -184,6 +184,7 @@ func cloneCapabilities(c *Capabilities) *Capabilities {
 		ChatCompletions:   cloneBoolPtr(c.ChatCompletions),
 		ResponsesAPI:      cloneBoolPtr(c.ResponsesAPI),
 		HostedTools:       cloneStringsPtr(c.HostedTools),
+		ContextEditing:    cloneStringsPtr(c.ContextEditing),
 	}
 }
 

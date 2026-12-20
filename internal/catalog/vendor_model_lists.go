@@ -140,16 +140,18 @@ type deepSeekEffortWire struct {
 }
 
 // anthropicModelCapabilitiesWire mirrors the subset of Anthropic's
-// ModelCapabilities object marv maps (issue #34): image_input,
-// structured_outputs, effort and thinking. Members stay raw so one malformed
-// sub-object cannot sink its siblings. The API states more (batch, citations,
-// code_execution, context_management, pdf_input, server_tools); nothing else
-// lines up with current Capabilities fields.
+// ModelCapabilities object marv maps (issue #34, issue #152): image_input,
+// structured_outputs, effort, thinking and context_management. Members stay
+// raw so one malformed sub-object cannot sink its siblings. The API states
+// more (the object carries eleven members: async_tools, batch, citations,
+// code_execution, pdf_input, server_tools and others); nothing else lines up
+// with current Capabilities fields.
 type anthropicModelCapabilitiesWire struct {
 	ImageInput        json.RawMessage `json:"image_input"`
 	StructuredOutputs json.RawMessage `json:"structured_outputs"`
 	Effort            json.RawMessage `json:"effort"`
 	Thinking          json.RawMessage `json:"thinking"`
+	ContextManagement json.RawMessage `json:"context_management"`
 }
 
 // anthropicEffortStates mirrors the effort (reasoning_effort) capability: an
@@ -176,6 +178,65 @@ type anthropicThinkingStates struct {
 type anthropicThinkingTypes struct {
 	Adaptive json.RawMessage `json:"adaptive"`
 	Enabled  json.RawMessage `json:"enabled"`
+}
+
+// anthropicContextManagementStates mirrors the context_management capability
+// (issue #152): an overall support gate plus one states object per strategy,
+// keyed by the exact wire strings (shape verified against the live Models API
+// on 2026-12-21). Members stay raw and are decoded on their own, so a
+// malformed member degrades only what that member states. A stated
+// per-strategy false is vendor knowledge — stated unsupported, never unknown.
+type anthropicContextManagementStates struct {
+	Supported     json.RawMessage `json:"supported"`
+	ClearToolUses json.RawMessage `json:"clear_tool_uses_20250919"`
+	ClearThinking json.RawMessage `json:"clear_thinking_20251015"`
+	Compact       json.RawMessage `json:"compact_20260112"`
+}
+
+// strategies maps the stated context_management object onto the context_editing
+// strategy set, or nil when the answer is not stated. The overall gate comes
+// first, as it does for effort: context_management stated unsupported is a
+// stated-empty set whatever the strategies say, and an unstated gate leaves
+// the field unknown even when a strategy member is stated. Otherwise each
+// strategy member states its own verdict and the result is the set of
+// strategies stated true — possibly empty, when every stated strategy is
+// false. With the gate stated true but no strategy member stated at all the
+// field stays unknown, exactly like effort.supported=true with no per-level
+// flags.
+func (s anthropicContextManagementStates) strategies() *[]string {
+	var supported bool
+	if !tryDecodeLenient(s.Supported, &supported) {
+		return nil
+	}
+	if !supported {
+		empty := []string{}
+		return &empty
+	}
+	out := []string{}
+	statedAny := false
+	for _, m := range []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{config.ContextEditingClearToolUses, s.ClearToolUses},
+		{config.ContextEditingClearThinking, s.ClearThinking},
+		{config.ContextEditingCompact, s.Compact},
+	} {
+		var sup capabilitySupport
+		if !tryDecodeLenient(m.raw, &sup) || sup.Supported == nil {
+			continue
+		}
+		statedAny = true
+		if *sup.Supported {
+			out = append(out, m.name)
+		}
+	}
+	if !statedAny {
+		// Gate stated true but no strategy member stated: unknown, like
+		// effort.supported=true with no per-level flags.
+		return nil
+	}
+	return &out
 }
 
 // supported returns the overall gate, or nil when it is absent or not a bool.
@@ -335,7 +396,9 @@ type openRouterReasoning struct {
 //     effort.supported stated false mapping to a stated-empty set (no levels
 //     accepted, issue #73);
 //     capabilities.thinking.types.adaptive / .enabled -> ThinkingForm (see
-//     anthropicThinkingStates.form);
+//     anthropicThinkingStates.form); capabilities.context_management ->
+//     ContextEditing per strategy (issue #152), with a stated per-strategy
+//     false resolving to stated-unsupported, not unknown;
 //   - Mistral max_context_length / DeepSeek context_window -> ContextWindow
 //     ONLY, in the same lowest tier as OpenRouter context_length (they are
 //     synonyms of it and no vendor serves more than one, so the tier order
@@ -494,6 +557,19 @@ func vendorEntryCaps(item modelListEntry) *config.Capabilities {
 					// stated-empty set (pointer to empty), never as unknown.
 					empty := []string{}
 					caps.ThinkingLevels = &empty
+					stated = true
+				}
+			}
+			// Anthropic capabilities.context_management (issue #152): a states
+			// object keyed by the exact wire strings. A stated per-strategy false
+			// is vendor knowledge — stated unsupported, never unknown — so the
+			// mapped set may be smaller than the provider default (the
+			// discriminating live case: compact_20260112 stated false on
+			// claude-opus-4-5-20251101 and claude-haiku-4-5-20251001).
+			var ctxMgmt anthropicContextManagementStates
+			if tryDecodeLenient(wire.ContextManagement, &ctxMgmt) {
+				if strategies := ctxMgmt.strategies(); strategies != nil {
+					caps.ContextEditing = strategies
 					stated = true
 				}
 			}

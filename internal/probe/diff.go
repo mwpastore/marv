@@ -141,6 +141,18 @@ func value(c *config.Capabilities, field string) any {
 			return nil
 		}
 		return slices.Clone(*c.HostedTools)
+	case "context_editing":
+		if c.ContextEditing == nil {
+			return nil
+		}
+		v := slices.Clone(*c.ContextEditing)
+		if v == nil {
+			// A pointer to a nil slice is still a stated set value (the
+			// typed-nil spelling of stated-empty): normalize to [] so the
+			// diff treats it like SetFields/pick do, never as an unset field.
+			v = []string{}
+		}
+		return v
 	}
 	return nil
 }
@@ -197,6 +209,14 @@ func pick(observed, resolved *config.Capabilities, fields []string) *config.Capa
 					v = []string{}
 				}
 				out.HostedTools = &v
+			}
+		case "context_editing":
+			if c.ContextEditing != nil {
+				v := slices.Clone(*c.ContextEditing)
+				if v == nil {
+					v = []string{}
+				}
+				out.ContextEditing = &v
 			}
 		}
 	}
