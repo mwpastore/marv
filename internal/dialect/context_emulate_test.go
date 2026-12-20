@@ -172,3 +172,135 @@ func TestEmulateSkipsBelowFloor(t *testing.T) {
 		t.Fatal("skipped pass must return the body unchanged")
 	}
 }
+
+// The keep window slides: a result kept on turn t becomes eligible on turn
+// t+1 and is cleared there. This pins the honest limit of stateless
+// determinism — the pass is idempotent, NOT monotonic across a conversation
+// (design section 6).
+func TestEmulateKeepWindowSlides(t *testing.T) {
+	mk := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	result := func(i int) json.RawMessage {
+		return mk(map[string]any{
+			"role": "user",
+			"content": []map[string]any{
+				{"type": "tool_result", "tool_use_id": "tu" + string(rune('0'+i)), "content": bigResult("r")},
+			},
+		})
+	}
+	turn1 := mk(map[string]any{"messages": []json.RawMessage{result(0), result(1), result(2), result(3)}})
+	opts := ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 10}
+
+	res1, err := EmulateToolResultClear(turn1, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res1.Changed || res1.Cleared != 1 {
+		t.Fatalf("turn 1: want 1 cleared (oldest of 4, keep 3), got %+v", res1)
+	}
+
+	// Turn 2 appends a fifth result: the previously kept result 1 is now
+	// outside the keep window and must be cleared alongside result 0.
+	turn2 := mk(map[string]any{"messages": []json.RawMessage{result(0), result(1), result(2), result(3), result(4)}})
+	res2, err := EmulateToolResultClear(turn2, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res2.Changed || res2.Cleared != 2 {
+		t.Fatalf("turn 2: want 2 cleared (slide exposed one more), got %+v", res2)
+	}
+	if !strings.Contains(string(res2.Body), ToolResultClearedMarker) {
+		t.Fatal("turn 2: marker missing")
+	}
+}
+
+// The gain bound, asserted as a bound: a sweep runs only when the emulatable
+// mass clears the floor, and what it frees is at least the floor. The pass
+// does NOT pace itself — a stateless replay over the same transcript sweeps
+// again every time (that is the documented behaviour until WI-09 lands).
+func TestEmulateGainBoundNotFrequency(t *testing.T) {
+	mk := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	result := func(i int) json.RawMessage {
+		return mk(map[string]any{
+			"role": "user",
+			"content": []map[string]any{
+				{"type": "tool_result", "tool_use_id": "tu" + string(rune('0'+i)), "content": bigResult("r")},
+			},
+		})
+	}
+	body := mk(map[string]any{"messages": []json.RawMessage{result(0), result(1), result(2), result(3)}})
+
+	// Mass below the floor: skipped, body byte-identical.
+	skip, err := EmulateToolResultClear(body, ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 1_000_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skip.Changed || string(skip.Body) != string(body) {
+		t.Fatalf("below-floor sweep must leave the body unchanged: %+v", skip)
+	}
+
+	// Mass at or above the floor: the sweep runs and frees at least the floor.
+	run, err := EmulateToolResultClear(body, ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !run.Changed || run.FreedTokens < 10 {
+		t.Fatalf("sweep must free at least the floor: %+v", run)
+	}
+	// Stateless: the same input sweeps again (no frequency claim).
+	again, err := EmulateToolResultClear(body, ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Changed || again.Cleared != run.Cleared {
+		t.Fatalf("stateless pass must sweep the same mass again: %+v vs %+v", again, run)
+	}
+}
+
+// A status:"running" call is never touched, and a block already carrying the
+// marker is never cleared again.
+func TestEmulateRunningAndMarkerCarriersUntouched(t *testing.T) {
+	mk := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	body := mk(map[string]any{"messages": []json.RawMessage{
+		mk(map[string]any{"role": "user", "content": []map[string]any{
+			{"type": "tool_result", "tool_use_id": "tu0", "status": "running", "content": bigResult("r")},
+		}}),
+		mk(map[string]any{"role": "user", "content": []map[string]any{
+			{"type": "tool_result", "tool_use_id": "tu1", "content": ToolResultClearedMarker},
+		}}),
+		mk(map[string]any{"role": "user", "content": []map[string]any{
+			{"type": "tool_result", "tool_use_id": "tu2", "content": bigResult("r")},
+		}}),
+		mk(map[string]any{"role": "user", "content": []map[string]any{
+			{"type": "tool_result", "tool_use_id": "tu3", "content": bigResult("r")},
+		}}),
+	}})
+	res, err := EmulateToolResultClear(body, ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Completed, eligible, outside the keep window: only tu0 (running) and tu1
+	// (marker) are exempt, so tu2 is the one clearable result... but the newest
+	// completed (tu3) is protected and tu2 sits inside the keep-3 window too,
+	// so nothing clears.
+	if res.Changed {
+		t.Fatalf("running and marker-carrier results must never clear: %+v", res)
+	}
+}

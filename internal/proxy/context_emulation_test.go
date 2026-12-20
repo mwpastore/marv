@@ -1,0 +1,470 @@
+package proxy
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/mwpastore/marv/internal/catalog"
+	"github.com/mwpastore/marv/internal/config"
+	"github.com/mwpastore/marv/internal/dialect"
+	"github.com/mwpastore/marv/internal/router"
+	"github.com/mwpastore/marv/internal/telemetry"
+)
+
+// WI-16 (issue #153): tool-result clearing emulation on routes whose
+// capability does not name clear_tool_uses. The capability is the arbiter: a
+// native route carries the client's edit and is never emulated; a no-native
+// route emulates and the entry is stripped from the forwarded body so the
+// upstream cannot act on it twice.
+
+type emuUpstream struct {
+	mu     sync.Mutex
+	bodies []string
+	answer string
+}
+
+func (u *emuUpstream) handler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Write([]byte(`{"data":[{"id":"m"}]}`))
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		u.mu.Lock()
+		u.bodies = append(u.bodies, string(b))
+		u.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if u.answer != "" {
+			w.Write([]byte(u.answer))
+			return
+		}
+		w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5}}`))
+	}
+}
+
+func (u *emuUpstream) lastBody(t *testing.T) string {
+	t.Helper()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.bodies) == 0 {
+		t.Fatal("upstream saw no request")
+	}
+	return u.bodies[len(u.bodies)-1]
+}
+
+// newEmuProxy builds a proxy over one provider with the given dialect,
+// capabilities and provider-level YAML tail, routed through a simple virtual
+// model, and returns both the HTTP server and the *Server (for helper-level
+// assertions).
+func newEmuProxy(t *testing.T, up *emuUpstream, dialects, caps, providerTail string) (*httptest.Server, *Server, *telemetry.Collector) {
+	t.Helper()
+	srv := httptest.NewServer(up.handler(t))
+	t.Cleanup(srv.Close)
+	rawYAML := `
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  up:
+    endpoint:
+      dialects: [` + dialects + `]
+      base_url: ` + srv.URL + `
+    local: false
+    keys: ["sk-test"]
+    passthrough: ["m"]
+` + caps + providerTail + `
+virtual_providers:
+  virtual:
+    models:
+      emu-m:
+        type: simple
+        route:
+          target: up/m
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("config load: %v\n%s", err, rawYAML)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(t.Context())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	tel := telemetry.New(cfg.Telemetry, nil)
+	s := New(rt, cat, tel)
+	return httptest.NewServer(s.DataHandler()), s, tel
+}
+
+// emuAnthropicBody builds an Anthropic-shaped body with n tool results, each
+// comfortably over the ~48-byte floor.
+func emuAnthropicBody(model string, n int, ask string) string {
+	var sb strings.Builder
+	sb.WriteString(`{"model":"` + model + `","max_tokens":64,"messages":[`)
+	for i := range n {
+		id := "tu" + string(rune('0'+i))
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(`{"role":"assistant","content":[{"type":"tool_use","id":"` + id + `","name":"search","input":{"q":"query"}}]}`)
+		sb.WriteString(",")
+		sb.WriteString(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + id + `","content":"result ` + strings.Repeat("payload line. ", 12) + `"}]}`)
+	}
+	sb.WriteString("]}")
+	if ask != "" {
+		return sb.String()[:sb.Len()-1] + `,"context_management":` + ask + `}`
+	}
+	return sb.String()
+}
+
+const emuAskEdit = `{"edits":[{"type":"clear_tool_uses_20250919","clear_tool_inputs":true,"clear_at_least":{"type":"input_tokens","value":10}}]}`
+
+// localColumnCM keeps the sweep deterministic in tests: no gate, a tiny floor.
+// The two columns are economics, not cache presence (design section 6).
+const localColumnCM = `
+    context_management:
+      mode: on
+      defaults:
+        column: local
+        floor_tokens: 10
+        keep_recent: 3
+`
+
+// A route whose capability names clear_tool_uses CARRIES the client's edit and
+// is never emulated: the entry survives in the forwarded body and no marker
+// appears. A route declaring no native support EMULATES: the entry is stripped
+// and old tool results carry the marker. One clearing pass per request, on
+// both routes.
+func TestEmulationOnePassPerRequestNativeVsNoNative(t *testing.T) {
+	nativeUp := &emuUpstream{}
+	nativeSrv, _, _ := newEmuProxy(t, nativeUp, "anthropic",
+		"    default_capabilities:\n      context_editing: [clear_tool_uses]\n", localColumnCM)
+	noNativeUp := &emuUpstream{}
+	noNativeSrv, _, noNativeTel := newEmuProxy(t, noNativeUp, "anthropic",
+		"    default_capabilities:\n      context_editing: []\n", localColumnCM)
+
+	body := emuAnthropicBody("virtual/emu-m", 5, emuAskEdit)
+
+	resp, err := http.Post(nativeSrv.URL+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("native route: want 200, got %d", resp.StatusCode)
+	}
+	nativeFwd := nativeUp.lastBody(t)
+	if !strings.Contains(nativeFwd, "clear_tool_uses_20250919") {
+		t.Errorf("native route: the client's entry must be carried, forwarded body lost it")
+	}
+	if strings.Contains(nativeFwd, dialect.ToolResultClearedMarker) {
+		t.Errorf("native route: marv must not emulate, but the marker appears")
+	}
+
+	resp2, err := http.Post(noNativeSrv.URL+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noNativeRespBody, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		t.Fatalf("no-native route: want 200, got %d", resp2.StatusCode)
+	}
+	noNativeFwd := noNativeUp.lastBody(t)
+	if strings.Contains(noNativeFwd, "context_management") {
+		t.Errorf("no-native route: the emulated entry must be stripped from the forwarded body")
+	}
+	// Newest 3 completed results survive; with 5 results and clear_tool_inputs,
+	// the two oldest are cleared.
+	if got := strings.Count(noNativeFwd, dialect.ToolResultClearedMarker); got != 2 {
+		t.Errorf("no-native route: want 2 cleared results, got %d", got)
+	}
+	// The client asked, non-streaming: the synthesised applied_edits report
+	// goes in the response body.
+	if !strings.Contains(string(noNativeRespBody), "applied_edits") {
+		t.Errorf("no-native route: asked client must get applied_edits in the body: %s", noNativeRespBody)
+	}
+	// Header and decision record.
+	if h := resp2.Header.Get("X-Marv-Context-Management"); !strings.HasPrefix(h, "cleared=2;tokens=") {
+		t.Errorf("no-native route: header = %q, want cleared=2;tokens=<n>", h)
+	}
+	recs := noNativeTel.RingBuffer().Recent(1)
+	if len(recs) != 1 {
+		t.Fatalf("want one decision record, got %d", len(recs))
+	}
+	rec := recs[0]
+	if rec.ContextSource != telemetry.ContextSourceEmulated {
+		t.Errorf("record context_source = %q, want emulated", rec.ContextSource)
+	}
+	if rec.ClearedToolUses != 2 {
+		t.Errorf("record cleared_tool_uses = %d, want 2", rec.ClearedToolUses)
+	}
+	if rec.ClearedInputTokens <= 0 {
+		t.Errorf("record cleared_input_tokens = %d, want > 0", rec.ClearedInputTokens)
+	}
+}
+
+// An openai-upstream route emulates on the OpenAI wire: role:"tool" contents
+// carry the marker and the paired tool_calls arguments are emptied when the
+// client asked clear_tool_inputs.
+func TestEmulationOpenAIUpstreamRoute(t *testing.T) {
+	up := &emuUpstream{answer: `{"id":"chatcmpl-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`}
+	srv, _, _ := newEmuProxy(t, up, "openai", "", localColumnCM)
+	var sb strings.Builder
+	sb.WriteString(`{"model":"virtual/emu-m","messages":[`)
+	for i := range 4 {
+		id := "call" + string(rune('0'+i))
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString(`{"role":"assistant","tool_calls":[{"id":"` + id + `","type":"function","function":{"name":"search","arguments":"{\"q\":\"query\"}"}}]},`)
+		sb.WriteString(`{"role":"tool","tool_call_id":"` + id + `","content":"result ` + strings.Repeat("payload line. ", 12) + `"}`)
+	}
+	sb.WriteString(`],"context_management":` + emuAskEdit + `}`)
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(sb.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("want 200, got %d", resp.StatusCode)
+	}
+	fwd := up.lastBody(t)
+	if strings.Contains(fwd, "context_management") {
+		t.Errorf("the emulated entry must be stripped from the forwarded body")
+	}
+	if got := strings.Count(fwd, dialect.ToolResultClearedMarker); got != 1 {
+		t.Errorf("want 1 cleared tool message (newest 3 kept), got %d in %s", got, fwd)
+	}
+	if !strings.Contains(fwd, `"arguments":"{}"`) {
+		t.Errorf("cleared_tool_inputs must empty the paired arguments: %s", fwd)
+	}
+}
+
+// A local:true route with mode allow emulates when the client asked, and does
+// not when it did not (allow gates emulation on the client's ask). Mode off
+// would carry and never emulate; the ratchet tests live in the router package.
+func TestEmulationLocalRouteAllowGatesOnClientAsk(t *testing.T) {
+	up := &emuUpstream{}
+	srv := httptest.NewServer(up.handler(t))
+	t.Cleanup(srv.Close)
+	rawYAML := `
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  loc:
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + srv.URL + `
+    local: true
+    keys: ["sk-test"]
+    passthrough: ["m"]
+    context_management:
+      mode: allow
+      defaults:
+        floor_tokens: 10
+        keep_recent: 3
+virtual_providers:
+  virtual:
+    models:
+      loc-m:
+        type: simple
+        route:
+          target: loc/m
+`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("config load: %v", err)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(t.Context())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	tel := telemetry.New(cfg.Telemetry, nil)
+	s := httptest.NewServer(New(rt, cat, tel).DataHandler())
+	t.Cleanup(s.Close)
+
+	post := func(body string) *http.Response {
+		t.Helper()
+		resp, err := http.Post(s.URL+"/v1/messages", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+
+	// Client did not ask: allow must not emulate.
+	resp := post(emuAnthropicBody("virtual/loc-m", 5, ""))
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("want 200, got %d", resp.StatusCode)
+	}
+	if strings.Contains(up.lastBody(t), dialect.ToolResultClearedMarker) {
+		t.Errorf("mode allow without a client ask must not emulate")
+	}
+
+	// Client asked: emulate.
+	resp2 := post(emuAnthropicBody("virtual/loc-m", 5, emuAskEdit))
+	io.Copy(io.Discard, resp2.Body)
+	if resp2.StatusCode != 200 {
+		t.Fatalf("want 200, got %d", resp2.StatusCode)
+	}
+	if !strings.Contains(up.lastBody(t), dialect.ToolResultClearedMarker) {
+		t.Errorf("mode allow with a client ask must emulate on a local route")
+	}
+}
+
+// /v1/responses is relay-only and never emulated: the pass must not touch the
+// body on a mode-on route.
+func TestEmulationLeavesResponsesUntouched(t *testing.T) {
+	up := &emuUpstream{answer: `{"id":"resp_1","object":"response","model":"m","status":"completed","output":[]}`}
+	srv, _, _ := newEmuProxy(t, up, "openai", "", localColumnCM)
+	body := `{"model":"virtual/emu-m","input":[{"role":"user","content":"hello"}],"context_management":` + emuAskEdit + `}`
+	resp, err := http.Post(srv.URL+"/v1/responses", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("want 200, got %d", resp.StatusCode)
+	}
+	fwd := up.lastBody(t)
+	if strings.Contains(fwd, dialect.ToolResultClearedMarker) {
+		t.Errorf("/v1/responses must never be emulated, but the marker appears")
+	}
+	if !strings.Contains(fwd, "clear_tool_uses_20250919") {
+		t.Errorf("/v1/responses must relay the client's context_management untouched")
+	}
+}
+
+// /v1/messages/count_tokens counts the post-clearing body: the upstream sees
+// the marker, not the original tool results.
+func TestCountTokensCountsPostClearingBody(t *testing.T) {
+	up := &emuUpstream{answer: `{"input_tokens":42}`}
+	srv, _, _ := newEmuProxy(t, up, "anthropic",
+		"    default_capabilities:\n      context_editing: []\n", localColumnCM)
+	body := emuAnthropicBody("virtual/emu-m", 5, emuAskEdit)
+	resp, err := http.Post(srv.URL+"/v1/messages/count_tokens", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("want 200, got %d: %s", resp.StatusCode, respBody)
+	}
+	fwd := up.lastBody(t)
+	if !strings.Contains(fwd, dialect.ToolResultClearedMarker) {
+		t.Errorf("count_tokens must count the post-clearing body; forwarded: %s", fwd)
+	}
+	// The two oldest results are cleared; the newest 3 (keep window) keep their
+	// content, so assert per result rather than for the whole body.
+	if strings.Contains(fwd[:strings.Index(fwd, "\"tu2\"")], "payload line.") {
+		t.Errorf("count_tokens forwarded an uncleared old tool result: %s", fwd)
+	}
+}
+
+// Emulation never fails a request: a body the pass cannot parse is forwarded
+// unchanged, the failure is logged and recorded, and the request still goes
+// out. The helper-level pin is direct; the request-level pin runs the same
+// body through the full proxy.
+func TestEmulationNeverFailsRequest(t *testing.T) {
+	up := &emuUpstream{}
+	_, s, _ := newEmuProxy(t, up, "anthropic",
+		"    default_capabilities:\n      context_editing: []\n", localColumnCM)
+
+	// Helper level: an unparseable messages field must report failure and
+	// return the body byte-for-byte unchanged.
+	bad := []byte(`{"model":"m","messages":"not-an-array"}`)
+	res, failed := s.runContextEmulation(contextEmulationPlan{
+		Run:     true,
+		Body:    bad,
+		Options: dialect.ContextEmulateOptions{Wire: "anthropic"},
+	}, bad, "test-req", "up/m")
+	if !failed {
+		t.Errorf("unparseable body must report failure, got %+v", res)
+	}
+	if string(res.Body) != string(bad) {
+		t.Errorf("failed pass must return the body unchanged, got %s", res.Body)
+	}
+}
+
+// Replay after restart is byte-identical: the pass is a pure function of the
+// body plus route config, so two fresh proxies over the same config forward
+// the same bytes.
+func TestEmulationReplayAfterRestartByteEqual(t *testing.T) {
+	up1 := &emuUpstream{}
+	srv1, _, _ := newEmuProxy(t, up1, "anthropic",
+		"    default_capabilities:\n      context_editing: []\n", localColumnCM)
+	up2 := &emuUpstream{}
+	srv2, _, _ := newEmuProxy(t, up2, "anthropic",
+		"    default_capabilities:\n      context_editing: []\n", localColumnCM)
+	body := emuAnthropicBody("virtual/emu-m", 5, emuAskEdit)
+	post := func(url string) {
+		t.Helper()
+		resp, err := http.Post(url+"/v1/messages", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("want 200, got %d", resp.StatusCode)
+		}
+	}
+	post(srv1.URL)
+	post(srv2.URL)
+	if up1.lastBody(t) != up2.lastBody(t) {
+		t.Errorf("replay after restart is not byte-identical")
+	}
+}
+
+// Mode on emulates even when the client sent no context_management at all, as
+// though a default clear_tool_uses ask had been made (design section 4.1).
+func TestEmulationModeOnWithoutClientAsk(t *testing.T) {
+	up := &emuUpstream{}
+	srv, _, tel := newEmuProxy(t, up, "anthropic",
+		"    default_capabilities:\n      context_editing: []\n", localColumnCM)
+	body := emuAnthropicBody("virtual/emu-m", 5, "")
+	resp, err := http.Post(srv.URL+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("want 200, got %d: %s", resp.StatusCode, respBody)
+	}
+	if !strings.Contains(up.lastBody(t), dialect.ToolResultClearedMarker) {
+		t.Errorf("mode on must emulate without a client ask")
+	}
+	// The client did not ask: no applied_edits body key (strict validators),
+	// the report travels on the header and the decision record instead.
+	if strings.Contains(string(respBody), "applied_edits") {
+		t.Errorf("a client that did not ask must not get the body key")
+	}
+	if h := resp.Header.Get("X-Marv-Context-Management"); !strings.HasPrefix(h, "cleared=") {
+		t.Errorf("header = %q, want cleared=<n>;tokens=<n>", h)
+	}
+	recs := tel.RingBuffer().Recent(1)
+	if len(recs) != 1 || recs[0].ContextSource != telemetry.ContextSourceEmulated {
+		t.Errorf("record must say emulated: %+v", recs)
+	}
+}

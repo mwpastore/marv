@@ -40,7 +40,7 @@ Two ways:
 - **Per request:** append `:local-only` to the model name, `virtual/coder:local-only`, `anthropic/claude-opus-5-5:local-only`.
 - **Per key:** `force_local_only: true` on a [virtual key](routing.md#virtual-keys) applies it to everything that key sends. Prefer this for sensitive workloads.
 
-The modifier is parsed from the right against an explicit allowlist, so it does not collide with model tags such as `ollama/llama3:8b`, and an unrecognised `:` modifier is rejected rather than falling through to a passthrough glob or the catch-all. The rest of the name is then checked against the catalog, so `:local-only` composes with catalog-known colon-suffixed IDs (`openrouter/foo:free:local-only`).
+The modifier is parsed from the right against an explicit allowlist, so it does not collide with model tags such as `ollama/llama3:8b`, and an unrecognised `:` modifier is rejected rather than falling through to a passthrough glob or the catch-all. The rest of the name is then checked against the catalog, so `:local-only` composes with catalog-known colon-suffixed IDs (`openrouter/foo:free:local-only`). The other allowlisted modifier is `:clear-stale`, which opt-in per route moves a route's context-management emulation mode from `allow` to `on` and never from `off` to `on` ([design/context-management.md](design/context-management.md)). Tool-result clearing emulation needs no new privacy rule: it only *removes* content from the request marv sends and never adds an egress, so the P1 local-only guarantee holds by construction.
 
 ## What happens
 
