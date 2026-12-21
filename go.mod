@@ -3,7 +3,7 @@ module github.com/mwpastore/marv
 go 1.27.5
 
 require (
-	cel.dev/cel-go v0.33.4
+	cel.dev/cel-go v0.33.5
 	github.com/gobwas/glob v1.1.0
 	github.com/infinigence/tokenestimate v0.1.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
