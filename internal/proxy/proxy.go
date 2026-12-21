@@ -575,6 +575,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				case upstreamWire == dialect.Anthropic:
 					if clientAskedContext && !emulPlan.Run {
 						rec.ContextManagement = telemetry.ContextManagementCarried
+						rec.ContextSource = telemetry.ContextSourceNative
 					}
 				// Refusal is decided by what the FORWARDED body still carries: when
 				// marv emulated, the clear_tool_uses entry was stripped before
@@ -651,6 +652,14 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				rec.ClearedToolUses = emulRes.Cleared
 				rec.ClearedInputTokens = emulRes.FreedTokens
 			}
+		} else if !translated && clientAskedContext && s.candidateNamesClearToolUses(cand) &&
+			endpointPath != responsesPath && endpointPath != systemOnePath {
+			// The same-dialect native relay carries the client's ask intact: the
+			// upstream's capability named the strategy, so the record says carried
+			// with a native context source — the mirror of the translated carry
+			// branch above, and of the emulated note below.
+			rec.ContextManagement = telemetry.ContextManagementCarried
+			rec.ContextSource = telemetry.ContextSourceNative
 		}
 		// Gemini rejects a tool-call history without thought signatures. Translation
 		// cannot carry them and many clients drop them, so this applies to passthrough

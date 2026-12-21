@@ -33,6 +33,16 @@ type contextEmulationPlan struct {
 // on emulates even when the client sent no context_management at all, as
 // though a default clear_tool_uses ask had been made. Mode off never runs and
 // never gates carry.
+// candidateNamesClearToolUses reports whether the candidate's resolved
+// capability names clear_tool_uses: the upstream performs tool-result clearing
+// natively, so a client ask is carried and the decision record's context
+// source is native, never emulated.
+func (s *Server) candidateNamesClearToolUses(cand router.ResolvedTarget) bool {
+	entry, ok := s.catalog.Get(cand.CanonicalID)
+	return ok && entry.Capabilities != nil && entry.Capabilities.ContextEditing != nil &&
+		slices.Contains(*entry.Capabilities.ContextEditing, config.ContextEditingClearToolUses)
+}
+
 func (s *Server) planContextEmulation(cand router.ResolvedTarget, body []byte) contextEmulationPlan {
 	p := contextEmulationPlan{Body: body}
 	cm := cand.ContextManagement

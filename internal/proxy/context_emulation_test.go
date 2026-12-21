@@ -144,7 +144,7 @@ const localColumnCM = `
 // both routes.
 func TestEmulationOnePassPerRequestNativeVsNoNative(t *testing.T) {
 	nativeUp := &emuUpstream{}
-	nativeSrv, _, _ := newEmuProxy(t, nativeUp, "anthropic",
+	nativeSrv, _, nativeTel := newEmuProxy(t, nativeUp, "anthropic",
 		"    default_capabilities:\n      context_editing: [clear_tool_uses]\n", localColumnCM)
 	noNativeUp := &emuUpstream{}
 	noNativeSrv, _, noNativeTel := newEmuProxy(t, noNativeUp, "anthropic",
@@ -167,6 +167,13 @@ func TestEmulationOnePassPerRequestNativeVsNoNative(t *testing.T) {
 	}
 	if strings.Contains(nativeFwd, dialect.ToolResultClearedMarker) {
 		t.Errorf("native route: marv must not emulate, but the marker appears")
+	}
+	// The native route carries the ask: the record says carried with a native
+	// context source, never emulated.
+	if recs := nativeTel.RingBuffer().Recent(1); len(recs) != 1 ||
+		recs[0].ContextManagement != telemetry.ContextManagementCarried ||
+		recs[0].ContextSource != telemetry.ContextSourceNative {
+		t.Errorf("native route: want carried + native source, got %+v", recs)
 	}
 
 	resp2, err := http.Post(noNativeSrv.URL+"/v1/messages", "application/json", strings.NewReader(body))

@@ -158,6 +158,9 @@ func TestContextManagementCarriedOnTranslatedPath(t *testing.T) {
 	if len(recs) != 1 || recs[0].ContextManagement != telemetry.ContextManagementCarried {
 		t.Errorf("decision record: want carried, got %+v", recs)
 	}
+	if len(recs) != 1 || recs[0].ContextSource != telemetry.ContextSourceNative {
+		t.Errorf("decision record: want context_source=native on the carried path, got %+v", recs)
+	}
 }
 
 // A client that did not ask gets no unknown top-level key in the body; the report
