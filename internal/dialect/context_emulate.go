@@ -37,8 +37,9 @@ type ContextEmulateOptions struct {
 	Wire string
 	// ClearInputs empties the input side (tool_use.input on the Anthropic wire,
 	// tool_calls[].function.arguments on the OpenAI wire) of every cleared
-	// result. Only set when the client asked clear_tool_inputs, or when the
-	// route resolved to mode on with no client ask at all (the default ask).
+	// result. It is set ONLY when the client's edit asked clear_tool_inputs:
+	// the mode-on default ask (no client context_management at all) clears
+	// content but does NOT clear inputs.
 	ClearInputs bool
 	// ClearAtLeast is the client edit's clear_at_least value in tokens (0 when
 	// the client sent none). The sweep floor is max(ClearAtLeast, FloorTokens,

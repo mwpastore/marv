@@ -35,7 +35,7 @@ server:
 
 ## Resolution order
 
-1. **Authenticate** the virtual key and strip a trailing `:local-only` modifier ([privacy.md](privacy.md)).
+1. **Authenticate** the virtual key and strip a trailing `:local-only` or `:clear-stale` modifier ([privacy.md](privacy.md), [design/context-management.md](design/context-management.md)).
 2. **`allowed_models`** for the key is checked against the model the client asked for, before any rewriting.
 3. **Routing rules** are evaluated in order, first match wins.
 4. **`catch_all`** applies only when no rule matched *and* the model is not a known model.
@@ -69,7 +69,7 @@ Variables available to `when`:
 
 | Variable | Type | Value |
 |---|---|---|
-| `model` | string | The model name the client sent (without `:local-only`) |
+| `model` | string | The model name the client sent (without `:local-only` / `:clear-stale`) |
 | `virtual_key` | string | The calling key's ID (its key under `virtual_keys:`, not its `name`); `anonymous` for an anonymous caller |
 | `headers` | map(string, string) | Request headers, e.g. `headers["x-task-type"] == "vision"` |
 | `local_only` | bool | Whether the request is `:local-only` |

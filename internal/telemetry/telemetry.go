@@ -63,7 +63,9 @@ type DecisionRecord struct {
 	// engine counters (llama.cpp timings.cache_n, Ollama
 	// prompt_eval_cached_count, vLLM usage.prompt_tokens_details.cached_tokens),
 	// beside cleared_input_tokens so the sweep economics get retuned from
-	// evidence rather than assumed.
+	// evidence rather than assumed. NON-STREAMING ONLY: the counter is read from
+	// the committed response body; extracting it from a stream is a deliberate
+	// follow-up, not shipped.
 	ClearedToolUses    int    `json:"cleared_tool_uses,omitempty"`
 	ClearedInputTokens int    `json:"cleared_input_tokens,omitempty"`
 	CacheReadTokens    int    `json:"cache_read_tokens,omitempty"`

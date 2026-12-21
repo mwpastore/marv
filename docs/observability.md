@@ -46,6 +46,7 @@ Every request produces a structured `slog` JSON `routing_decision` record: the m
 
 - `client_dialect`, `upstream_dialect`, `translated` and `upstream_host`: where the request went and whether cross-dialect translation ran ([dialects.md](dialects.md));
 - `endpoint`, to tell Responses and Chat Completions traffic apart, and `state_pin` (`key`, `target` or `target+key`) when server-held state steered the request, or `state_refusal` (`unknown`, `not_routed` or `item_reference`) when it made marv refuse it ([responses-api.md](responses-api.md));
+- context management ([design/context-management.md](design/context-management.md)): `clear_stale` (the client's `:clear-stale` modifier), `context_management` (what happened with the ask: carried, refused, applied, or the emulation note), `context_source` (`native` or `emulated`), `cleared_tool_uses` and `cleared_input_tokens` (what marv's emulation pass cleared), and `cache_read_tokens` (the upstream engine's own cache-read counter, non-streaming answers only);
 - `trace_id` and `span_id`, for Loki to Tempo correlation.
 
 Recent decisions are kept in a **byte-capped** in-memory ring buffer, so RAM stays bounded even under multimodal traffic, and are readable through the [control plane](admin.md#control-plane-rest-and-mcp) with prompt and response bodies stripped.
