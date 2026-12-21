@@ -1785,11 +1785,14 @@ func (r *Router) resolveRealTarget(s *Snapshot, canonicalID string, localOnly bo
 
 	// Route-level context-management resolution: provider setting < provider
 	// model override < inherited virtual-model/class setting (most specific
-	// wins), with the `:clear-stale` client ratchet applied on top.
-	cm := config.MergeContextManagement(pCfg.ContextManagement, cmInherit)
+	// wins), with the `:clear-stale` client ratchet applied on top. The
+	// inherited setting is merged last so it wins over the model override,
+	// matching the virtual-caps layering convention.
+	cm := pCfg.ContextManagement
 	if mo := pCfg.Models[ref.Model]; mo != nil && mo.ContextManagement != nil {
 		cm = config.MergeContextManagement(cm, mo.ContextManagement)
 	}
+	cm = config.MergeContextManagement(cm, cmInherit)
 
 	upstreamModel := ref.Model
 	if entry, ok := r.catalog.Get(canonicalID); ok && entry.UpstreamID != "" {
