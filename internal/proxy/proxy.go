@@ -1569,6 +1569,7 @@ func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {
 	}
 	rec.RouteModel = dec.RouteModel
 	rec.LocalOnly = dec.LocalOnly
+	rec.ClearStale = dec.ClearStale
 	rec.MatchedRule = dec.MatchedRule
 	rec.UsedTopCatchAll = dec.UsedTopCatchAll
 	rec.VirtualPath = append([]string(nil), dec.VirtualPath...)

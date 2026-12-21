@@ -71,8 +71,12 @@ type DecisionRecord struct {
 	CacheReadTokens    int    `json:"cache_read_tokens,omitempty"`
 	UpstreamHost       string `json:"upstream_host,omitempty"` // host:port the last attempt was sent to
 	LocalOnly          bool   `json:"local_only"`
-	MatchedRule        string `json:"matched_rule,omitempty"`
-	UsedTopCatchAll    bool   `json:"used_top_catch_all,omitempty"`
+	// ClearStale records the client's `:clear-stale` modifier on this request:
+	// it moves a route's context-management emulation mode allow → on and never
+	// off → on (design/context-management.md).
+	ClearStale      bool   `json:"clear_stale,omitempty"`
+	MatchedRule     string `json:"matched_rule,omitempty"`
+	UsedTopCatchAll bool   `json:"used_top_catch_all,omitempty"`
 	// StatePin says how upstream-held Responses API state steered the request: one of
 	// the StatePin* values, or "" when it did not. It is set as soon as the state decides
 	// something, so it is present on a request that was then refused or never reached an
@@ -207,6 +211,7 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 		len(r.UpstreamDialect) +
 		len(r.ThinkingMapping) +
 		len(r.ContextManagement) +
+		len(r.ContextSource) +
 		len(r.UpstreamHost) +
 		len(r.MatchedRule) +
 		len(r.ClassifierModel) +
@@ -545,6 +550,7 @@ func (c *Collector) RecordDecision(rec DecisionRecord) {
 		"cache_read_tokens", rec.CacheReadTokens,
 		"upstream_host", rec.UpstreamHost,
 		"local_only", rec.LocalOnly,
+		"clear_stale", rec.ClearStale,
 		"matched_rule", rec.MatchedRule,
 		"virtual_path", rec.VirtualPath,
 		"classifier_model", rec.ClassifierModel,
