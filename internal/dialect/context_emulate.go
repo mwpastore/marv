@@ -367,12 +367,12 @@ func EmulateToolResultClear(body []byte, opts ContextEmulateOptions) (ContextEmu
 		}
 	}
 
-	newMsgs, err := json.Marshal(out)
+	newMsgs, err := marshalNoEscapeHTML(out)
 	if err != nil {
 		return unchanged, fmt.Errorf("context emulation: re-encode messages: %w", err)
 	}
 	top["messages"] = newMsgs
-	newBody, err := json.Marshal(top)
+	newBody, err := marshalNoEscapeHTML(top)
 	if err != nil {
 		return unchanged, fmt.Errorf("context emulation: re-encode request: %w", err)
 	}
@@ -425,18 +425,18 @@ func StripClearToolUsesEdit(body []byte) []byte {
 	if len(kept) == 0 {
 		delete(top, "context_management")
 	} else {
-		keptRaw, err := json.Marshal(kept)
+		keptRaw, err := marshalNoEscapeHTML(kept)
 		if err != nil {
 			return body
 		}
 		cm["edits"] = keptRaw
-		newCM, err := json.Marshal(cm)
+		newCM, err := marshalNoEscapeHTML(cm)
 		if err != nil {
 			return body
 		}
 		top["context_management"] = newCM
 	}
-	out, err := json.Marshal(top)
+	out, err := marshalNoEscapeHTML(top)
 	if err != nil {
 		return body
 	}
@@ -570,7 +570,7 @@ func clearAnthropicMessage(raw json.RawMessage, blocks map[int]struct{}, inputId
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return nil, fmt.Errorf("context emulation: parse message: %w", err)
 	}
-	marker, err := json.Marshal(ToolResultClearedMarker)
+	marker, err := marshalNoEscapeHTML(ToolResultClearedMarker)
 	if err != nil {
 		return nil, fmt.Errorf("context emulation: encode marker: %w", err)
 	}
@@ -590,12 +590,12 @@ func clearAnthropicMessage(raw json.RawMessage, blocks map[int]struct{}, inputId
 		}
 		rawBlocks[bi] = replaceBlockField(rawBlocks[bi], "input", json.RawMessage(`{}`))
 	}
-	encoded, err := json.Marshal(rawBlocks)
+	encoded, err := marshalNoEscapeHTML(rawBlocks)
 	if err != nil {
 		return nil, fmt.Errorf("context emulation: re-encode content: %w", err)
 	}
 	msg["content"] = encoded
-	return json.Marshal(msg)
+	return marshalNoEscapeHTML(msg)
 }
 
 // clearOpenAIMessage replaces a role:"tool" message's content with the marker.
@@ -604,12 +604,12 @@ func clearOpenAIMessage(raw json.RawMessage) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return nil, fmt.Errorf("context emulation: parse message: %w", err)
 	}
-	marker, err := json.Marshal(ToolResultClearedMarker)
+	marker, err := marshalNoEscapeHTML(ToolResultClearedMarker)
 	if err != nil {
 		return nil, fmt.Errorf("context emulation: encode marker: %w", err)
 	}
 	msg["content"] = marker
-	return json.Marshal(msg)
+	return marshalNoEscapeHTML(msg)
 }
 
 // emptyAnthropicInputs empties the input of the selected tool_use blocks.
@@ -633,12 +633,12 @@ func emptyAnthropicInputs(raw json.RawMessage, idxs []int) (json.RawMessage, err
 	if !changed {
 		return nil, nil
 	}
-	encoded, err := json.Marshal(rawBlocks)
+	encoded, err := marshalNoEscapeHTML(rawBlocks)
 	if err != nil {
 		return nil, fmt.Errorf("context emulation: re-encode content: %w", err)
 	}
 	msg["content"] = encoded
-	return json.Marshal(msg)
+	return marshalNoEscapeHTML(msg)
 }
 
 // emptyOpenAIArguments empties the arguments of the selected tool_calls
@@ -666,12 +666,12 @@ func emptyOpenAIArguments(raw json.RawMessage, idxs []int) (json.RawMessage, err
 			continue
 		}
 		fn["arguments"] = json.RawMessage(`"{}"`)
-		encodedFn, err := json.Marshal(fn)
+		encodedFn, err := marshalNoEscapeHTML(fn)
 		if err != nil {
 			return nil, fmt.Errorf("context emulation: re-encode function: %w", err)
 		}
 		call["function"] = encodedFn
-		encodedCall, err := json.Marshal(call)
+		encodedCall, err := marshalNoEscapeHTML(call)
 		if err != nil {
 			return nil, fmt.Errorf("context emulation: re-encode tool_call: %w", err)
 		}
@@ -681,12 +681,12 @@ func emptyOpenAIArguments(raw json.RawMessage, idxs []int) (json.RawMessage, err
 	if !changed {
 		return nil, nil
 	}
-	encoded, err := json.Marshal(calls)
+	encoded, err := marshalNoEscapeHTML(calls)
 	if err != nil {
 		return nil, fmt.Errorf("context emulation: re-encode tool_calls: %w", err)
 	}
 	msg["tool_calls"] = encoded
-	return json.Marshal(msg)
+	return marshalNoEscapeHTML(msg)
 }
 
 // replaceBlockField swaps one top-level field of a JSON object block, leaving
@@ -697,7 +697,7 @@ func replaceBlockField(block json.RawMessage, field string, value json.RawMessag
 		return block
 	}
 	obj[field] = value
-	out, err := json.Marshal(obj)
+	out, err := marshalNoEscapeHTML(obj)
 	if err != nil {
 		return block
 	}

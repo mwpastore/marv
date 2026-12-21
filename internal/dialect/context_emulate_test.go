@@ -470,3 +470,51 @@ func TestEmulateManagedColumnGateFloorTarget(t *testing.T) {
 		t.Fatalf("route floor over clear_at_least: want below_floor skip, got %+v", res)
 	}
 }
+
+// Re-marshalling must not HTML-escape the bytes of untouched RawMessage
+// content: a message carrying <, > and & outside the cleared blocks keeps its
+// original bytes, so the "untouched messages keep their original bytes"
+// contract holds through the whole-body re-encode.
+func TestEmulatePreservesRawBytesNoHTMLEscape(t *testing.T) {
+	mk := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	// Untouched message content with HTML-sensitive characters, delivered as
+	// raw JSON so the bytes are exactly what the client sent.
+	untouched := json.RawMessage(`{"role":"user","content":[{"type":"text","text":"a < b && c > d"}]}`)
+	result := mk(map[string]any{
+		"role": "user",
+		"content": []map[string]any{
+			{"type": "tool_result", "tool_use_id": "tu0", "content": bigResult("r")},
+		},
+	})
+	result2 := mk(map[string]any{
+		"role": "user",
+		"content": []map[string]any{
+			{"type": "tool_result", "tool_use_id": "tu1", "content": bigResult("s")},
+		},
+	})
+	body := append(append([]byte(`{"model":"m","messages":[`), untouched...), []byte(",")...)
+	body = append(body, result...)
+	body = append(body, []byte(",")...)
+	body = append(body, result2...)
+	body = append(body, []byte("]}")...)
+
+	res, err := EmulateToolResultClear(body, ContextEmulateOptions{Wire: Anthropic, KeepRecent: 1, FloorTokens: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Changed {
+		t.Fatalf("want a sweep, got %+v", res)
+	}
+	if !strings.Contains(string(res.Body), "a < b && c > d") {
+		t.Errorf("untouched message bytes were HTML-escaped: %s", res.Body)
+	}
+	if strings.Contains(string(res.Body), `\u003c`) || strings.Contains(string(res.Body), `\u0026`) {
+		t.Errorf("escaped sequences leaked into the body: %s", res.Body)
+	}
+}
