@@ -445,12 +445,12 @@ func TestCountTokensCountsPostClearingBody(t *testing.T) {
 // body through the full proxy.
 func TestEmulationNeverFailsRequest(t *testing.T) {
 	up := &emuUpstream{}
-	_, s, _ := newEmuProxy(t, up, "anthropic",
+	srv, s, tel := newEmuProxy(t, up, "anthropic",
 		"    default_capabilities:\n      context_editing: []\n", localColumnCM)
 
 	// Helper level: an unparseable messages field must report failure and
 	// return the body byte-for-byte unchanged.
-	bad := []byte(`{"model":"m","messages":"not-an-array"}`)
+	bad := []byte(`{"model":"virtual/emu-m","messages":"not-an-array"}`)
 	res, failed := s.runContextEmulation(contextEmulationPlan{
 		Run:     true,
 		Body:    bad,
@@ -461,6 +461,89 @@ func TestEmulationNeverFailsRequest(t *testing.T) {
 	}
 	if string(res.Body) != string(bad) {
 		t.Errorf("failed pass must return the body unchanged, got %s", res.Body)
+	}
+
+	// Request level: the same body through the full proxy. The model rewrite
+	// succeeds, the pass fails, and the request still commits: the upstream is
+	// asked with the body unchanged (no marker, messages still a string), the
+	// answer is 200, and the decision record names the failure.
+	resp, err := http.Post(srv.URL+"/v1/messages", "application/json", strings.NewReader(string(bad)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("failed pass must not fail the request: got %d", resp.StatusCode)
+	}
+	fwd := up.lastBody(t)
+	if strings.Contains(fwd, dialect.ToolResultClearedMarker) || !strings.Contains(fwd, `"messages":"not-an-array"`) {
+		t.Errorf("failed pass must forward the body unchanged: %s", fwd)
+	}
+	recs := tel.RingBuffer().Recent(1)
+	if len(recs) != 1 || !strings.Contains(recs[0].ContextManagement, "emulated=failed") {
+		t.Errorf("record must name the failed pass, got %+v", recs)
+	}
+}
+
+// tool_use.input is emptied ONLY when the client asked clear_tool_inputs: a
+// client ask with the flag empties the paired input, and the mode-on default
+// ask (no context_management at all) clears content but leaves inputs intact.
+func TestEmulationClearInputsOnlyWhenClientAsked(t *testing.T) {
+	up := &emuUpstream{}
+	srv, _, _ := newEmuProxy(t, up, "anthropic",
+		"    default_capabilities:\n      context_editing: []\n", localColumnCM)
+
+	// Client asked WITHOUT clear_tool_inputs: content clears, inputs survive.
+	askNoInputs := `{"edits":[{"type":"clear_tool_uses_20250919","clear_at_least":{"type":"input_tokens","value":10}}]}`
+	resp, err := http.Post(srv.URL+"/v1/messages", "application/json", strings.NewReader(emuAnthropicBody("virtual/emu-m", 5, askNoInputs)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("want 200, got %d", resp.StatusCode)
+	}
+	fwd := up.lastBody(t)
+	if !strings.Contains(fwd, dialect.ToolResultClearedMarker) {
+		t.Fatalf("want a sweep, forwarded: %s", fwd)
+	}
+	if strings.Contains(fwd, `"input":{}`) {
+		t.Errorf("inputs must survive when the client did not ask clear_tool_inputs: %s", fwd)
+	}
+
+	// Mode-on default ask (no context_management): content clears, inputs intact.
+	resp2, err := http.Post(srv.URL+"/v1/messages", "application/json", strings.NewReader(emuAnthropicBody("virtual/emu-m", 5, "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		t.Fatalf("want 200, got %d", resp2.StatusCode)
+	}
+	fwd2 := up.lastBody(t)
+	if !strings.Contains(fwd2, dialect.ToolResultClearedMarker) {
+		t.Fatalf("mode on must sweep without a client ask, forwarded: %s", fwd2)
+	}
+	if strings.Contains(fwd2, `"input":{}`) {
+		t.Errorf("the default ask must NOT clear inputs: %s", fwd2)
+	}
+
+	// Client asked WITH clear_tool_inputs: the paired inputs are emptied.
+	resp3, err := http.Post(srv.URL+"/v1/messages", "application/json", strings.NewReader(emuAnthropicBody("virtual/emu-m", 5, emuAskEdit)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp3.Body)
+	resp3.Body.Close()
+	if resp3.StatusCode != 200 {
+		t.Fatalf("want 200, got %d", resp3.StatusCode)
+	}
+	fwd3 := up.lastBody(t)
+	if !strings.Contains(fwd3, `"input":{}`) {
+		t.Errorf("clear_tool_inputs must empty the paired inputs: %s", fwd3)
 	}
 }
 
