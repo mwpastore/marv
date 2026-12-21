@@ -70,6 +70,7 @@ func (c *Config) Clone() *Config {
 				pc.Aliases = append([]AliasRule(nil), p.Aliases...)
 			}
 			pc.DefaultCapabilities = cloneCapabilities(p.DefaultCapabilities)
+			pc.ContextManagement = cloneContextManagementCfg(p.ContextManagement)
 			if p.EmbeddedCapabilities != nil {
 				v := *p.EmbeddedCapabilities
 				pc.EmbeddedCapabilities = &v
@@ -82,8 +83,9 @@ func (c *Config) Clone() *Config {
 						continue
 					}
 					pc.Models[mk] = &ModelOverrideCfg{
-						Capabilities: cloneCapabilities(mv.Capabilities),
-						KnownAs:      mv.KnownAs,
+						Capabilities:      cloneCapabilities(mv.Capabilities),
+						KnownAs:           mv.KnownAs,
+						ContextManagement: cloneContextManagementCfg(mv.ContextManagement),
 					}
 				}
 			}
@@ -208,6 +210,7 @@ func cloneVirtualModel(vm *VirtualModel) *VirtualModel {
 		vc.Dialects = append([]string(nil), vm.Dialects...)
 	}
 	vc.Capabilities = cloneCapabilities(vm.Capabilities)
+	vc.ContextManagement = cloneContextManagementCfg(vm.ContextManagement)
 	vc.Route = cloneRouteSpec(vm.Route)
 	vc.Classifier = cloneRouteSpec(vm.Classifier)
 	vc.CatchAll = cloneRouteSpec(vm.CatchAll)
@@ -222,6 +225,7 @@ func cloneVirtualModel(vm *VirtualModel) *VirtualModel {
 				cc.Examples = append([]string(nil), cls.Examples...)
 			}
 			cc.Route = cloneRouteSpec(cls.Route)
+			cc.ContextManagement = cloneContextManagementCfg(cls.ContextManagement)
 			vc.Classes[i] = cc
 		}
 	}

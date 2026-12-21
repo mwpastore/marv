@@ -123,6 +123,11 @@ type ResolvedTarget struct {
 	Local         bool
 	ProviderCfg   *config.ProviderConfig
 	IsCatchAll    bool
+	// ContextManagement is the route's fully resolved tool-result clearing
+	// emulation config (provider + model override + inherited virtual-model
+	// class, the inherited setting winning as the most specific, with the
+	// `:clear-stale` ratchet applied). Mode off is the default.
+	ContextManagement config.ResolvedContextManagement
 }
 
 // DeferredFallback represents a virtual-model fallback whose resolution (including
@@ -132,6 +137,9 @@ type DeferredFallback struct {
 	Depth      int
 	IsCatchAll bool
 	Visited    map[string]bool
+	// CM is the context-management config inherited from the resolving route's
+	// virtual-model class, so a lazily resolved fallback keeps the same opt-in.
+	CM *config.ContextManagementCfg
 }
 
 // PlanStep is an element of the ordered dispatch plan: either a concrete real target
@@ -165,11 +173,14 @@ type RouteHop struct {
 
 // Decision captures the full routing outcome and diagnostic trace.
 type Decision struct {
-	VirtualKeyID     string `json:"virtual_key_id"`
-	RequestedModel   string `json:"requested_model"`
-	BaseModel        string `json:"base_model"`
-	RouteModel       string `json:"route_model,omitempty"` // config-bounded model identity for metrics
-	LocalOnly        bool   `json:"local_only"`
+	VirtualKeyID   string `json:"virtual_key_id"`
+	RequestedModel string `json:"requested_model"`
+	BaseModel      string `json:"base_model"`
+	RouteModel     string `json:"route_model,omitempty"` // config-bounded model identity for metrics
+	LocalOnly      bool   `json:"local_only"`
+	// ClearStale records the client's `:clear-stale` modifier: it moves a
+	// route's context_management mode allow → on and never off → on.
+	ClearStale       bool   `json:"clear_stale,omitempty"`
 	MatchedRule      string `json:"matched_rule,omitempty"`
 	UsedTopCatchAll  bool   `json:"used_top_catch_all,omitempty"`
 	SessionHit       bool   `json:"session_hit,omitempty"`
@@ -593,8 +604,8 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	s := auth.snapshot
 	cvk := auth.compiledKey
 
-	// 2. Parse requested model + strict right-hand `:local-only` modifier.
-	baseModel, localOnly, err := config.ParseRequestedModel(req.RequestedModel)
+	// 2. Parse requested model + strict right-hand `:local-only` and `:clear-stale` modifiers.
+	baseModel, localOnly, clearStale, err := config.ParseRequestedModelModifiers(req.RequestedModel)
 	if err != nil {
 		return nil, err
 	}
@@ -607,6 +618,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 		RequestedModel:    req.RequestedModel,
 		BaseModel:         baseModel,
 		LocalOnly:         localOnly,
+		ClearStale:        clearStale,
 		ResponseModelMode: s.Cfg.Server.ResponseModelMode,
 		snapshot:          s,
 		chosenClassIndex:  -1,
@@ -622,7 +634,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 	isKnownExposed := r.catalog.IsKnownExposedModel(baseModel)
 	if !isKnownVM && !isKnownExposed {
 		if suffix, hasColon := config.HasTrailingColonSuffix(baseModel); hasColon {
-			return dec, fmt.Errorf("%w: unrecognized modifier suffix %q in %q (':suffix' IDs must be an exposed model in /v1/models; supported modifier: ':local-only')", config.ErrUnknownModifier, suffix, req.RequestedModel)
+			return dec, fmt.Errorf("%w: unrecognized modifier suffix %q in %q (':suffix' IDs must be an exposed model in /v1/models; supported modifiers: ':local-only', ':clear-stale')", config.ErrUnknownModifier, suffix, req.RequestedModel)
 		}
 	}
 
@@ -751,7 +763,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 			dec.ResponseModelMode = vm.ResponseModelMode
 		}
 		dec.StateTarget = req.StateTarget
-		plan, err := r.resolveTarget(ctx, s, req.StateTarget, req, dec, map[string]bool{}, 0, false, nil, nil)
+		plan, err := r.resolveTarget(ctx, s, req.StateTarget, req, dec, map[string]bool{}, 0, false, nil, nil, nil)
 		if err == nil {
 			err = enforceLocalOnlyPlan(dec.LocalOnly, plan)
 		}
@@ -770,7 +782,7 @@ func (r *Router) Route(ctx context.Context, req Request) (*Decision, error) {
 
 	// 6. Resolve target (real or virtual DAG) with visited-set and max_nesting_depth guard.
 	visited := make(map[string]bool)
-	plan, err := r.resolveTarget(ctx, s, targetID, req, dec, visited, 0, false, preferredPin, escalatedPin)
+	plan, err := r.resolveTarget(ctx, s, targetID, req, dec, visited, 0, false, preferredPin, escalatedPin, nil)
 	if errors.Is(err, ErrNoEligibleTarget) {
 		if unservable := r.responsesUnservableError(s, targetID, req, targetID == baseModel); unservable != nil {
 			return dec, unservable
@@ -868,7 +880,7 @@ func (r *Router) ResolveDeferred(ctx context.Context, req Request, dec *Decision
 		s = r.snap.Load()
 	}
 	visited := copyVisited(df.Visited)
-	steps, err := r.resolveTarget(ctx, s, df.TargetID, req, dec, visited, df.Depth, df.IsCatchAll, nil, nil)
+	steps, err := r.resolveTarget(ctx, s, df.TargetID, req, dec, visited, df.Depth, df.IsCatchAll, nil, nil, df.CM)
 	if err != nil {
 		return nil, err
 	}
@@ -971,6 +983,7 @@ func (r *Router) resolveTarget(
 	isCatchAll bool,
 	preferredPin *SessionPin,
 	escalatedPin *SessionPin,
+	cmInherit *config.ContextManagementCfg,
 ) ([]PlanStep, error) {
 	if vm, isVM := s.VirtualModels[targetID]; isVM {
 		if visited[targetID] {
@@ -986,6 +999,7 @@ func (r *Router) resolveTarget(
 		if vm.ResponseModelMode != "" {
 			dec.ResponseModelMode = vm.ResponseModelMode
 		}
+		vmCM := config.MergeContextManagement(cmInherit, vm.ContextManagement)
 
 		switch vm.Type {
 		case "simple":
@@ -993,16 +1007,16 @@ func (r *Router) resolveTarget(
 				VirtualModel:      targetID,
 				ResponseModelMode: vm.ResponseModelMode,
 			})
-			return r.resolveRouteSpec(ctx, s, vm.Route, req, dec, visited, depth+1, isCatchAll, false, req.Dialect, preferredPin, escalatedPin)
+			return r.resolveRouteSpec(ctx, s, vm.Route, req, dec, visited, depth+1, isCatchAll, false, req.Dialect, preferredPin, escalatedPin, vmCM)
 		case "complex":
-			return r.resolveComplex(ctx, s, targetID, vm, req, dec, visited, depth, preferredPin, escalatedPin)
+			return r.resolveComplex(ctx, s, targetID, vm, req, dec, visited, depth, preferredPin, escalatedPin, vmCM)
 		default:
 			return nil, fmt.Errorf("unknown virtual model type %q", vm.Type)
 		}
 	}
 
 	// Concrete real model `<provider>/<model>`.
-	rt, err := r.resolveRealTarget(s, targetID, dec.LocalOnly, isCatchAll)
+	rt, err := r.resolveRealTarget(s, targetID, dec.LocalOnly, isCatchAll, cmInherit, dec.ClearStale)
 	if err != nil {
 		return nil, err
 	}
@@ -1029,6 +1043,7 @@ func (r *Router) resolveComplex(
 	depth int,
 	preferredPin *SessionPin,
 	escalatedPin *SessionPin,
+	cmInherit *config.ContextManagementCfg,
 ) ([]PlanStep, error) {
 	// Endpoints without a prompt (embeddings, rerank) refuse complex virtual models
 	// here, before any classification, sticky fast-path or catch_all fallback: the
@@ -1059,7 +1074,7 @@ func (r *Router) resolveComplex(
 		hop.UsedCatchAll = true
 		dec.Hops = append(dec.Hops, hop)
 		dec.UsedCatchAll = true
-		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil)
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil, cmInherit)
 	}
 
 	// 0. Sticky preference fast-path for complex virtual models:
@@ -1072,7 +1087,7 @@ func (r *Router) resolveComplex(
 				continue
 			}
 			if ok, _ := r.classEligibleForClassification(s, cls, req, dec.LocalOnly, visited, depth+1, dec); ok {
-				steps, err := r.resolveRouteSpec(ctx, s, cls.Route, req, dec, visited, depth+1, false, false, req.Dialect, preferredPin, escalatedPin)
+				steps, err := r.resolveRouteSpec(ctx, s, cls.Route, req, dec, visited, depth+1, false, false, req.Dialect, preferredPin, escalatedPin, config.MergeContextManagement(cmInherit, cls.ContextManagement))
 				if err == nil && len(steps) > 0 {
 					if promoted, matched := promotePinnedTarget(steps, preferredPin.TargetID); matched {
 						hop.ClassifierChoice = cls.Name
@@ -1093,7 +1108,7 @@ func (r *Router) resolveComplex(
 	// 1. Resolve classifier targets (honoring :local-only + local_fallback -> fail closed if none!).
 	// Classifiers skip request capability checks and dialect filtering, but MUST honor drains
 	// and circuit breakers (forClassifier=true prevents sending drained targets as a fallback).
-	clfPlan, err := r.resolveRouteSpec(ctx, s, vm.Classifier, req, dec, visited, depth+1, false, true, "", nil, nil)
+	clfPlan, err := r.resolveRouteSpec(ctx, s, vm.Classifier, req, dec, visited, depth+1, false, true, "", nil, nil, cmInherit)
 	clfCandidates := concreteCandidates(r.demoteQueueSaturated(clfPlan))
 	clfAvailable := err == nil && len(clfCandidates) > 0
 	if dec.LocalOnly && !clfAvailable {
@@ -1149,14 +1164,14 @@ func (r *Router) resolveComplex(
 		hop.UsedCatchAll = true
 		dec.Hops = append(dec.Hops, hop)
 		dec.UsedCatchAll = true
-		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil)
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil, cmInherit)
 	}
 
 	if !clfAvailable {
 		hop.UsedCatchAll = true
 		dec.Hops = append(dec.Hops, hop)
 		dec.UsedCatchAll = true
-		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil)
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil, cmInherit)
 	}
 
 	// Try healthy, non-drained classifier candidates under ONE shared classifier timeout budget
@@ -1233,7 +1248,7 @@ func (r *Router) resolveComplex(
 		hop.UsedCatchAll = true
 		dec.Hops = append(dec.Hops, hop)
 		dec.UsedCatchAll = true
-		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil)
+		return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil, cmInherit)
 	}
 
 	hop.ClassifierChoice = choice
@@ -1245,17 +1260,17 @@ func (r *Router) resolveComplex(
 			dec.chosenVM = vmID
 			dec.chosenClassIndex = ic.idx
 			dec.recordClassFloor(vmID, ic.cfg.Name)
-			steps, err := r.resolveRouteSpec(ctx, s, ic.cfg.Route, req, dec, visited, depth+1, false, false, req.Dialect, preferredPin, escalatedPin)
+			steps, err := r.resolveRouteSpec(ctx, s, ic.cfg.Route, req, dec, visited, depth+1, false, false, req.Dialect, preferredPin, escalatedPin, config.MergeContextManagement(cmInherit, ic.cfg.ContextManagement))
 			if err != nil || len(steps) == 0 {
 				dec.UsedCatchAll = true
-				return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil)
+				return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil, cmInherit)
 			}
 			return steps, nil
 		}
 	}
 
 	dec.UsedCatchAll = true
-	return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil)
+	return r.resolveRouteSpec(ctx, s, vm.CatchAll, req, dec, visited, depth+1, true, false, req.Dialect, nil, nil, cmInherit)
 }
 
 func (r *Router) classEligibleForClassification(
@@ -1416,6 +1431,7 @@ func (r *Router) resolveRouteSpec(
 	reqDialect string,
 	preferredPin *SessionPin,
 	escalatedPin *SessionPin,
+	cmInherit *config.ContextManagementCfg,
 ) ([]PlanStep, error) {
 	pruned := pruneRouteForLocalOnly(s, route, dec.LocalOnly)
 	if pruned == nil || pruned.Target == "" {
@@ -1433,7 +1449,7 @@ func (r *Router) resolveRouteSpec(
 		if _, dup := seenReal[target]; dup {
 			return
 		}
-		rt, err := r.resolveRealTarget(s, target, dec.LocalOnly, skipCaps)
+		rt, err := r.resolveRealTarget(s, target, dec.LocalOnly, skipCaps, cmInherit, dec.ClearStale)
 		if err != nil {
 			return
 		}
@@ -1449,7 +1465,7 @@ func (r *Router) resolveRouteSpec(
 
 	// 1. Primary target (resolved eagerly because it is the active route).
 	if _, isVM := s.VirtualModels[pruned.Target]; isVM {
-		steps, err := r.resolveTarget(ctx, s, pruned.Target, req, dec, visited, depth, isCatchAll, preferredPin, escalatedPin)
+		steps, err := r.resolveTarget(ctx, s, pruned.Target, req, dec, visited, depth, isCatchAll, preferredPin, escalatedPin, cmInherit)
 		if err == nil {
 			for _, st := range steps {
 				if st.Target != nil {
@@ -1466,7 +1482,7 @@ func (r *Router) resolveRouteSpec(
 	if pruned.PriorityFallback != "" {
 		if _, isVM := s.VirtualModels[pruned.PriorityFallback]; isVM {
 			if len(out) == 0 {
-				if steps, err := r.resolveTarget(ctx, s, pruned.PriorityFallback, req, dec, visited, depth, isCatchAll, preferredPin, escalatedPin); err == nil {
+				if steps, err := r.resolveTarget(ctx, s, pruned.PriorityFallback, req, dec, visited, depth, isCatchAll, preferredPin, escalatedPin, cmInherit); err == nil {
 					out = append(out, steps...)
 				}
 			} else {
@@ -1475,6 +1491,7 @@ func (r *Router) resolveRouteSpec(
 					Depth:      depth,
 					IsCatchAll: isCatchAll,
 					Visited:    copyVisited(visited),
+					CM:         cmInherit,
 				}})
 			}
 		} else {
@@ -1507,7 +1524,7 @@ func (r *Router) resolveRouteSpec(
 		if _, isVM := s.VirtualModels[fb.Target]; isVM {
 			if len(out) == 0 {
 				// Primary produced no candidate, so resolve this fallback VM now.
-				if steps, err := r.resolveTarget(ctx, s, fb.Target, req, dec, visited, depth, isCatchAll, preferredPin, escalatedPin); err == nil {
+				if steps, err := r.resolveTarget(ctx, s, fb.Target, req, dec, visited, depth, isCatchAll, preferredPin, escalatedPin, cmInherit); err == nil {
 					for _, st := range steps {
 						if st.Target != nil {
 							seenReal[st.Target.CanonicalID] = struct{}{}
@@ -1522,6 +1539,7 @@ func (r *Router) resolveRouteSpec(
 					Depth:      depth,
 					IsCatchAll: isCatchAll,
 					Visited:    copyVisited(visited),
+					CM:         cmInherit,
 				}})
 			}
 			continue
@@ -1534,7 +1552,7 @@ func (r *Router) resolveRouteSpec(
 	// surfaces verbatim downstream per spec v0.3.
 	if isCatchAll && !forClassifier && len(out) == 0 {
 		if _, isVM := s.VirtualModels[pruned.Target]; !isVM {
-			if rt, err := r.resolveRealTarget(s, pruned.Target, dec.LocalOnly, true); err == nil {
+			if rt, err := r.resolveRealTarget(s, pruned.Target, dec.LocalOnly, true, cmInherit, dec.ClearStale); err == nil {
 				drained := r.breaker != nil && func() bool {
 					d, _ := r.breaker.IsDrained(rt.CanonicalID, rt.ProviderID)
 					return d
@@ -1753,7 +1771,7 @@ func (s *Snapshot) routeLocalCapable(route *config.RouteSpec, visited map[string
 	return false
 }
 
-func (r *Router) resolveRealTarget(s *Snapshot, canonicalID string, localOnly bool, isCatchAll bool) (ResolvedTarget, error) {
+func (r *Router) resolveRealTarget(s *Snapshot, canonicalID string, localOnly bool, isCatchAll bool, cmInherit *config.ContextManagementCfg, clearStale bool) (ResolvedTarget, error) {
 	ref, err := config.ParseModelRef(canonicalID)
 	if err != nil {
 		return ResolvedTarget{}, err
@@ -1766,18 +1784,30 @@ func (r *Router) resolveRealTarget(s *Snapshot, canonicalID string, localOnly bo
 		return ResolvedTarget{}, fmt.Errorf("%w: %q is non-local", ErrLocalOnlyViolation, canonicalID)
 	}
 
+	// Route-level context-management resolution: provider setting < provider
+	// model override < inherited virtual-model/class setting (most specific
+	// wins), with the `:clear-stale` client ratchet applied on top. The
+	// inherited setting is merged last so it wins over the model override,
+	// matching the virtual-caps layering convention.
+	cm := pCfg.ContextManagement
+	if mo := pCfg.Models[ref.Model]; mo != nil && mo.ContextManagement != nil {
+		cm = config.MergeContextManagement(cm, mo.ContextManagement)
+	}
+	cm = config.MergeContextManagement(cm, cmInherit)
+
 	upstreamModel := ref.Model
 	if entry, ok := r.catalog.Get(canonicalID); ok && entry.UpstreamID != "" {
 		upstreamModel = entry.UpstreamID
 	}
 
 	return ResolvedTarget{
-		CanonicalID:   canonicalID,
-		ProviderID:    ref.Provider,
-		UpstreamModel: upstreamModel,
-		Local:         pCfg.Local,
-		ProviderCfg:   pCfg,
-		IsCatchAll:    isCatchAll,
+		CanonicalID:       canonicalID,
+		ProviderID:        ref.Provider,
+		UpstreamModel:     upstreamModel,
+		Local:             pCfg.Local,
+		ProviderCfg:       pCfg,
+		IsCatchAll:        isCatchAll,
+		ContextManagement: config.ResolveContextManagement(cm, pCfg.Local, clearStale),
 	}, nil
 }
 

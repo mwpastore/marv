@@ -123,7 +123,16 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rewritten, err := rewriteJSONModel(body, cand.UpstreamModel)
+	// WI-16: the count must be of the body marv would actually send. On a route
+	// whose capability does not name clear_tool_uses and whose mode permits
+	// emulation, marv clears the tool results itself, so the count sees the
+	// post-clearing body (design section 7).
+	fwdBody := body
+	emulPlan := s.planContextEmulation(*cand, body)
+	if emulPlan.Run {
+		fwdBody = emulPlan.Body
+	}
+	rewritten, err := rewriteJSONModel(fwdBody, cand.UpstreamModel)
 	if err != nil {
 		logCount("rejected", "bad_request", cand)
 		writeJSONError(w, http.StatusBadRequest, "failed to rewrite model field")
@@ -131,6 +140,18 @@ func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
 	}
 	// As for /v1/messages: the upstream would reject reasoning marv carries for another.
 	rewritten, _ = dialect.StripCarriedReasoning(rewritten)
+	if emulPlan.Run {
+		emulPlan.Options.Wire = countTokensDialect
+		emulPlan.Options.EstimatedInput = estimate
+		if res, failed := s.runContextEmulation(emulPlan, rewritten, reqID, cand.CanonicalID); !failed {
+			rewritten = res.Body
+			if res.Changed {
+				if cleared, cerr := s.estimator.InspectBody(res.Body); cerr == nil {
+					estimate = cleared.Capabilities.EstimatedInputTokens
+				}
+			}
+		}
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), countTokensTimeout(s.ttftTTL))
 	defer cancel()

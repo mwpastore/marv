@@ -517,13 +517,38 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		// natively, or translate without any level adjustment).
 		rec.ThinkingMapping = ""
 		rec.ContextManagement = ""
+		rec.ContextSource = ""
+		rec.ClearedToolUses = 0
+		rec.ClearedInputTokens = 0
+		rec.CacheReadTokens = 0
 		// pendingContextHeader carries the X-Marv-Context-Management value for an
 		// applied_edits report that could not go in the response body, set on the
 		// translated non-streaming success path and written just before the headers.
 		var pendingContextHeader string
+		// WI-16 emulation state for this candidate: the capability arbitration
+		// (chat-shaped endpoints only), the pass outcome, and the header value the
+		// success paths write once one commits.
+		var emulPlan contextEmulationPlan
+		var emulRes dialect.ContextEmulateResult
+		var emulHeader string
+		// Only plan emulation when the resolved wire can actually run the pass
+		// (Anthropic or OpenAI). On a Responses- or TypeSafe-wire candidate the plan
+		// must not strip the client's clear_tool_uses entry: WI-14's named 400 has to
+		// fire on what the body still carries, and the pass would never run anyway.
+		if endpointPath != responsesPath && endpointPath != systemOnePath &&
+			(upstreamWire == dialect.Anthropic || upstreamWire == dialect.OpenAI) {
+			emulPlan = s.planContextEmulation(cand, body)
+		}
 
 		var rewritten []byte
 		var rewriteErr error
+		// The forwarded body: the client's clear_tool_uses entry is stripped before
+		// translation when marv has taken ownership of the edit (WI-16), so the
+		// upstream cannot act on it a second time.
+		fwdBody := body
+		if emulPlan.Run {
+			fwdBody = emulPlan.Body
+		}
 		// For a translated Responses API request only.
 		var carrier *dialect.ReasoningCarrier
 		var forgetReasoning func()
@@ -544,19 +569,31 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				s.logger.Debug("dropped parameters the Responses API does not take",
 					"request_id", reqID, "model", cand.CanonicalID, "fields", strings.Join(names, ","))
 			}
-			rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamWire, body, cand.UpstreamModel, rOpts)
+			rewritten, rewriteErr = dialect.TranslateRequest(clientDialect, upstreamWire, fwdBody, cand.UpstreamModel, rOpts)
 			if rewriteErr == nil {
 				switch {
 				case upstreamWire == dialect.Anthropic:
-					if clientAskedContext {
+					if clientAskedContext && !emulPlan.Run {
 						rec.ContextManagement = telemetry.ContextManagementCarried
+						// native only when the resolved capability actually names the
+						// strategy; an unknown or stated-empty context_editing means we
+						// are carrying a hope, not a declared native support.
+						if s.candidateNamesClearToolUses(cand) {
+							rec.ContextSource = telemetry.ContextSourceNative
+						}
 					}
-				case clientAskedContext:
+				// Refusal is decided by what the FORWARDED body still carries: when
+				// marv emulated, the clear_tool_uses entry was stripped before
+				// translation, so a client that asked only for it is not refused —
+				// any remaining edit (clear_thinking, compact) has no equivalent on
+				// this wire and is named (WI-14's rule: nothing is ever dropped
+				// quietly); a later candidate that speaks Anthropic may still carry it.
+				case dialect.RequestAsksContextManagement(fwdBody):
 					// Anthropic's context edits have no equivalent on this wire. Refuse by
 					// name (WI-14's rule: nothing is ever dropped quietly) rather than
 					// forwarding a body the upstream would silently ignore; a later
 					// candidate that speaks Anthropic may still carry it.
-					rewriteErr = fmt.Errorf("context_management edits (%s) cannot be carried to a %s upstream", strings.Join(contextEditTypeNames(body), ", "), upstreamWire)
+					rewriteErr = fmt.Errorf("context_management edits (%s) cannot be carried to a %s upstream", strings.Join(contextEditTypeNames(fwdBody), ", "), upstreamWire)
 					// Named on the record so consumers can count refusals uniformly;
 					// it is cleared per candidate, so a later one that carries the ask
 					// overwrites it.
@@ -582,7 +619,7 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				continue
 			}
 		} else {
-			rewritten, rewriteErr = rewriteJSONModel(body, cand.UpstreamModel)
+			rewritten, rewriteErr = rewriteJSONModel(fwdBody, cand.UpstreamModel)
 			if upstreamDialect == dialect.Anthropic && rewriteErr == nil {
 				// The conversation may have been with a Responses API model before: its
 				// reasoning is in thinking blocks this upstream would reject.
@@ -601,6 +638,33 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			setMarvRouteHeaders(w.Header(), reqID, dec)
 			writeJSONError(w, http.StatusBadRequest, "failed to rewrite model field")
 			return
+		}
+		// WI-16: on a route whose capability does not name clear_tool_uses and whose
+		// mode permits emulation, marv runs its own deterministic clearing pass on
+		// the upstream-wire body. The pass never fails the request: an error sends
+		// the body unchanged, logged, and the failure is recorded on the decision
+		// record. /v1/responses and the TypeSafe wire are never emulated.
+		if emulPlan.Run && (upstreamWire == dialect.Anthropic || upstreamWire == dialect.OpenAI) {
+			emulPlan.Options.Wire = string(upstreamWire)
+			emulPlan.Options.EstimatedInput = ins.Capabilities.EstimatedInputTokens
+			var failed bool
+			emulRes, failed = s.runContextEmulation(emulPlan, rewritten, reqID, cand.CanonicalID)
+			rewritten = emulRes.Body
+			rec.ContextManagement = noteContextEmulation(rec.ContextManagement, emulRes, failed)
+			if !failed && emulRes.Changed {
+				emulHeader = fmt.Sprintf("cleared=%d;tokens=%d", emulRes.Cleared, emulRes.FreedTokens)
+				rec.ContextSource = telemetry.ContextSourceEmulated
+				rec.ClearedToolUses = emulRes.Cleared
+				rec.ClearedInputTokens = emulRes.FreedTokens
+			}
+		} else if !translated && clientAskedContext && s.candidateNamesClearToolUses(cand) &&
+			endpointPath != responsesPath && endpointPath != systemOnePath {
+			// The same-dialect native relay carries the client's ask intact: the
+			// upstream's capability named the strategy, so the record says carried
+			// with a native context source — the mirror of the translated carry
+			// branch above, and of the emulated note below.
+			rec.ContextManagement = telemetry.ContextManagementCarried
+			rec.ContextSource = telemetry.ContextSourceNative
 		}
 		// Gemini rejects a tool-call history without thought signatures. Translation
 		// cannot carry them and many clients drop them, so this applies to passthrough
@@ -924,6 +988,11 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
 					w.Header().Set("Cache-Control", "no-cache")
 					w.Header().Set("X-Accel-Buffering", "no")
+					if emulHeader != "" {
+						// The OpenAI stream protocol has no slot for the report; the
+						// header carries it (design section 7).
+						w.Header().Set("X-Marv-Context-Management", emulHeader)
+					}
 					w.WriteHeader(upResp.StatusCode)
 
 					finalTTFT, streamErr := s.streamTranslatedSSE(r.Context(), attemptCancel, attemptStart, w, sseReader, tr, sigRec, clientDialect, initialFrames, firstDataTTFT, firstContentTTFT)
@@ -1021,6 +1090,9 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
 				w.Header().Set("Cache-Control", "no-cache")
 				w.Header().Set("X-Accel-Buffering", "no")
+				if emulHeader != "" {
+					w.Header().Set("X-Marv-Context-Management", emulHeader)
+				}
 				w.WriteHeader(upResp.StatusCode)
 
 				// Flush buffered initial lines and stream the remainder strictly under stream_idle.
@@ -1242,6 +1314,21 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 					respBody = patched
 				}
 			}
+			// WI-16 reporting: a non-streaming answer to a client that asked gets the
+			// applied_edits report in the body (design section 7) — the upstream never
+			// saw the stripped edit, so marv synthesises it. Operator mode-on alone
+			// earns the header, not the body field.
+			if emulRes.Changed && (clientAskedContext || dec.ClearStale) && upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+				respBody = injectAppliedEditsReport(respBody, emulRes.Cleared)
+			}
+			// The upstream's own cache-read counter, when the response body carries
+			// one, beside cleared_input_tokens: the measurement that retunes the
+			// sweep economics per route from evidence (design section 6).
+			if emulPlan.Run && upResp.StatusCode >= 200 && upResp.StatusCode < 300 {
+				if n, ok := cacheReadTokensFromResponse(upstreamBody); ok {
+					rec.CacheReadTokens = n
+				}
+			}
 			rec.ResponseBodyDebug = s.telemetry.SanitizeDebugBody(respBody, redactDebug, auth.VirtualKey.DebugLogging)
 			copySafeResponseHeaders(w.Header(), upResp.Header)
 			if translated {
@@ -1250,6 +1337,13 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 			if pendingContextHeader != "" {
 				w.Header().Set("X-Marv-Context-Management", pendingContextHeader)
 				rec.ContextManagement = noteContextEdit(rec.ContextManagement, pendingContextHeader)
+			}
+			if emulHeader != "" {
+				if existing := w.Header().Get("X-Marv-Context-Management"); existing != "" {
+					w.Header().Set("X-Marv-Context-Management", existing+";"+emulHeader)
+				} else {
+					w.Header().Set("X-Marv-Context-Management", emulHeader)
+				}
 			}
 			setMarvHeaders(w.Header(), reqID, cand.CanonicalID, dec)
 			w.WriteHeader(upResp.StatusCode)
@@ -1480,6 +1574,7 @@ func syncDecisionToRecord(rec *telemetry.DecisionRecord, dec *router.Decision) {
 	}
 	rec.RouteModel = dec.RouteModel
 	rec.LocalOnly = dec.LocalOnly
+	rec.ClearStale = dec.ClearStale
 	rec.MatchedRule = dec.MatchedRule
 	rec.UsedTopCatchAll = dec.UsedTopCatchAll
 	rec.VirtualPath = append([]string(nil), dec.VirtualPath...)

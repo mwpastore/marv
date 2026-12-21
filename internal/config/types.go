@@ -260,6 +260,10 @@ type ProviderConfig struct {
 	Aliases             []AliasRule                  `yaml:"aliases"`
 	DefaultCapabilities *Capabilities                `yaml:"default_capabilities"`
 	Models              map[string]*ModelOverrideCfg `yaml:"models"`
+	// ContextManagement is the provider-level opt-in for tool-result clearing
+	// emulation (WI-16); model overrides and virtual-model classes may narrow
+	// or widen it per route. Default off.
+	ContextManagement *ContextManagementCfg `yaml:"context_management,omitempty"`
 	// EmbeddedCapabilities controls whether marv's offline capability table for
 	// well-known models (internal/catalog/capabilities_table.yaml) seeds this
 	// provider's models. Defaults to true; false leaves only declared and
@@ -288,6 +292,9 @@ type ModelOverrideCfg struct {
 	// never replaces the outgoing model name or is serialized to clients.
 	// Empty (the default) means unset: the upstream ID is used as-is.
 	KnownAs string `yaml:"known_as,omitempty" json:"known_as,omitempty"`
+	// ContextManagement overrides the provider's tool-result clearing
+	// emulation opt-in for this model (WI-16).
+	ContextManagement *ContextManagementCfg `yaml:"context_management,omitempty"`
 }
 
 // Capabilities uses pointer fields so unknown (nil) is distinct from false/0,
@@ -598,10 +605,13 @@ type VirtualModel struct {
 	// on top of the inherited target's capabilities (non-nil fields win,
 	// attributed to model_config provenance).
 	Capabilities *Capabilities `yaml:"capabilities"`
-	Route        *RouteSpec    `yaml:"route"`
-	Classifier   *RouteSpec    `yaml:"classifier"`
-	CatchAll     *RouteSpec    `yaml:"catch_all"`
-	Classes      []ClassConfig `yaml:"classes"`
+	// ContextManagement overrides the inherited tool-result clearing emulation
+	// opt-in for this virtual model (WI-16).
+	ContextManagement *ContextManagementCfg `yaml:"context_management,omitempty"`
+	Route             *RouteSpec            `yaml:"route"`
+	Classifier        *RouteSpec            `yaml:"classifier"`
+	CatchAll          *RouteSpec            `yaml:"catch_all"`
+	Classes           []ClassConfig         `yaml:"classes"`
 }
 
 // ResolveCapabilitiesTarget returns the immediate canonical `<provider>/<model>`
@@ -663,6 +673,9 @@ type ClassConfig struct {
 	Signals  []string   `yaml:"signals"`
 	Examples []string   `yaml:"examples"`
 	Route    *RouteSpec `yaml:"route"`
+	// ContextManagement overrides the inherited tool-result clearing emulation
+	// opt-in for the routes this class resolves to (WI-16).
+	ContextManagement *ContextManagementCfg `yaml:"context_management,omitempty"`
 }
 
 // Duration wraps time.Duration for clean YAML decoding (e.g. "30s", "5m").
@@ -724,18 +737,37 @@ var ErrUnknownModifier = errors.New("unknown privacy/routing modifier")
 // (e.g. `virtual/coder:local-onyl` or `virtual/coder:local-only:`) fails closed
 // with ErrUnknownModifier rather than falling through to routing.catch_all.
 func ParseRequestedModel(raw string) (base string, localOnly bool, err error) {
+	b, l, _, e := ParseRequestedModelModifiers(raw)
+	return b, l, e
+}
+
+// ParseRequestedModelModifiers parses the requested model plus its trailing
+// `:` modifiers. Recognized modifiers: `:local-only` and `:clear-stale` (the
+// client-side context-management modifier, which moves a route's
+// context_management mode allow → on and can never move off → on; see
+// ResolveContextManagement). Modifiers may combine in either order
+// (`vm:local-only:clear-stale`).
+func ParseRequestedModelModifiers(raw string) (base string, localOnly, clearStale bool, err error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", false, fmt.Errorf("model name must not be empty")
+		return "", false, false, fmt.Errorf("model name must not be empty")
 	}
-	if strings.HasSuffix(trimmed, ":local-only") {
-		base = strings.TrimSuffix(trimmed, ":local-only")
-		if base == "" {
-			return "", false, fmt.Errorf("model name missing before :local-only")
+	for {
+		switch {
+		case strings.HasSuffix(trimmed, ":local-only"):
+			trimmed = strings.TrimSuffix(trimmed, ":local-only")
+			localOnly = true
+		case strings.HasSuffix(trimmed, ":clear-stale"):
+			trimmed = strings.TrimSuffix(trimmed, ":clear-stale")
+			clearStale = true
+		default:
+			base = trimmed
+			if base == "" {
+				return "", false, false, fmt.Errorf("model name missing before modifier")
+			}
+			return base, localOnly, clearStale, nil
 		}
-		return base, true, nil
 	}
-	return trimmed, false, nil
 }
 
 // HasTrailingColonSuffix reports whether modelName contains a ':' in its model

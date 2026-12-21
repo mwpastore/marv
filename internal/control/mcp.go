@@ -55,6 +55,11 @@ type DecisionSummary struct {
 	Error            string                  `json:"error,omitempty"`
 
 	ContextManagement    string                          `json:"context_management,omitempty"`
+	ContextSource        string                          `json:"context_source,omitempty"`
+	ClearStale           bool                            `json:"clear_stale,omitempty"`
+	ClearedToolUses      int                             `json:"cleared_tool_uses,omitempty"`
+	ClearedInputTokens   int                             `json:"cleared_input_tokens,omitempty"`
+	CacheReadTokens      int                             `json:"cache_read_tokens,omitempty"`
 	CapabilityRejections []telemetry.CapabilityRejection `json:"capability_rejections,omitempty"`
 }
 
@@ -86,6 +91,11 @@ func sanitizeDecisions(records []telemetry.DecisionRecord) []DecisionSummary {
 			Error:            r.Error,
 
 			ContextManagement:    r.ContextManagement,
+			ContextSource:        r.ContextSource,
+			ClearStale:           r.ClearStale,
+			ClearedToolUses:      r.ClearedToolUses,
+			ClearedInputTokens:   r.ClearedInputTokens,
+			CacheReadTokens:      r.CacheReadTokens,
 			CapabilityRejections: r.CapabilityRejections,
 		}
 	}

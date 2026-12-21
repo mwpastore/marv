@@ -146,6 +146,8 @@ A **gap** is a capability attribute that is still unknown for a model. The dashb
 
 Because unknown means "fail open", gaps cost you pruning accuracy, not correctness. Fill the ones that matter for models you route to through classifiers.
 
+One measured gap is worth recording on its own: **cache telemetry for local routes**. No local engine sends a prompt-cache header, so on the *headers* side local routes report nothing about what a request read from cache — but the absence is false of *bodies*: all three engines state the counter in the response body (llama.cpp `timings.cache_n`, Ollama `prompt_eval_cached_count`, vLLM `usage.prompt_tokens_details.cached_tokens`), and marv records it on the decision record (`cache_read_tokens`) beside `cleared_input_tokens` when it emulates tool-result clearing — **non-streaming answers only**; extracting the counter from a stream is a deliberate follow-up, not shipped — so the sweep economics get retuned per route from evidence instead of assumption ([design/context-management.md](design/context-management.md), WI-16).
+
 ## Probing for overrides
 
 `marv probe` fills the manual-config-only gaps by asking the servers. It loads the config, runs one discovery sweep, then sends a few small real requests to each model, straight to its server on the provider's primary wire — OpenAI chat completions, or the Anthropic Messages API for a provider whose primary dialect is Anthropic (no routing) — and prints what each check saw, the changes it would make with what each newly prunes, and a `providers:` fragment to paste into the config.

@@ -64,6 +64,8 @@ providers:
     local: false
     keys: ["anth-secret"]
     passthrough: ["claude-opus-5-5"]
+    default_capabilities:
+      context_editing: [clear_tool_uses]
 virtual_providers:
   virtual:
     models:
@@ -157,6 +159,9 @@ func TestContextManagementCarriedOnTranslatedPath(t *testing.T) {
 	recs := tel.RingBuffer().Recent(1)
 	if len(recs) != 1 || recs[0].ContextManagement != telemetry.ContextManagementCarried {
 		t.Errorf("decision record: want carried, got %+v", recs)
+	}
+	if len(recs) != 1 || recs[0].ContextSource != telemetry.ContextSourceNative {
+		t.Errorf("decision record: want context_source=native on the carried path, got %+v", recs)
 	}
 }
 
