@@ -18,10 +18,11 @@ const ToolResultClearedMarker = "[tool result cleared by marv context management
 // original content is smaller saves less than the marker explains.
 const minClearableResultBytes = 48
 
-// clearToolUsesEditType is the Anthropic wire string of the only strategy
+// ClearToolUsesEditType is the Anthropic wire string of the only strategy
 // marv emulates (design section 4: clear_thinking is excluded, compaction is
-// a different feature).
-const clearToolUsesEditType = "clear_tool_uses_20250919"
+// a different feature). Exported so consumers that synthesise applied_edits
+// reports name the same wire string instead of hardcoding it.
+const ClearToolUsesEditType = "clear_tool_uses_20250919"
 
 // ContextEmulateOptions is the route configuration the emulation pass reads.
 // Every field is a pure input: the pass is a deterministic function of the
@@ -108,7 +109,7 @@ func ParseContextEmulateAsk(body []byte) ContextEmulateAsk {
 			ClearAtLeast   json.RawMessage `json:"clear_at_least"`
 			Keep           json.RawMessage `json:"keep"`
 		}
-		if json.Unmarshal(e, &edit) != nil || edit.Type != clearToolUsesEditType {
+		if json.Unmarshal(e, &edit) != nil || edit.Type != ClearToolUsesEditType {
 			continue
 		}
 		ask.Requested = true
@@ -413,7 +414,7 @@ func StripClearToolUsesEdit(body []byte) []byte {
 		var obj struct {
 			Type string `json:"type"`
 		}
-		if json.Unmarshal(e, &obj) == nil && obj.Type == clearToolUsesEditType {
+		if json.Unmarshal(e, &obj) == nil && obj.Type == ClearToolUsesEditType {
 			removed = true
 			continue
 		}

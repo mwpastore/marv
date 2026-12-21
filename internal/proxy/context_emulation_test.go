@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -550,5 +551,51 @@ func TestCacheReadTokensFromResponse(t *testing.T) {
 		if n != tc.want || ok != tc.ok {
 			t.Errorf("%s: got (%d, %v), want (%d, %v)", tc.name, n, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+// The synthesised report MERGES with an existing applied_edits report: a
+// client that asked clear_thinking + clear_tool_uses on a no-native route
+// keeps the upstream's report for clear_thinking alongside marv's synthesized
+// clear_tool_uses entry, and both type names survive.
+func TestEmulationAppliedEditsMerge(t *testing.T) {
+	up := &emuUpstream{answer: `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5},"context_management":{"applied_edits":[{"type":"clear_thinking_20251015","cleared_thinking_turns":1}]}}`}
+	srv, _, _ := newEmuProxy(t, up, "anthropic",
+		"    default_capabilities:\n      context_editing: []\n", localColumnCM)
+	ask := `{"edits":[{"type":"clear_thinking_20251015","keep":{"type":"thinking_turns","value":1}},{"type":"clear_tool_uses_20250919","clear_tool_inputs":true,"clear_at_least":{"type":"input_tokens","value":10}}]}`
+	body := emuAnthropicBody("virtual/emu-m", 5, ask)
+	resp, err := http.Post(srv.URL+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("want 200, got %d: %s", resp.StatusCode, respBody)
+	}
+	var out struct {
+		ContextManagement struct {
+			AppliedEdits []struct {
+				Type string `json:"type"`
+			} `json:"applied_edits"`
+		} `json:"context_management"`
+	}
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, respBody)
+	}
+	var sawThinking, sawToolUses bool
+	for _, e := range out.ContextManagement.AppliedEdits {
+		if e.Type == "clear_thinking_20251015" {
+			sawThinking = true
+		}
+		if e.Type == dialect.ClearToolUsesEditType {
+			sawToolUses = true
+		}
+	}
+	if !sawThinking {
+		t.Errorf("the upstream's clear_thinking report must survive the merge: %s", respBody)
+	}
+	if !sawToolUses {
+		t.Errorf("marv's synthesized clear_tool_uses report is missing: %s", respBody)
 	}
 }

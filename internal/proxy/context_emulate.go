@@ -158,6 +158,11 @@ func cacheReadTokensFromResponse(body []byte) (int, bool) {
 // client that asked for the feature when marv emulated the clearing itself:
 // the upstream never saw the edit, so it reports nothing (design section 7).
 // The shape is Anthropic's own: top-level context_management.applied_edits.
+// An existing report MERGES: when the answer already carries
+// context_management.applied_edits (the client asked for another strategy on
+// a route that natively carries it, e.g. clear_thinking), marv's entry is
+// appended to that array rather than replacing it — the upstream's report for
+// the edit it applied must survive alongside marv's synthesized one.
 func injectAppliedEditsReport(body []byte, cleared int) []byte {
 	var top map[string]json.RawMessage
 	if json.Unmarshal(body, &top) != nil || top == nil {
@@ -165,11 +170,45 @@ func injectAppliedEditsReport(body []byte, cleared int) []byte {
 		// assigning into it would panic. Return it unchanged.
 		return body
 	}
+	marvEntry, err := json.Marshal(map[string]any{
+		"type":              dialect.ClearToolUsesEditType,
+		"cleared_tool_uses": cleared,
+	})
+	if err != nil {
+		return body
+	}
+	// Merge into an existing applied_edits array when the answer carries one;
+	// otherwise start a fresh array. A context_management that is not an
+	// object, or an applied_edits that is not an array, is left untouched
+	// rather than clobbered.
+	if rawCM, ok := top["context_management"]; ok {
+		var cm map[string]json.RawMessage
+		if json.Unmarshal(rawCM, &cm) == nil && cm != nil {
+			if rawEdits, ok := cm["applied_edits"]; ok {
+				var existing []json.RawMessage
+				if json.Unmarshal(rawEdits, &existing) == nil {
+					merged, err := json.Marshal(append(existing, marvEntry))
+					if err != nil {
+						return body
+					}
+					cm["applied_edits"] = merged
+					outCM, err := json.Marshal(cm)
+					if err != nil {
+						return body
+					}
+					top["context_management"] = outCM
+					out, err := json.Marshal(top)
+					if err != nil {
+						return body
+					}
+					return out
+				}
+			}
+		}
+	}
 	report, err := json.Marshal(map[string]any{
 		"context_management": map[string]any{
-			"applied_edits": []map[string]any{
-				{"type": "clear_tool_uses_20250919", "cleared_tool_uses": cleared},
-			},
+			"applied_edits": []json.RawMessage{marvEntry},
 		},
 	})
 	if err != nil {
