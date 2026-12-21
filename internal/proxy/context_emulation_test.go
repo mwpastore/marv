@@ -525,3 +525,30 @@ func TestEmulationModeOnWithoutClientAsk(t *testing.T) {
 		t.Errorf("record must say emulated: %+v", recs)
 	}
 }
+
+// cacheReadTokensFromResponse reads the upstream engine's own cache-read
+// counter from the three response shapes marv documents: llama.cpp
+// timings.cache_n, Ollama prompt_eval_cached_count, and vLLM
+// usage.prompt_tokens_details.cached_tokens. Absent or malformed bodies report
+// false; the first shape present wins.
+func TestCacheReadTokensFromResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+		ok   bool
+	}{
+		{"llama.cpp timings.cache_n", `{"timings":{"cache_n":1234,"prompt_n":50}}`, 1234, true},
+		{"ollama prompt_eval_cached_count", `{"prompt_eval_count":50,"prompt_eval_cached_count":777}`, 777, true},
+		{"vllm usage.prompt_tokens_details.cached_tokens", `{"usage":{"prompt_tokens":900,"prompt_tokens_details":{"cached_tokens":640}}}`, 640, true},
+		{"zero is a value, not an absence", `{"timings":{"cache_n":0}}`, 0, true},
+		{"no counter", `{"id":"msg_1","usage":{"input_tokens":10}}`, 0, false},
+		{"malformed body", `not json`, 0, false},
+		{"null body", `null`, 0, false},
+	} {
+		n, ok := cacheReadTokensFromResponse([]byte(tc.body))
+		if n != tc.want || ok != tc.ok {
+			t.Errorf("%s: got (%d, %v), want (%d, %v)", tc.name, n, ok, tc.want, tc.ok)
+		}
+	}
+}

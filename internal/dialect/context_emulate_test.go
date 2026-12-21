@@ -203,6 +203,16 @@ func TestEmulateKeepWindowSlides(t *testing.T) {
 	if !res1.Changed || res1.Cleared != 1 {
 		t.Fatalf("turn 1: want 1 cleared (oldest of 4, keep 3), got %+v", res1)
 	}
+	// Assert WHICH block cleared: only tu0 (the oldest, outside keep-3).
+	c1 := toolResultContents(t, res1.Body)
+	if !strings.Contains(c1[0], ToolResultClearedMarker) {
+		t.Errorf("turn 1: tu0 must clear, got %q", c1[0])
+	}
+	for i := 1; i < 4; i++ {
+		if strings.Contains(c1[i], ToolResultClearedMarker) {
+			t.Errorf("turn 1: tu%d is inside the keep window, got %q", i, c1[i])
+		}
+	}
 
 	// Turn 2 appends a fifth result: the previously kept result 1 is now
 	// outside the keep window and must be cleared alongside result 0.
@@ -214,8 +224,15 @@ func TestEmulateKeepWindowSlides(t *testing.T) {
 	if !res2.Changed || res2.Cleared != 2 {
 		t.Fatalf("turn 2: want 2 cleared (slide exposed one more), got %+v", res2)
 	}
-	if !strings.Contains(string(res2.Body), ToolResultClearedMarker) {
-		t.Fatal("turn 2: marker missing")
+	// The slide cleared exactly tu0 and tu1 — tu2..tu4 stay inside keep-3.
+	c2 := toolResultContents(t, res2.Body)
+	if !strings.Contains(c2[0], ToolResultClearedMarker) || !strings.Contains(c2[1], ToolResultClearedMarker) {
+		t.Errorf("turn 2: tu0 and tu1 must clear, got %q %q", c2[0], c2[1])
+	}
+	for i := 2; i < 5; i++ {
+		if strings.Contains(c2[i], ToolResultClearedMarker) {
+			t.Errorf("turn 2: tu%d is inside the keep window, got %q", i, c2[i])
+		}
 	}
 }
 
@@ -269,7 +286,12 @@ func TestEmulateGainBoundNotFrequency(t *testing.T) {
 }
 
 // A status:"running" call is never touched, and a block already carrying the
-// marker is never cleared again.
+// marker is never cleared again. The two exempt results sit OUTSIDE the keep
+// window and well over the ~48-byte floor, so a real sweep clears the other
+// eligible results: deleting either the running guard or the marker guard must
+// make this test fail (the exempt result would clear). The marker carrier's
+// content is marker + padding (>48 bytes), so the idempotence assertion below
+// exercises the marker guard rather than being masked by the size floor.
 func TestEmulateRunningAndMarkerCarriersUntouched(t *testing.T) {
 	mk := func(v any) json.RawMessage {
 		b, err := json.Marshal(v)
@@ -278,29 +300,173 @@ func TestEmulateRunningAndMarkerCarriersUntouched(t *testing.T) {
 		}
 		return b
 	}
+	result := func(id, content string, running bool) json.RawMessage {
+		blk := map[string]any{"type": "tool_result", "tool_use_id": id, "content": content}
+		if running {
+			blk["status"] = "running"
+		}
+		return mk(map[string]any{"role": "user", "content": []map[string]any{blk}})
+	}
+	// tu0 running, tu1 marker carrier (both >48 bytes, oldest => outside keep),
+	// tu2..tu4 eligible normal results, tu5 newest (protected by the keep window).
+	markerCarrier := ToolResultClearedMarker + " extra padding to clear the size floor"
+	runContent := bigResult("run")
 	body := mk(map[string]any{"messages": []json.RawMessage{
-		mk(map[string]any{"role": "user", "content": []map[string]any{
-			{"type": "tool_result", "tool_use_id": "tu0", "status": "running", "content": bigResult("r")},
-		}}),
-		mk(map[string]any{"role": "user", "content": []map[string]any{
-			{"type": "tool_result", "tool_use_id": "tu1", "content": ToolResultClearedMarker},
-		}}),
-		mk(map[string]any{"role": "user", "content": []map[string]any{
-			{"type": "tool_result", "tool_use_id": "tu2", "content": bigResult("r")},
-		}}),
-		mk(map[string]any{"role": "user", "content": []map[string]any{
-			{"type": "tool_result", "tool_use_id": "tu3", "content": bigResult("r")},
-		}}),
+		result("tu0", runContent, true),
+		result("tu1", markerCarrier, false),
+		result("tu2", bigResult("a"), false),
+		result("tu3", bigResult("b"), false),
+		result("tu4", bigResult("d"), false),
+		result("tu5", bigResult("c"), false),
 	}})
-	res, err := EmulateToolResultClear(body, ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 10})
+	opts := ContextEmulateOptions{Wire: Anthropic, KeepRecent: 1, FloorTokens: 10}
+	res, err := EmulateToolResultClear(body, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Completed, eligible, outside the keep window: only tu0 (running) and tu1
-	// (marker) are exempt, so tu2 is the one clearable result... but the newest
-	// completed (tu3) is protected and tu2 sits inside the keep-3 window too,
-	// so nothing clears.
-	if res.Changed {
-		t.Fatalf("running and marker-carrier results must never clear: %+v", res)
+	// The sweep must actually run (tu2..tu4 clear) so the test is not vacuous.
+	if !res.Changed || res.Cleared != 3 {
+		t.Fatalf("want 3 cleared (tu2..tu4), got changed=%v cleared=%d skipped=%q", res.Changed, res.Cleared, res.Skipped)
+	}
+	contents := toolResultContents(t, res.Body)
+	// The running result and the marker carrier are never touched.
+	if contents[0] != runContent {
+		t.Errorf("running result was modified: %s", contents[0])
+	}
+	if contents[1] != markerCarrier {
+		t.Errorf("marker-carrier result was modified: %s", contents[1])
+	}
+	// The eligible results clear; the newest is protected.
+	for i := 2; i <= 4; i++ {
+		if !strings.Contains(contents[i], ToolResultClearedMarker) {
+			t.Errorf("result %d must clear: %q", i, contents[i])
+		}
+	}
+	if strings.Contains(contents[5], ToolResultClearedMarker) {
+		t.Errorf("newest result must be protected: %s", contents[5])
+	}
+	// Idempotence over the >48-byte marker carrier: a second pass clears nothing.
+	again, err := EmulateToolResultClear(res.Body, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Changed {
+		t.Fatalf("second pass changed the body (cleared %d): marker carrier not honoured", again.Cleared)
+	}
+}
+
+// toolResultContents decodes a body and returns each tool_result block's content
+// as a string, in conversation order.
+func toolResultContents(t *testing.T, body []byte) []string {
+	t.Helper()
+	var out struct {
+		Messages []struct {
+			Content []struct {
+				Type    string          `json:"type"`
+				Content json.RawMessage `json:"content"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	var contents []string
+	for _, msg := range out.Messages {
+		for _, blk := range msg.Content {
+			if blk.Type != "tool_result" {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(blk.Content, &s); err != nil {
+				contents = append(contents, string(blk.Content))
+				continue
+			}
+			contents = append(contents, s)
+		}
+	}
+	return contents
+}
+
+// The managed column: GatePct skips the sweep below the gate with the
+// below_gate reason; FloorPct/TargetPct bound a partial clearing (below_target
+// when the estimate is already under the target); and the client's
+// clear_at_least wins over the route floor when it is larger (max()).
+func TestEmulateManagedColumnGateFloorTarget(t *testing.T) {
+	mk := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	result := func(i int) json.RawMessage {
+		return mk(map[string]any{
+			"role": "user",
+			"content": []map[string]any{
+				{"type": "tool_result", "tool_use_id": "tu" + string(rune('0'+i)), "content": bigResult("r")},
+			},
+		})
+	}
+	body := mk(map[string]any{"messages": []json.RawMessage{result(0), result(1), result(2), result(3), result(4)}})
+
+	// Below the gate: the sweep is skipped with below_gate and the body is
+	// byte-identical, even though the mass would clear the floor.
+	below := ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 10, Window: 1000, GatePct: 85, EstimatedInput: 500}
+	res, err := EmulateToolResultClear(body, below)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Changed || res.Skipped != "below_gate" || string(res.Body) != string(body) {
+		t.Fatalf("below gate: want unchanged below_gate skip, got %+v", res)
+	}
+	// At or above the gate: the same body sweeps.
+	above := ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 10, Window: 1000, GatePct: 85, EstimatedInput: 900}
+	res, err = EmulateToolResultClear(body, above)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Changed {
+		t.Fatalf("above gate: want a sweep, got %+v", res)
+	}
+
+	// TargetPct partial clearing: with a small target the sweep frees only what
+	// is needed; when the estimate is already at or under the target the pass
+	// skips with below_target and leaves the body unchanged.
+	partial := ContextEmulateOptions{Wire: Anthropic, KeepRecent: 1, FloorTokens: 10, Window: 1000, TargetPct: 50, EstimatedInput: 900}
+	res, err = EmulateToolResultClear(body, partial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Changed {
+		t.Fatalf("partial: want a sweep down to target, got %+v", res)
+	}
+	under := ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 10, Window: 1000, TargetPct: 50, EstimatedInput: 400}
+	res, err = EmulateToolResultClear(body, under)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Changed || res.Skipped != "below_target" || string(res.Body) != string(body) {
+		t.Fatalf("under target: want unchanged below_target skip, got %+v", res)
+	}
+
+	// clear_at_least larger than the route floor wins: the client's ask bounds
+	// the sweep (max()), so a mass below clear_at_least is skipped even though
+	// it clears FloorTokens.
+	clientWins := ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 10, ClearAtLeast: 1_000_000}
+	res, err = EmulateToolResultClear(body, clientWins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Changed || res.Skipped != "below_floor" {
+		t.Fatalf("clear_at_least over the floor: want below_floor skip, got %+v", res)
+	}
+	// And the route floor wins when it is the larger of the two.
+	routeWins := ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, FloorTokens: 1_000_000, ClearAtLeast: 10}
+	res, err = EmulateToolResultClear(body, routeWins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Changed || res.Skipped != "below_floor" {
+		t.Fatalf("route floor over clear_at_least: want below_floor skip, got %+v", res)
 	}
 }
