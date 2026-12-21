@@ -42,8 +42,9 @@ type DecisionRecord struct {
 	Translated       bool      `json:"translated,omitempty"`       // true when cross-dialect translation ran
 	ThinkingMapping  string    `json:"thinking_mapping,omitempty"` // translation mapped a thinking level, e.g. "xhigh->high" (last translated attempt)
 	// ContextManagement reports what happened with Anthropic context editing on this
-	// request: one of the ContextManagement* values ("carried" when a translated
-	// request forwarded the client's edits, "refused" when the ask was rejected with
+	// request: one of the ContextManagement* values ("carried" when a request
+	// forwarded the client's edits — translated or, on the same-dialect native
+	// relay, as-is — "refused" when the ask was rejected with
 	// a named 400 — either malformed edits or a wire that cannot carry them), and/or
 	// an "applied=<n>" note when the upstream's applied_edits report was seen and
 	// could not go in a streaming or non-asked body. The bare "applied" note appears
@@ -241,7 +242,7 @@ func estimateRecordBytes(r DecisionRecord) int64 {
 
 // The values of DecisionRecord.ContextManagement.
 const (
-	ContextManagementCarried  = "carried"  // a translated request forwarded the client's context_management edits
+	ContextManagementCarried  = "carried"  // the request forwarded the client's context_management edits (translated, or same-dialect native relay)
 	ContextManagementRefused  = "refused"  // the ask was rejected with a named 400: malformed edits, or a wire that cannot carry them
 	ContextManagementApplied  = "applied"  // bare note for an applied_edits report that is not a JSON array, so no count can be rendered
 	ContextManagementEmulated = "emulated" // marv's own pass cleared the tool results (route without native support)

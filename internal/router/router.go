@@ -125,7 +125,8 @@ type ResolvedTarget struct {
 	IsCatchAll    bool
 	// ContextManagement is the route's fully resolved tool-result clearing
 	// emulation config (provider + model override + inherited virtual-model
-	// class, with the `:clear-stale` ratchet applied). Mode off is the default.
+	// class, the inherited setting winning as the most specific, with the
+	// `:clear-stale` ratchet applied). Mode off is the default.
 	ContextManagement config.ResolvedContextManagement
 }
 

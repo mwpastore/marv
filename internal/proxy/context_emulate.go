@@ -179,8 +179,9 @@ func injectAppliedEditsReport(body []byte, cleared int) []byte {
 	}
 	// Merge into an existing applied_edits array when the answer carries one;
 	// otherwise start a fresh array. A context_management that is not an
-	// object, or an applied_edits that is not an array, is left untouched
-	// rather than clobbered.
+	// object, or an applied_edits that is not an array, is replaced by the
+	// fresh report rather than merged (unreachable with a conforming Anthropic
+	// upstream response; only a non-object BODY is left untouched).
 	if rawCM, ok := top["context_management"]; ok {
 		var cm map[string]json.RawMessage
 		if json.Unmarshal(rawCM, &cm) == nil && cm != nil {

@@ -575,7 +575,12 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 				case upstreamWire == dialect.Anthropic:
 					if clientAskedContext && !emulPlan.Run {
 						rec.ContextManagement = telemetry.ContextManagementCarried
-						rec.ContextSource = telemetry.ContextSourceNative
+						// native only when the resolved capability actually names the
+						// strategy; an unknown or stated-empty context_editing means we
+						// are carrying a hope, not a declared native support.
+						if s.candidateNamesClearToolUses(cand) {
+							rec.ContextSource = telemetry.ContextSourceNative
+						}
 					}
 				// Refusal is decided by what the FORWARDED body still carries: when
 				// marv emulated, the clear_tool_uses entry was stripped before

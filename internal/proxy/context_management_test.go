@@ -64,6 +64,8 @@ providers:
     local: false
     keys: ["anth-secret"]
     passthrough: ["claude-opus-5-5"]
+    default_capabilities:
+      context_editing: [clear_tool_uses]
 virtual_providers:
   virtual:
     models:

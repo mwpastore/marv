@@ -608,9 +608,9 @@ func RequestAsksContextManagement(body []byte) bool {
 // context_management.edits. WI-14 carries all three to an Anthropic upstream;
 // WI-15 moves "which upstream serves which" onto the context_editing capability.
 var contextManagementEditTypes = map[string]bool{
-	"clear_tool_uses_20250919": true,
-	"clear_thinking_20251015":  true,
-	"compact_20260112":         true,
+	ClearToolUsesEditType:     true,
+	"clear_thinking_20251015": true,
+	"compact_20260112":        true,
 }
 
 const clearThinkingEditType = "clear_thinking_20251015"
@@ -649,7 +649,7 @@ func translateContextManagementEdits(raw json.RawMessage) (json.RawMessage, erro
 			return nil, untranslatable("context_management edits[%d]: must be an object", i)
 		}
 		if !contextManagementEditTypes[obj.Type] {
-			return nil, untranslatable("context_management edits[%d]: unknown edit type %s (supported: clear_tool_uses_20250919, clear_thinking_20251015, compact_20260112)", i, featureName(obj.Type))
+			return nil, untranslatable("context_management edits[%d]: unknown edit type %s (supported: %s, clear_thinking_20251015, compact_20260112)", i, featureName(obj.Type), ClearToolUsesEditType)
 		}
 		for _, f := range []struct {
 			name string

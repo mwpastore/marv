@@ -388,6 +388,88 @@ func TestEmulationPlanSkippedForResponsesWire(t *testing.T) {
 	}
 }
 
+// The wire gate must skip only the candidate that cannot serve: a virtual model
+// whose primary is a Responses-wire model and whose fallback is an Anthropic
+// model still carries the ask on the fallback (200), with the edit intact in
+// the forwarded body and the Responses-wire upstream never asked.
+func TestEmulationMixedPlanAnthropicFallbackServes(t *testing.T) {
+	up := &emuUpstream{}
+	srv := httptest.NewServer(up.handler(t))
+	t.Cleanup(srv.Close)
+	rawYAML := `
+version: 2
+server:
+  allow_anonymous: true
+providers:
+  resp:
+    endpoint:
+      dialects: [openai]
+      base_url: ` + srv.URL + `
+    local: false
+    keys: ["sk-test"]
+    passthrough: ["m"]
+    default_capabilities:
+      chat_completions: false
+      context_editing: []
+  anth:
+    endpoint:
+      dialects: [anthropic]
+      base_url: ` + srv.URL + `
+    local: false
+    keys: ["sk-test"]
+    passthrough: ["m"]
+virtual_providers:
+  virtual:
+    models:
+      emu-m:
+        type: simple
+        route:
+          target: resp/m
+          fallbacks:
+            - target: anth/m
+              weight: 100`
+	cfg, err := config.Load([]byte(rawYAML), config.LoadOptions{})
+	if err != nil {
+		t.Fatalf("config load: %v\n%s", err, rawYAML)
+	}
+	cat, err := catalog.New(cfg, nil)
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	cat.RefreshAll(t.Context())
+	rt, err := router.New(cfg, cat, nil)
+	if err != nil {
+		t.Fatalf("router: %v", err)
+	}
+	tel := telemetry.New(cfg.Telemetry, nil)
+	s := New(rt, cat, tel)
+	srv2 := httptest.NewServer(s.DataHandler())
+	t.Cleanup(srv2.Close)
+
+	body := `{"model":"virtual/emu-m","messages":[{"role":"user","content":"hi"}],"context_management":` + emuAskEdit + `}`
+	resp, err := http.Post(srv2.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("want 200 from the Anthropic fallback, got %d: %s", resp.StatusCode, respBody)
+	}
+	up.mu.Lock()
+	bodies := append([]string(nil), up.bodies...)
+	up.mu.Unlock()
+	if len(bodies) != 1 {
+		t.Fatalf("want exactly one upstream request (the fallback), got %d: %v", len(bodies), bodies)
+	}
+	if !strings.Contains(bodies[0], "context_management") || !strings.Contains(bodies[0], "clear_tool_uses_20250919") {
+		t.Errorf("fallback body should carry the edit intact: %s", bodies[0])
+	}
+	if strings.Contains(bodies[0], dialect.ToolResultClearedMarker) {
+		t.Errorf("the fallback carried natively; marv must not have emulated: %s", bodies[0])
+	}
+}
+
 // /v1/responses is relay-only and never emulated: the pass must not touch the
 // body on a mode-on route.
 func TestEmulationLeavesResponsesUntouched(t *testing.T) {

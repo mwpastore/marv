@@ -469,6 +469,17 @@ func TestEmulateManagedColumnGateFloorTarget(t *testing.T) {
 	if res.Changed || res.Skipped != "below_floor" {
 		t.Fatalf("route floor over clear_at_least: want below_floor skip, got %+v", res)
 	}
+	// The FloorPct term of the floor (FloorPct * Window / 100) is exercised on
+	// its own: 50% of a 10000-token window is 5000, far above the ~200-token
+	// eligible mass, so the sweep skips even though FloorTokens is zero.
+	pctFloor := ContextEmulateOptions{Wire: Anthropic, KeepRecent: 3, Window: 10_000, FloorPct: 50, EstimatedInput: 9_000}
+	res, err = EmulateToolResultClear(body, pctFloor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Changed || res.Skipped != "below_floor" {
+		t.Fatalf("FloorPct floor over mass: want below_floor skip, got %+v", res)
+	}
 }
 
 // Re-marshalling must not HTML-escape the bytes of untouched RawMessage
