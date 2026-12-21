@@ -330,6 +330,35 @@ virtual_providers:
 	}
 }
 
+// A chat-shaped request to a Responses-wire upstream (chat_completions: false)
+// must NOT have its clear_tool_uses entry stripped by the emulation plan: the
+// wire cannot run the pass, so WI-14's named 400 has to fire on what the body
+// still carries, and the upstream must never be asked.
+func TestEmulationPlanSkippedForResponsesWire(t *testing.T) {
+	up := &emuUpstream{}
+	srv, _, _ := newEmuProxy(t, up, "openai",
+		"    default_capabilities:\n      chat_completions: false\n      context_editing: []\n", localColumnCM)
+	body := `{"model":"virtual/emu-m","messages":[{"role":"user","content":"hi"}],"context_management":` + emuAskEdit + `}`
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("want a named 400, got %d: %s", resp.StatusCode, respBody)
+	}
+	if !strings.Contains(string(respBody), "context_management") {
+		t.Errorf("400 does not name context_management: %s", respBody)
+	}
+	up.mu.Lock()
+	asked := len(up.bodies)
+	up.mu.Unlock()
+	if asked != 0 {
+		t.Errorf("upstream was asked despite the refusal (%d requests)", asked)
+	}
+}
+
 // /v1/responses is relay-only and never emulated: the pass must not touch the
 // body on a mode-on route.
 func TestEmulationLeavesResponsesUntouched(t *testing.T) {

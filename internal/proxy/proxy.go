@@ -531,7 +531,12 @@ func (s *Server) handleInference(w http.ResponseWriter, r *http.Request, clientD
 		var emulPlan contextEmulationPlan
 		var emulRes dialect.ContextEmulateResult
 		var emulHeader string
-		if endpointPath != responsesPath && endpointPath != systemOnePath {
+		// Only plan emulation when the resolved wire can actually run the pass
+		// (Anthropic or OpenAI). On a Responses- or TypeSafe-wire candidate the plan
+		// must not strip the client's clear_tool_uses entry: WI-14's named 400 has to
+		// fire on what the body still carries, and the pass would never run anyway.
+		if endpointPath != responsesPath && endpointPath != systemOnePath &&
+			(upstreamWire == dialect.Anthropic || upstreamWire == dialect.OpenAI) {
 			emulPlan = s.planContextEmulation(cand, body)
 		}
 
