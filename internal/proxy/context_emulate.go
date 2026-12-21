@@ -150,7 +150,9 @@ func cacheReadTokensFromResponse(body []byte) (int, bool) {
 // The shape is Anthropic's own: top-level context_management.applied_edits.
 func injectAppliedEditsReport(body []byte, cleared int) []byte {
 	var top map[string]json.RawMessage
-	if json.Unmarshal(body, &top) != nil {
+	if json.Unmarshal(body, &top) != nil || top == nil {
+		// A "null" (or otherwise non-object) body unmarshals into a nil map;
+		// assigning into it would panic. Return it unchanged.
 		return body
 	}
 	report, err := json.Marshal(map[string]any{

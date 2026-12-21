@@ -330,6 +330,27 @@ virtual_providers:
 	}
 }
 
+// A 200 answer whose body is JSON "null" must not panic the report injection:
+// the nil-map guard returns the body unchanged and the request still commits.
+func TestEmulationNullResponseBodyNoPanic(t *testing.T) {
+	up := &emuUpstream{answer: `null`}
+	srv, _, _ := newEmuProxy(t, up, "anthropic",
+		"    default_capabilities:\n      context_editing: []\n", localColumnCM)
+	body := emuAnthropicBody("virtual/emu-m", 5, emuAskEdit)
+	resp, err := http.Post(srv.URL+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("want 200, got %d: %s", resp.StatusCode, respBody)
+	}
+	if strings.Contains(string(up.lastBody(t)), dialect.ToolResultClearedMarker) == false {
+		t.Errorf("the forwarded body should still carry the emulation marker")
+	}
+}
+
 // A chat-shaped request to a Responses-wire upstream (chat_completions: false)
 // must NOT have its clear_tool_uses entry stripped by the emulation plan: the
 // wire cannot run the pass, so WI-14's named 400 has to fire on what the body
